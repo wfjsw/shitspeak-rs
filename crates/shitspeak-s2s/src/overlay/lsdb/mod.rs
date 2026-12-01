@@ -2,6 +2,7 @@
 //! topology and membership in Phase 2.
 
 pub mod advert;
+mod congestion;
 mod quarantine;
 pub mod store;
 pub mod sync;
@@ -12,7 +13,7 @@ pub use advert::{
 };
 pub use store::{
     AdmissionResult, ApplicationServices, DistributionCapabilities, LinkAdvertised, LinkStateDb,
-    LinkTransportAdvertised, LsaEntry, LsaFloor, OriginVersion, ReplicationServices,
+    LinkLoad, LinkTransportAdvertised, LsaEntry, LsaFloor, OriginVersion, ReplicationServices,
     STRICT_REPLICATION_PROTOCOL_VERSION, STRICT_REPLICATION_TRANSIT_PROTOCOL_VERSION,
     spawn_floor_persister,
 };

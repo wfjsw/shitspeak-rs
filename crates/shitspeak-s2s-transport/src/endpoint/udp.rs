@@ -58,7 +58,7 @@ use super::super::connection::{ActiveStream, OutboundFrame, PeerState};
 use super::super::frame::{FrameType, build_frame};
 use super::super::identity::{NodeIdentity, parse_peer_cn};
 use super::super::latest_wins_queue::{
-    LatestWinsReceiver, TryRecvLatestWinsError, latest_wins_queue_unbounded,
+    LatestWinsReceiver, TryRecvLatestWinsError, latest_wins_queue_deadline_bounded,
 };
 use super::super::manager::{InboundDispatch, InboundMessage, ManagerInner};
 use super::super::metrics::{
@@ -3010,11 +3010,15 @@ fn spawn_udp_write_pump(
     peer_addr: SocketAddr,
     is_dialer: bool,
 ) -> ActiveStream {
-    // The UDP data lane is unbounded: a best-effort UDP send to the kernel
-    // never fails or backpressures, so the app queue must not shed frames on an
-    // arbitrary byte budget. Real-time freshness is shed by frame deadline at
-    // dequeue time, which keeps the queue bounded by offered rate × deadline.
-    let (tx, rx) = latest_wins_queue_unbounded();
+    // The UDP data lane has no byte budget of its own: a best-effort UDP send
+    // to the kernel never fails or backpressures, so the app queue must not
+    // shed frames on an arbitrary byte budget. Real-time freshness is shed by
+    // frame deadline at dequeue time and expired frames are also purged at
+    // enqueue, which keeps the queue bounded by offered rate × deadline even
+    // if the write pump stalls. `datagram_lane_max_bytes` is only a safety
+    // ceiling (0 = none).
+    let datagram_lane_max_bytes = inner.cfg().datagram_lane_max_bytes();
+    let (tx, rx) = latest_wins_queue_deadline_bounded(datagram_lane_max_bytes);
     let closed = inner.shutdown().child_token();
     tokio::spawn(run_write(state, session, peer, inner, rx, closed.clone()));
     ActiveStream::new_latest_wins(TransportKind::Udp, Some(peer_addr), tx, closed, is_dialer)

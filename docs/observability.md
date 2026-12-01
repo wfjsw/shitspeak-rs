@@ -57,6 +57,19 @@ capacity, high watermark, samples, and full samples. S2S transport queue depth,
 capacity, and high watermark are reported as bytes because those queues are
 adaptive byte-budgeted queues.
 
+### Advertised link load metrics
+
+Per advertised link, labelled like the other `shitspeak_s2s_link_*` series
+(`source`, `target`, `transport`). All values are 0 for legacy advertisers.
+
+| Metric | Extra labels | Meaning |
+| --- | --- | --- |
+| `shitspeak_s2s_link_datagram_queue_delay_us` | | Advertised datagram-lane queueing delay. |
+| `shitspeak_s2s_link_stream_queue_delay_us` | | Advertised stream-lane queueing delay. |
+| `shitspeak_s2s_link_congested` | `level=best_effort\|reliable_low_latency\|reliable` | 1 while the origin has latched congestion for that service level. |
+| `shitspeak_s2s_link_delivery_rate_bps` | | Advertised delivery rate. |
+| `shitspeak_s2s_link_utilization_ppm` | | Advertised link utilization. |
+
 ### Direct-link Hello and LSDB sync metrics
 
 Exported from `overlay/link_metrics.rs` on the same `/metrics` endpoints. Labels

@@ -1171,6 +1171,7 @@ mod tests {
                             datagram_rtt_us: 0,
                             datagram_jitter_us: 0,
                             excluded_levels: 0,
+                            ..Default::default()
                         })
                         .collect(),
                     max_users: 100,

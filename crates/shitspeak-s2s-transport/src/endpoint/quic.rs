@@ -929,11 +929,12 @@ async fn install_quic_v2_session(
     let closed = inner.shutdown().child_token();
     let budget = AdaptiveQueueBudget::auto();
     let lane_bytes = stream_handoff_lane_bytes(budget.max_bytes(), inner.cfg().max_frame_bytes());
-    let (sender, receivers) = QuicV2SessionSender::new(
+    let (sender, receivers) = QuicV2SessionSender::new_with_datagram_cap(
         lane_bytes,
         inner.cfg().quic_datagram_send_buffer_bytes(),
         inner.cfg().quic_datagram_receive_buffer_bytes(),
         max_datagram_size,
+        inner.cfg().datagram_lane_max_bytes(),
     );
     let close_code = Arc::new(AtomicU32::new(QUIC_CLOSE_REQUIRED_LANE_FAILED));
     let cfg = StreamPumpConfig::new(

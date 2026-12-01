@@ -50,10 +50,11 @@ use super::super::proto::{OverlayBody, encode_message, wrap};
 use super::super::routing::dijkstra::{
     MIN_ROUTE_LOSS_EXCLUSION_SAMPLES, level_bit, level_loss_inputs,
 };
+use super::congestion::{CongestionInput, CongestionTable};
 use super::quarantine::QuarantineTable;
 use super::store::{
-    AdmissionResult, ApplicationServices, DistributionCapabilities, LinkAdvertised, LinkStateDb,
-    LinkTransportAdvertised, LsaEntry, MAX_UPPER_LAYER_CAPABILITIES_BYTES, ReplicationServices,
+    AdmissionResult, ApplicationServices, DistributionCapabilities, LinkAdvertised, LinkLoad,
+    LinkStateDb, LinkTransportAdvertised, LsaEntry, MAX_UPPER_LAYER_CAPABILITIES_BYTES, ReplicationServices,
     STRICT_REPLICATION_TRANSIT_PROTOCOL_VERSION, is_strictly_newer,
 };
 
@@ -67,6 +68,8 @@ const VOICE_UDP_LOSS_GATE_BUCKET_PPM: u32 = 10_000;
 const VOICE_UDP_REPAIR_LOSS_START_PPM: u32 = 10_000;
 pub(crate) const VOICE_UDP_FULL_DUP_LOSS_PPM: u32 = 30_000;
 const VOICE_UDP_REPAIR_JITTER_START_US: u64 = 40_000;
+const DATAGRAM_DELAY_GATE_BUCKET_US: u64 = 20_000;
+const STREAM_DELAY_GATE_BUCKET_US: u64 = 250_000;
 
 /// Local-LSA emitter state.
 pub struct LsaEmitter {
@@ -95,6 +98,9 @@ pub struct LsaEmitter {
     last_emitted_content: parking_lot::Mutex<Option<(ContentFingerprint, Instant)>>,
     /// Origin-side route-exclusion latch per neighbor (see `quarantined_snapshot`).
     quarantine: parking_lot::Mutex<QuarantineTable>,
+    /// Origin-side congestion latch and smoothed queue delays per neighbor
+    /// (see `apply_congestion`). Never locked together with `quarantine`.
+    congestion: parking_lot::Mutex<CongestionTable>,
 }
 
 impl LsaEmitter {
@@ -133,7 +139,34 @@ impl LsaEmitter {
             trigger: Notify::new(),
             last_emitted_content: parking_lot::Mutex::new(None),
             quarantine: parking_lot::Mutex::new(QuarantineTable::new()),
+            congestion: parking_lot::Mutex::new(CongestionTable::new()),
         }
+    }
+
+    /// Sample the transport's per-peer link load into the congestion table.
+    /// Returns whether any latch or advertised delay bucket changed, so the
+    /// caller wakes the emitter. Reads cheap per-peer atomics only.
+    pub(crate) fn sample_congestion(
+        &self,
+        transport: &ConnectionManager,
+        cfg: &OverlayConfig,
+    ) -> bool {
+        // A neighbor whose BestEffort is loss-quarantined is not an alternate
+        // datagram egress. The quarantine lock is released before the
+        // congestion lock is taken (the two are never held together).
+        let loss_excluded = self.quarantine.lock().best_effort_excluded_peers();
+        let inputs: Vec<(NodeIdentifier, CongestionInput)> = transport
+            .link_loads()
+            .into_iter()
+            .map(|(node, load)| {
+                let input = CongestionInput::from_load(&load)
+                    .with_best_effort_loss_excluded(loss_excluded.contains(&node));
+                (node, input)
+            })
+            .collect();
+        self.congestion
+            .lock()
+            .observe_all(Instant::now(), &inputs, cfg)
     }
 
     pub fn next_seq(&self) -> u64 {
@@ -313,19 +346,45 @@ fn quarantined_snapshot(
 ) -> Vec<NeighborSnapshot> {
     let mut snap = monitor.snapshot();
     let now = Instant::now();
-    let mut quarantine = emitter.quarantine.lock();
-    for n in &mut snap {
-        let link = link_from_snapshot(n, cfg);
-        let inputs = [
-            level_loss_inputs(&link, ServiceLevel::Reliable, cfg),
-            level_loss_inputs(&link, ServiceLevel::ReliableLowLatency, cfg),
-            level_loss_inputs(&link, ServiceLevel::BestEffort, cfg),
-        ];
-        n.excluded_levels = quarantine.observe(n.node_id, now, inputs, cfg);
+    {
+        let mut quarantine = emitter.quarantine.lock();
+        for n in &mut snap {
+            let link = link_from_snapshot(n, cfg);
+            let inputs = [
+                level_loss_inputs(&link, ServiceLevel::Reliable, cfg),
+                level_loss_inputs(&link, ServiceLevel::ReliableLowLatency, cfg),
+                level_loss_inputs(&link, ServiceLevel::BestEffort, cfg),
+            ];
+            n.excluded_levels = quarantine.observe(n.node_id, now, inputs, cfg);
+        }
+        let live: HashSet<NodeIdentifier> = snap.iter().map(|n| n.node_id).collect();
+        quarantine.retain_peers(&live, now, cfg);
     }
-    let live: HashSet<NodeIdentifier> = snap.iter().map(|n| n.node_id).collect();
-    quarantine.retain_peers(&live, now, cfg);
+    // The congestion table is advanced by `sample_congestion`; only read here.
+    apply_congestion(&mut snap, &emitter.congestion.lock(), cfg);
     snap
+}
+
+/// Set each neighbor's advertised congestion fields from the congestion table.
+///
+/// With `route_congestion_advertise` off the three congestion fields are 0, so
+/// the LSA is wire-identical to one from a node without the feature. Delivery
+/// rate and utilization are not congestion fields and are left alone.
+fn apply_congestion(snap: &mut [NeighborSnapshot], table: &CongestionTable, cfg: &OverlayConfig) {
+    for n in snap {
+        n.load = if cfg.route_congestion_advertise() {
+            let (datagram_delay_us, stream_delay_us) = table.advertised_delays_us(n.node_id);
+            n.load
+                .with_datagram_queue_delay_us(datagram_delay_us)
+                .with_stream_queue_delay_us(stream_delay_us)
+                .with_congested_levels(table.bits(n.node_id))
+        } else {
+            n.load
+                .with_datagram_queue_delay_us(0)
+                .with_stream_queue_delay_us(0)
+                .with_congested_levels(0)
+        };
+    }
 }
 
 /// Advertised link for a neighbor snapshot.
@@ -382,6 +441,7 @@ fn link_from_snapshot(n: &NeighborSnapshot, cfg: &OverlayConfig) -> LinkAdvertis
         datagram_rtt_us: n.datagram_rtt_us,
         datagram_jitter_us: n.datagram_jitter_us,
         excluded_levels: n.excluded_levels,
+        load: n.load,
         transport_metrics: n
             .transport_metrics
             .iter()
@@ -496,6 +556,11 @@ struct LinkGate {
     excluded_levels: u32,
     voice_udp: VoiceUdpGate,
     voice_datagram: VoiceDatagramGate,
+    datagram_queue_delay_us: u64,
+    stream_queue_delay_us: u64,
+    congested_levels: u32,
+    delivery_rate_bps: u64,
+    utilization_gate_ppm: u32,
 }
 
 impl LinkGate {
@@ -513,6 +578,7 @@ impl LinkGate {
             n.datagram_loss_ppm,
             n.datagram_loss_sample_count,
             n.excluded_levels,
+            n.load,
             cfg,
         )
     }
@@ -531,6 +597,7 @@ impl LinkGate {
             link.datagram_loss_ppm,
             link.datagram_loss_sample_count,
             link.excluded_levels,
+            link.load,
             cfg,
         )
     }
@@ -548,8 +615,15 @@ impl LinkGate {
         datagram_loss_ppm: u32,
         datagram_loss_sample_count: u64,
         excluded_levels: u32,
+        load: LinkLoad,
         cfg: &OverlayConfig,
     ) -> Self {
+        let utilization_ppm = load.utilization_ppm();
+        let utilization_gate_ppm = if utilization_ppm <= cfg.route_capacity_knee_ppm() {
+            0
+        } else {
+            round_up_u32(utilization_ppm, 100_000).min(1_000_000)
+        };
         let loss_ppm = round_up_u32(loss_ppm, LOSS_GATE_BUCKET_PPM).min(1_000_000);
         let loss_confident = loss_sample_count >= MIN_ROUTE_LOSS_EXCLUSION_SAMPLES;
         Self {
@@ -569,6 +643,17 @@ impl LinkGate {
             excluded_levels,
             voice_udp,
             voice_datagram: voice_datagram_gate(datagram_loss_ppm, datagram_loss_sample_count),
+            datagram_queue_delay_us: round_up_u64(
+                load.datagram_queue_delay_us(),
+                DATAGRAM_DELAY_GATE_BUCKET_US,
+            ),
+            stream_queue_delay_us: round_up_u64(
+                load.stream_queue_delay_us(),
+                STREAM_DELAY_GATE_BUCKET_US,
+            ),
+            congested_levels: load.congested_levels(),
+            delivery_rate_bps: round_down_throughput_gate(load.delivery_rate_bps()),
+            utilization_gate_ppm,
         }
     }
 
@@ -933,6 +1018,61 @@ pub fn cost_changed_significantly(
             );
             return true;
         }
+        if gate_delta_ratio_changed(
+            previous.datagram_queue_delay_us,
+            current.datagram_queue_delay_us,
+            cfg.cost_rerun_rtt_pct(),
+            DATAGRAM_DELAY_GATE_BUCKET_US * 2,
+        ) {
+            trace!(
+                peer = %n.node_id,
+                previous = previous.datagram_queue_delay_us,
+                current = current.datagram_queue_delay_us,
+                threshold_pct = cfg.cost_rerun_rtt_pct(),
+                "local lsa change gate crossed: datagram queue delay"
+            );
+            return true;
+        }
+        if gate_delta_ratio_changed(
+            previous.stream_queue_delay_us,
+            current.stream_queue_delay_us,
+            cfg.cost_rerun_rtt_pct(),
+            STREAM_DELAY_GATE_BUCKET_US * 2,
+        ) {
+            trace!(
+                peer = %n.node_id,
+                previous = previous.stream_queue_delay_us,
+                current = current.stream_queue_delay_us,
+                threshold_pct = cfg.cost_rerun_rtt_pct(),
+                "local lsa change gate crossed: stream queue delay"
+            );
+            return true;
+        }
+        if gate_delta_ratio_changed(
+            previous.delivery_rate_bps,
+            current.delivery_rate_bps,
+            cfg.cost_rerun_throughput_pct(),
+            1,
+        ) {
+            trace!(
+                peer = %n.node_id,
+                previous = previous.delivery_rate_bps,
+                current = current.delivery_rate_bps,
+                threshold_pct = cfg.cost_rerun_throughput_pct(),
+                "local lsa change gate crossed: delivery rate"
+            );
+            return true;
+        }
+        if previous.utilization_gate_ppm != current.utilization_gate_ppm {
+            trace!(
+                peer = %n.node_id,
+                previous = previous.utilization_gate_ppm,
+                current = current.utilization_gate_ppm,
+                knee_ppm = cfg.route_capacity_knee_ppm(),
+                "local lsa change gate crossed: utilization"
+            );
+            return true;
+        }
     }
     false
 }
@@ -969,6 +1109,15 @@ fn classify_local_change(
                     previous = previous.excluded_levels,
                     current = current.excluded_levels,
                     "local lsa urgent gate crossed: route exclusion latch"
+                );
+                return LocalChange::Urgent;
+            }
+            if previous.congested_levels != current.congested_levels {
+                trace!(
+                    peer = %neighbor.node_id,
+                    previous = previous.congested_levels,
+                    current = current.congested_levels,
+                    "local lsa urgent gate crossed: congestion latch"
                 );
                 return LocalChange::Urgent;
             }
@@ -1432,6 +1581,12 @@ pub fn spawn_emitter_task(
         // First tick fires immediately; we already emitted, so absorb it.
         refresh.tick().await;
 
+        // Congestion sampler: cheap per-peer reads, no snapshot census. A
+        // missed tick is delayed, never replayed in a burst.
+        let mut congestion_tick = interval(cfg.route_congestion_sample_interval());
+        congestion_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        congestion_tick.tick().await;
+
         let mut pending_metric = None;
 
         loop {
@@ -1475,6 +1630,14 @@ pub fn spawn_emitter_task(
                             }
                         }
                         LocalChange::Unchanged => pending_metric = None,
+                    }
+                }
+                _ = congestion_tick.tick(), if cfg.route_congestion_advertise() => {
+                    // A latch or delay bucket change goes through the trigger
+                    // path, which classifies it (Urgent on a latch change,
+                    // rate-limited by `lsa_urgent_min_interval`).
+                    if emitter.sample_congestion(&transport, &cfg) {
+                        emitter.trigger.notify_one();
                     }
                 }
                 _ = refresh.tick() => {
@@ -1804,6 +1967,7 @@ pub fn capture_boot_epoch() -> u64 {
 mod tests {
     use super::*;
 
+    use crate::overlay::lsdb::LinkLoad;
     use crate::overlay::proto::node_to_wire;
     use crate::overlay::routing::dijkstra;
     use shitspeak_proto::s2s_overlay_proto::link_state_advert_capabilities as lsa_caps;
@@ -1831,6 +1995,7 @@ mod tests {
                 datagram_rtt_us: 0,
                 datagram_jitter_us: 0,
                 excluded_levels: 0,
+                load: LinkLoad::default(),
                 transport_metrics: Vec::new(),
             })
             .collect()
@@ -2246,6 +2411,446 @@ mod tests {
         assert_eq!(
             classify_local_change(&emitter, &changed, &cfg),
             LocalChange::Urgent
+        );
+    }
+
+    fn with_load(load: LinkLoad) -> NeighborSnapshot {
+        let mut n = one_neighbor();
+        n.load = load;
+        n
+    }
+
+    #[test]
+    fn congested_levels_crossing_is_urgent() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let base = vec![one_neighbor()];
+        record_published(&emitter, &base, &cfg);
+
+        let mut changed = base.clone();
+        changed[0].load = LinkLoad::default()
+            .with_congested_levels(dijkstra::level_bit(ServiceLevel::BestEffort));
+        assert_eq!(
+            classify_local_change(&emitter, &changed, &cfg),
+            LocalChange::Urgent
+        );
+    }
+
+    #[test]
+    fn congested_levels_recovery_is_urgent() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let base = vec![with_load(
+            LinkLoad::default().with_congested_levels(dijkstra::level_bit(ServiceLevel::BestEffort)),
+        )];
+        record_published(&emitter, &base, &cfg);
+
+        let mut changed = base.clone();
+        changed[0].load = LinkLoad::default();
+        assert_eq!(
+            classify_local_change(&emitter, &changed, &cfg),
+            LocalChange::Urgent
+        );
+    }
+
+    #[test]
+    fn queue_delay_bucket_move_is_metric_not_urgent() {
+        let cfg = OverlayConfig::new(vec![]);
+
+        // Datagram delay: 0 -> 25 ms moves the 20 ms gate bucket.
+        let emitter = test_emitter();
+        let base = vec![one_neighbor()];
+        record_published(&emitter, &base, &cfg);
+        let mut changed = base.clone();
+        changed[0].load = LinkLoad::default().with_datagram_queue_delay_us(25_000);
+        assert!(cost_changed_significantly(&emitter, &changed, &cfg));
+        assert_eq!(
+            classify_local_change(&emitter, &changed, &cfg),
+            LocalChange::Metric
+        );
+
+        // Stream delay: 0 -> 600 ms moves the 250 ms gate bucket.
+        let emitter = test_emitter();
+        record_published(&emitter, &base, &cfg);
+        let mut changed = base.clone();
+        changed[0].load = LinkLoad::default().with_stream_queue_delay_us(600_000);
+        assert!(cost_changed_significantly(&emitter, &changed, &cfg));
+        assert_eq!(
+            classify_local_change(&emitter, &changed, &cfg),
+            LocalChange::Metric
+        );
+    }
+
+    #[test]
+    fn sub_bucket_delay_movement_does_not_emit() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let base = vec![with_load(
+            LinkLoad::default()
+                .with_datagram_queue_delay_us(25_000)
+                .with_stream_queue_delay_us(300_000),
+        )];
+        record_published(&emitter, &base, &cfg);
+
+        // Same gate bucket (40 ms / 500 ms): the fingerprint does not move.
+        let mut same_bucket = base.clone();
+        same_bucket[0].load = LinkLoad::default()
+            .with_datagram_queue_delay_us(30_000)
+            .with_stream_queue_delay_us(400_000);
+        assert_eq!(
+            LinkGate::from_snapshot(&base[0], &cfg),
+            LinkGate::from_snapshot(&same_bucket[0], &cfg)
+        );
+        assert!(!cost_changed_significantly(&emitter, &same_bucket, &cfg));
+        assert_eq!(
+            classify_local_change(&emitter, &same_bucket, &cfg),
+            LocalChange::Unchanged
+        );
+
+        // Next bucket but under the 40 ms / 500 ms minimum delta: no emission.
+        let mut next_bucket = base.clone();
+        next_bucket[0].load = LinkLoad::default()
+            .with_datagram_queue_delay_us(45_000)
+            .with_stream_queue_delay_us(600_000);
+        assert!(!cost_changed_significantly(&emitter, &next_bucket, &cfg));
+        assert_eq!(
+            classify_local_change(&emitter, &next_bucket, &cfg),
+            LocalChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn congestion_never_floors_legacy_loss_fields() {
+        let cfg = OverlayConfig::new(vec![]);
+        let all_levels = 0b111;
+        let mut n = with_load(LinkLoad::default().with_congested_levels(all_levels));
+        n.loss_ppm = 1_000;
+        n.loss_sample_count = 5;
+        n.datagram_loss_ppm = 2_000;
+        n.datagram_loss_sample_count = 6;
+        n.transport_metrics = vec![
+            NeighborTransportMetric::new(TransportKind::Tcp, 1_000, 0, 3_000, 7),
+            NeighborTransportMetric::new(TransportKind::Quic, 1_000, 0, 4_000, 8),
+        ];
+
+        let link = link_from_snapshot(&n, &cfg);
+        assert_eq!(link.excluded_levels, 0);
+        assert_eq!(link.loss_ppm, 1_000);
+        assert_eq!(link.loss_sample_count, 5);
+        assert_eq!(link.datagram_loss_ppm, 2_000);
+        assert_eq!(link.datagram_loss_sample_count, 6);
+        assert_eq!(link.transport_metrics[0].loss_ppm(), 3_000);
+        assert_eq!(link.transport_metrics[0].loss_sample_count(), 7);
+        assert_eq!(link.transport_metrics[1].loss_ppm(), 4_000);
+        assert_eq!(link.transport_metrics[1].loss_sample_count(), 8);
+        // The congested bits themselves are advertised as they are.
+        assert_eq!(link.load.congested_levels(), all_levels);
+
+        // Control: an exclusion latch does floor them.
+        n.excluded_levels = dijkstra::level_bit(ServiceLevel::BestEffort);
+        let link = link_from_snapshot(&n, &cfg);
+        assert!(link.datagram_loss_ppm >= cfg.max_route_packet_loss_ppm());
+    }
+
+    /// Congestion table with ReliableLowLatency latched on node 2 (stream delay
+    /// 600 ms over a 1 s confirm window) and standing delays of 80 ms
+    /// (datagram) and 600 ms (stream). BestEffort stays unlatched: node 2 is
+    /// the only datagram egress.
+    fn latched_table() -> CongestionTable {
+        let cfg = OverlayConfig::new(vec![]);
+        let base = Instant::now();
+        let input = CongestionInput::new(
+            Duration::from_millis(80),
+            0,
+            Duration::from_millis(600),
+            true,
+            true,
+        );
+        let mut table = CongestionTable::new();
+        table.observe_all(base, &[(2, input)], &cfg);
+        table.observe_all(base + Duration::from_millis(1_000), &[(2, input)], &cfg);
+        table
+    }
+
+    fn stale_load() -> LinkLoad {
+        LinkLoad::default()
+            .with_datagram_queue_delay_us(99_000)
+            .with_stream_queue_delay_us(999_000)
+            .with_congested_levels(0b111)
+            .with_delivery_rate_bps(5_000)
+            .with_utilization_ppm(300_000)
+    }
+
+    #[test]
+    fn apply_congestion_with_advertise_off_zeroes_load() {
+        let cfg = OverlayConfig::new(vec![]).with_route_congestion_advertise(false);
+        let table = latched_table();
+        let mut snap = vec![with_load(stale_load())];
+        apply_congestion(&mut snap, &table, &cfg);
+
+        let load = snap[0].load;
+        assert_eq!(load.datagram_queue_delay_us(), 0);
+        assert_eq!(load.stream_queue_delay_us(), 0);
+        assert_eq!(load.congested_levels(), 0);
+        // Capacity fields are not congestion fields and are left alone.
+        assert_eq!(load.delivery_rate_bps(), 5_000);
+        assert_eq!(load.utilization_ppm(), 300_000);
+    }
+
+    #[test]
+    fn apply_congestion_copies_table_state_when_on() {
+        let cfg = OverlayConfig::new(vec![]);
+        let table = latched_table();
+        let mut snap = vec![with_load(stale_load())];
+        snap.extend(snap_other_peer());
+        apply_congestion(&mut snap, &table, &cfg);
+
+        let load = snap[0].load;
+        assert_eq!(load.datagram_queue_delay_us(), 80_000);
+        assert_eq!(load.stream_queue_delay_us(), 600_000);
+        assert_eq!(
+            load.congested_levels(),
+            dijkstra::level_bit(ServiceLevel::ReliableLowLatency)
+        );
+        assert_eq!(load.delivery_rate_bps(), 5_000);
+        assert_eq!(load.utilization_ppm(), 300_000);
+
+        // A neighbor the table does not know gets no congestion at all.
+        let other = snap[1].load;
+        assert_eq!(other.datagram_queue_delay_us(), 0);
+        assert_eq!(other.stream_queue_delay_us(), 0);
+        assert_eq!(other.congested_levels(), 0);
+    }
+
+    fn snap_other_peer() -> Vec<NeighborSnapshot> {
+        let mut other = snap(&[3]);
+        other[0].load = LinkLoad::default().with_congested_levels(0b111);
+        other
+    }
+
+    #[test]
+    fn advertise_off_puts_zero_congestion_on_the_wire() {
+        let cfg = OverlayConfig::new(vec![]).with_route_congestion_advertise(false);
+        let emitter = test_emitter();
+        let table = latched_table();
+        let mut snap = vec![with_load(stale_load())];
+        apply_congestion(&mut snap, &table, &cfg);
+
+        let pb = build_local_lsa(&emitter, &snap, false, &cfg).to_pb();
+        let wire = pb.links.first().expect("one link");
+        assert_eq!(wire.datagram_queue_delay_us, 0);
+        assert_eq!(wire.stream_queue_delay_us, 0);
+        assert_eq!(wire.congested_levels, 0);
+
+        // With advertising on the same table reaches the wire.
+        let cfg = OverlayConfig::new(vec![]);
+        let mut snap = vec![with_load(stale_load())];
+        apply_congestion(&mut snap, &table, &cfg);
+        let pb = build_local_lsa(&emitter, &snap, false, &cfg).to_pb();
+        let wire = pb.links.first().expect("one link");
+        assert_eq!(wire.datagram_queue_delay_us, 80_000);
+        assert_eq!(wire.stream_queue_delay_us, 600_000);
+        assert_eq!(wire.congested_levels, 2);
+    }
+
+    /// Clean remote LSA of `origin` with links to `neighbors` (1 ms rtt, TCP).
+    fn remote_entry(
+        origin: NodeIdentifier,
+        neighbors: &[NodeIdentifier],
+        cfg: &OverlayConfig,
+    ) -> LsaEntry {
+        LsaEntry {
+            origin,
+            boot_epoch: 100,
+            seq: 1,
+            ts_local_received: Instant::now(),
+            tombstone: false,
+            addresses: vec![],
+            links: snap(neighbors)
+                .iter()
+                .map(|n| link_from_snapshot(n, cfg))
+                .collect(),
+            max_users: 0,
+            transit_disabled: false,
+            replication_services: ReplicationServices::ALL,
+            application_services: ApplicationServices::ALL,
+            strict_replication_protocol_version: 0,
+            strict_replication_transit_protocol_version: 0,
+            upper_layer_capabilities: None,
+        }
+    }
+
+    /// Congestion latch -> `apply_congestion` -> local LSA -> wire -> routing
+    /// graph -> route tables, end to end.
+    #[test]
+    fn congestion_table_to_lsa_to_route_table_roundtrip() {
+        use crate::overlay::routing::dijkstra::RoutingGraph;
+        use crate::overlay::routing::{RoutingMetric, RoutingTables};
+
+        let cfg = OverlayConfig::new(vec![]);
+        let be = dijkstra::level_bit(ServiceLevel::BestEffort);
+        let rll = dijkstra::level_bit(ServiceLevel::ReliableLowLatency);
+        let reliable = dijkstra::level_bit(ServiceLevel::Reliable);
+        let be_metric = RoutingMetric::default_for_level(ServiceLevel::BestEffort);
+        let reliable_metric = RoutingMetric::default_for_level(ServiceLevel::Reliable);
+        let at = |base: Instant, ms: u64| base + Duration::from_millis(ms);
+
+        // Standing datagram delay of 80 ms on peer 2 across 2 s; peer 3 is clean
+        // and is the alternate datagram egress.
+        let base = Instant::now();
+        let congested =
+            CongestionInput::new(Duration::from_millis(80), 0, Duration::ZERO, true, true);
+        let clean = CongestionInput::new(Duration::ZERO, 0, Duration::ZERO, true, true);
+        let mut table = CongestionTable::new();
+        for t_ms in [0, 500, 1_000, 1_500, 2_000] {
+            table.observe_all(at(base, t_ms), &[(2, congested), (3, clean)], &cfg);
+        }
+        assert_eq!(table.bits(2), be);
+        assert_eq!(table.bits(3), 0);
+
+        // Same, but peer 2 also has a 2.5 s stream delay: all three levels latch.
+        let jammed = CongestionInput::new(
+            Duration::from_millis(80),
+            0,
+            Duration::from_millis(2_500),
+            true,
+            true,
+        );
+        let mut table_all = CongestionTable::new();
+        for t_ms in [0, 500, 1_000, 1_500, 2_000] {
+            table_all.observe_all(at(base, t_ms), &[(2, jammed), (3, clean)], &cfg);
+        }
+        assert_eq!(table_all.bits(2), reliable | rll | be);
+
+        // Local snapshot: peer 2 is the cheaper first hop (1 ms) than peer 3 (5 ms).
+        let mut before = snap(&[2, 3]);
+        before[1].rtt_us = 5_000;
+        let emitter = test_emitter();
+        record_published(&emitter, &before, &cfg);
+        let mut after = before.clone();
+        apply_congestion(&mut after, &table, &cfg);
+        assert_eq!(after[0].load.congested_levels(), be);
+        assert_eq!(after[1].load.congested_levels(), 0);
+
+        // The latch flip is urgent against the previous (uncongested) snapshot.
+        assert_eq!(
+            classify_local_change(&emitter, &after, &cfg),
+            LocalChange::Urgent
+        );
+
+        // Real wire round trip of the local LSA.
+        let local = LsaEntry::from_pb(&build_local_lsa(&emitter, &after, false, &cfg).to_pb())
+            .expect("local lsa decodes");
+        assert_eq!(local.origin, 1);
+        let link_to = |entry: &LsaEntry, peer: NodeIdentifier| {
+            entry
+                .links
+                .iter()
+                .find(|l| l.neighbor == peer)
+                .cloned()
+                .expect("link present")
+        };
+        assert_eq!(link_to(&local, 2).load.congested_levels(), be);
+        assert_eq!(link_to(&local, 2).load.datagram_queue_delay_us(), 80_000);
+        assert_eq!(link_to(&local, 3).load.congested_levels(), 0);
+
+        let graph_of = |local: &LsaEntry, peers: &[NodeIdentifier]| {
+            let mut entries = vec![local.clone()];
+            entries.extend(peers.iter().map(|peer| remote_entry(*peer, &[4], &cfg)));
+            entries.push(remote_entry(4, &[], &cfg));
+            RoutingGraph::from_entries_filtered(entries.iter(), |_| true)
+        };
+
+        // 1->2->4 and 1->3->4: BestEffort avoids the congested edge 1->2.
+        let graph = graph_of(&local, &[2, 3]);
+        let best_effort = dijkstra::compute_on_graph(
+            &graph,
+            1,
+            ServiceLevel::BestEffort,
+            be_metric,
+            &cfg,
+        );
+        assert_eq!(best_effort.get(&4).map(|r| r.next_hop), Some(3));
+
+        // Control: without honouring the bit the cheaper 1->2 edge wins.
+        let honor_off = OverlayConfig::new(vec![]).with_route_congestion_honor(false);
+        let control = dijkstra::compute_on_graph(
+            &graph,
+            1,
+            ServiceLevel::BestEffort,
+            be_metric,
+            &honor_off,
+        );
+        assert_eq!(control.get(&4).map(|r| r.next_hop), Some(2));
+
+        // Peer 3 removed: only the congested edge 1->2 remains.
+        let local_only_2 = {
+            let mut only_2 = before[..1].to_vec();
+            apply_congestion(&mut only_2, &table, &cfg);
+            LsaEntry::from_pb(&build_local_lsa(&emitter, &only_2, false, &cfg).to_pb())
+                .expect("local lsa decodes")
+        };
+        let graph = graph_of(&local_only_2, &[2]);
+        assert_eq!(link_to(&local_only_2, 2).load.congested_levels(), be);
+
+        // The filtered BestEffort Dijkstra table has no route; the BE bit does
+        // not touch the Reliable table, which still reaches 4.
+        let best_effort = dijkstra::compute_on_graph(
+            &graph,
+            1,
+            ServiceLevel::BestEffort,
+            be_metric,
+            &cfg,
+        );
+        assert!(!best_effort.contains_key(&4));
+        let reliable_table = dijkstra::compute_on_graph(
+            &graph,
+            1,
+            ServiceLevel::Reliable,
+            reliable_metric,
+            &cfg,
+        );
+        assert_eq!(reliable_table.get(&4).map(|r| r.next_hop), Some(2));
+
+        // With only the BE-congested edge 1->2, congestion is a preference and
+        // not an exclusion: node 4 is reachable only over the congested edge,
+        // so it must still get a BestEffort route over it (it would otherwise
+        // get no voice at all). Policy change: this used to assert `None`.
+        let tables = RoutingTables::from_graph(&graph, 1, &cfg);
+        assert!(tables.for_level(ServiceLevel::BestEffort).contains_key(&4));
+        let lookup_be = tables.lookup(4, ServiceLevel::BestEffort).map(|r| r.next_hop);
+        assert_eq!(lookup_be, Some(2));
+        assert_eq!(
+            tables.lookup(4, ServiceLevel::Reliable).map(|r| r.next_hop),
+            Some(2)
+        );
+
+        // All levels latched on 1->2 and peer 3 removed: the filtered Reliable
+        // table drops 4, and the degraded fallback still reaches it via 2.
+        let local_all = {
+            let mut only_2 = before[..1].to_vec();
+            apply_congestion(&mut only_2, &table_all, &cfg);
+            LsaEntry::from_pb(&build_local_lsa(&emitter, &only_2, false, &cfg).to_pb())
+                .expect("local lsa decodes")
+        };
+        assert_eq!(
+            link_to(&local_all, 2).load.congested_levels(),
+            reliable | rll | be
+        );
+        let graph = graph_of(&local_all, &[2]);
+        let reliable_table = dijkstra::compute_on_graph(
+            &graph,
+            1,
+            ServiceLevel::Reliable,
+            reliable_metric,
+            &cfg,
+        );
+        assert!(!reliable_table.contains_key(&4));
+        let tables = RoutingTables::from_graph(&graph, 1, &cfg);
+        assert!(!tables.for_level(ServiceLevel::Reliable).contains_key(&4));
+        assert_eq!(
+            tables.lookup(4, ServiceLevel::Reliable).map(|r| r.next_hop),
+            Some(2)
         );
     }
 

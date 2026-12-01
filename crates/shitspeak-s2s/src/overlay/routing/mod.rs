@@ -35,6 +35,14 @@ impl RoutingTableKey {
     }
 }
 
+/// Congestion-rescued BestEffort destinations of one metric and the
+/// congestion-ignoring adjacency their path-aware lookups use.
+#[derive(Clone)]
+struct BestEffortRescue {
+    destinations: HashSet<NodeIdentifier>,
+    adjacency: HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+}
+
 /// One snapshot of the service-level tables for every routing metric.
 #[derive(Clone)]
 pub struct RoutingTables {
@@ -45,6 +53,18 @@ pub struct RoutingTables {
     /// cannot reach (`dijkstra::degraded_fallback_on_graph`). Only consulted
     /// by Reliable/RLL lookups, never by BestEffort.
     degraded: HashMap<RoutingTableKey, HashMap<NodeIdentifier, RouteEntry>>,
+    /// Per metric: destinations the BestEffort table lacks only because every
+    /// BestEffort path is loss-excluded (loss, origin latch; never congestion,
+    /// which is only a preference, see `best_effort_rescue`). BestEffort
+    /// lookups of these return `None` instead of falling back to the
+    /// Reliable/RLL tables; the fallback stays for structural absence.
+    best_effort_excluded: HashMap<RoutingMetric, HashSet<NodeIdentifier>>,
+    /// Per metric: destinations whose BestEffort route was merged in by the
+    /// congestion rescue (`dijkstra::best_effort_congestion_rescue_on_graph`)
+    /// because every path to them is congested, with the BestEffort adjacency
+    /// that ignores the congestion bit. Path-aware lookups of exactly these
+    /// destinations search that adjacency.
+    best_effort_rescue: HashMap<RoutingMetric, BestEffortRescue>,
     voice_alternates: Arc<Mutex<HashMap<(NodeIdentifier, NodeIdentifier), Option<RouteEntry>>>>,
     #[cfg(test)]
     voice_alternate_searches: Arc<AtomicU64>,
@@ -68,6 +88,8 @@ impl Default for RoutingTables {
             tables,
             adjacency,
             degraded: HashMap::new(),
+            best_effort_excluded: HashMap::new(),
+            best_effort_rescue: HashMap::new(),
             voice_alternates: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             voice_alternate_searches: Arc::new(AtomicU64::new(0)),
@@ -99,7 +121,11 @@ impl RoutingTables {
                 let degraded = dijkstra::degraded_fallback_on_graph(
                     graph, self_id, level, metric, cfg, &table,
                 );
-                out.insert_table_with_adjacency(metric, level, table, adjacency);
+                if level == ServiceLevel::BestEffort {
+                    out.install_best_effort(graph, self_id, metric, cfg, table, adjacency);
+                } else {
+                    out.insert_table_with_adjacency(metric, level, table, adjacency);
+                }
                 out.insert_degraded(metric, level, degraded);
             }
         }
@@ -129,6 +155,63 @@ impl RoutingTables {
         self.adjacency.insert(key, adjacency);
     }
 
+    /// Install the BestEffort table of `metric`. `table` is the filtered
+    /// Dijkstra table. Congestion is a preference and loss exclusion is hard:
+    /// destinations the table lacks only because of the congestion bit are
+    /// merged in over the congestion-ignoring graph (destinations the table
+    /// has are never replaced), and only what is then still missing, that is
+    /// loss-excluded destinations, blocks the Reliable/RLL lookup fallback.
+    pub(crate) fn install_best_effort(
+        &mut self,
+        graph: &RoutingGraph,
+        self_id: NodeIdentifier,
+        metric: RoutingMetric,
+        cfg: &OverlayConfig,
+        mut table: HashMap<NodeIdentifier, RouteEntry>,
+        adjacency: HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+    ) {
+        match dijkstra::best_effort_congestion_rescue_on_graph(graph, self_id, metric, cfg, &table)
+        {
+            Some(rescue) => {
+                let destinations = rescue.routes.keys().copied().collect();
+                table.extend(rescue.routes);
+                self.best_effort_rescue.insert(
+                    metric,
+                    BestEffortRescue {
+                        destinations,
+                        adjacency: rescue.adjacency,
+                    },
+                );
+            }
+            None => {
+                self.best_effort_rescue.remove(&metric);
+            }
+        }
+        self.insert_best_effort_excluded(
+            metric,
+            dijkstra::best_effort_excluded_on_graph(graph, self_id, cfg, &table),
+        );
+        self.insert_table_with_adjacency(metric, ServiceLevel::BestEffort, table, adjacency);
+    }
+
+    /// Adjacency a path-aware lookup of `dst` searches in table `key`: the
+    /// congestion-ignoring BestEffort adjacency for a congestion-rescued
+    /// destination (it has no path in the filtered one), else the filtered
+    /// adjacency of `key`.
+    fn adjacency_for_lookup(
+        &self,
+        key: &RoutingTableKey,
+        dst: NodeIdentifier,
+    ) -> Option<&HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>> {
+        if key.level == ServiceLevel::BestEffort
+            && let Some(rescue) = self.best_effort_rescue.get(&key.metric)
+            && rescue.destinations.contains(&dst)
+        {
+            return Some(&rescue.adjacency);
+        }
+        self.adjacency.get(key)
+    }
+
     /// Install the last-resort routes of a Reliable/RLL table. Empty maps and
     /// BestEffort are not stored.
     pub(crate) fn insert_degraded(
@@ -143,6 +226,58 @@ impl RoutingTables {
         } else {
             self.degraded.insert(key, degraded);
         }
+    }
+
+    /// Install the loss-excluded BestEffort destinations of `metric`
+    /// (`dijkstra::best_effort_excluded_on_graph`). An empty set is not stored.
+    pub(crate) fn insert_best_effort_excluded(
+        &mut self,
+        metric: RoutingMetric,
+        excluded: HashSet<NodeIdentifier>,
+    ) {
+        if excluded.is_empty() {
+            self.best_effort_excluded.remove(&metric);
+        } else {
+            self.best_effort_excluded.insert(metric, excluded);
+        }
+    }
+
+    /// Whether a BestEffort lookup of `dst` under `metric` must not fall back
+    /// to the Reliable/RLL tables.
+    fn best_effort_excluded(&self, metric: RoutingMetric, dst: NodeIdentifier) -> bool {
+        self.best_effort_excluded
+            .get(&metric)
+            .is_some_and(|excluded| excluded.contains(&dst))
+    }
+
+    /// Whether a BestEffort lookup of `dst` is confined to the BestEffort
+    /// tables: `dst` has a BestEffort route, or every BestEffort path to it is
+    /// loss-excluded. Only a destination with no BestEffort-capable path at
+    /// all may use the Reliable/RLL tables.
+    fn best_effort_confined(&self, metric: RoutingMetric, dst: NodeIdentifier) -> bool {
+        self.best_effort_excluded(metric, dst)
+            || self
+                .for_metric_level(metric, ServiceLevel::BestEffort)
+                .contains_key(&dst)
+    }
+
+    /// `metric_lookup_keys` for a path-aware lookup of `dst`, cut to the
+    /// BestEffort key when the BestEffort lookup is confined (see
+    /// `best_effort_confined`): a loss-excluded edge (or a congested one when
+    /// a clean BestEffort path exists) must not be reached through the
+    /// Reliable/RLL adjacency of a detour or alternate.
+    fn lookup_keys_for(
+        &self,
+        metric: RoutingMetric,
+        level: ServiceLevel,
+        dst: NodeIdentifier,
+    ) -> [Option<RoutingTableKey>; 3] {
+        let mut keys = Self::metric_lookup_keys(metric, level);
+        if level == ServiceLevel::BestEffort && self.best_effort_confined(metric, dst) {
+            keys[1] = None;
+            keys[2] = None;
+        }
+        keys
     }
 
     /// Last-resort route of a Reliable/RLL lookup, from the degraded tables of
@@ -195,7 +330,25 @@ impl RoutingTables {
                 self.voice_alternate_searches
                     .fetch_add(1, Ordering::Relaxed);
                 let alternates = self.routes_avoiding_first_hop_for_key(self_id, key, primary_hop);
+                // Congestion-rescued destinations have no path in the filtered
+                // BestEffort adjacency: their alternates come from the
+                // congestion-ignoring one.
+                let rescue = self
+                    .best_effort_rescue
+                    .get(&key.metric)
+                    .filter(|rescue| {
+                        key.level == ServiceLevel::BestEffort
+                            && destinations
+                                .iter()
+                                .any(|destination| rescue.destinations.contains(destination))
+                    });
+                let rescue_alternates = rescue.map(|rescue| {
+                    self.routes_avoiding_first_hop_on(&rescue.adjacency, self_id, primary_hop)
+                });
                 for destination in destinations {
+                    if key.level != level && self.best_effort_confined(metric, *destination) {
+                        continue;
+                    }
                     let cache_key = (*destination, primary_hop);
                     if voice_alternates
                         .get(&cache_key)
@@ -203,6 +356,14 @@ impl RoutingTables {
                     {
                         continue;
                     }
+                    let alternates = match (rescue, rescue_alternates.as_ref()) {
+                        (Some(rescue), Some(rescued_routes))
+                            if rescue.destinations.contains(destination) =>
+                        {
+                            rescued_routes
+                        }
+                        _ => &alternates,
+                    };
                     if let Some(alternate) = alternates.get(destination) {
                         debug_assert_ne!(alternate.next_hop, primary_hop);
                         voice_alternates.insert(cache_key, Some(*alternate));
@@ -266,7 +427,11 @@ impl RoutingTables {
     /// satisfy the request without losing the *reliability* property:
     ///
     /// * `BestEffort` → fall back to `Reliable`, then `ReliableLowLatency`.
-    ///   (Either is strictly better.)
+    ///   (Either is strictly better.) Only when the destination has no
+    ///   BestEffort-capable path at all: a destination whose BestEffort paths
+    ///   are all loss-excluded (loss, origin latch) returns `None`. A congested
+    ///   BestEffort edge is a preference only: a destination reachable only
+    ///   over congested edges keeps a BestEffort route (`install_best_effort`).
     /// * `Reliable` → fall back to `ReliableLowLatency` (KCP/QUIC are
     ///   reliable too). NEVER falls back to `BestEffort` — that would
     ///   silently downgrade a reliable request to one that may drop.
@@ -285,6 +450,11 @@ impl RoutingTables {
             .get(&dst)
         {
             return Some(*e);
+        }
+        if level == ServiceLevel::BestEffort
+            && self.best_effort_excluded(RoutingMetric::default_for_level(level), dst)
+        {
+            return None;
         }
         match level {
             ServiceLevel::BestEffort => self
@@ -346,6 +516,9 @@ impl RoutingTables {
         if let Some(e) = self.for_metric_level(metric, level).get(&dst) {
             return Some(*e);
         }
+        if level == ServiceLevel::BestEffort && self.best_effort_excluded(metric, dst) {
+            return None;
+        }
         match level {
             ServiceLevel::BestEffort => self
                 .for_metric_level(metric, ServiceLevel::Reliable)
@@ -396,7 +569,7 @@ impl RoutingTables {
         if dst == self_id || path_trace.contains(&dst) {
             return None;
         }
-        for key in Self::metric_lookup_keys(metric, level).iter().flatten() {
+        for key in self.lookup_keys_for(metric, level, dst).iter().flatten() {
             if let Some(entry) = self.lookup_path_aware_for_key(self_id, dst, key, path_trace, None)
             {
                 return Some(entry);
@@ -417,7 +590,7 @@ impl RoutingTables {
         if dst == self_id || path_trace.contains(&dst) {
             return None;
         }
-        for key in Self::metric_lookup_keys(metric, level).iter().flatten() {
+        for key in self.lookup_keys_for(metric, level, dst).iter().flatten() {
             if let Some(entry) =
                 self.lookup_path_aware_for_key(self_id, dst, key, path_trace, Some(avoid_next_hop))
             {
@@ -446,7 +619,7 @@ impl RoutingTables {
         {
             return None;
         }
-        for key in Self::metric_lookup_keys(metric, level).iter().flatten() {
+        for key in self.lookup_keys_for(metric, level, dst).iter().flatten() {
             if let Some(entry) =
                 self.lookup_via_first_hop_for_key(self_id, dst, key, path_trace, first_hop)
             {
@@ -493,14 +666,25 @@ impl RoutingTables {
     ) -> Vec<RouteEntry> {
         let mut first_hops = HashSet::new();
         for key in Self::metric_lookup_keys(metric, level).iter().flatten() {
-            if let Some(edges) = self
-                .adjacency
-                .get(key)
-                .and_then(|adjacency| adjacency.get(&self_id))
-            {
-                first_hops.extend(edges.iter().filter_map(|(neighbor, _)| {
-                    (!path_trace.contains(neighbor) && *neighbor != self_id).then_some(*neighbor)
-                }));
+            // A congestion-rescued destination is reachable over the
+            // congestion-ignoring adjacency only, so its first hops count too.
+            let rescue = self
+                .best_effort_rescue
+                .get(&key.metric)
+                .filter(|rescue| {
+                    key.level == ServiceLevel::BestEffort
+                        && destinations
+                            .iter()
+                            .any(|destination| rescue.destinations.contains(destination))
+                })
+                .map(|rescue| &rescue.adjacency);
+            for adjacency in self.adjacency.get(key).into_iter().chain(rescue) {
+                if let Some(edges) = adjacency.get(&self_id) {
+                    first_hops.extend(edges.iter().filter_map(|(neighbor, _)| {
+                        (!path_trace.contains(neighbor) && *neighbor != self_id)
+                            .then_some(*neighbor)
+                    }));
+                }
             }
         }
         let mut routes = first_hops
@@ -539,7 +723,7 @@ impl RoutingTables {
         path_trace: &HashSet<NodeIdentifier>,
         first_hop: NodeIdentifier,
     ) -> Option<RouteEntry> {
-        let adjacency = self.adjacency.get(key)?;
+        let adjacency = self.adjacency_for_lookup(key, dst)?;
         let first_edge = adjacency
             .get(&self_id)?
             .iter()
@@ -621,7 +805,7 @@ impl RoutingTables {
         path_trace: &HashSet<NodeIdentifier>,
         avoid_first_hop: Option<NodeIdentifier>,
     ) -> Option<RouteEntry> {
-        let adjacency = self.adjacency.get(key)?;
+        let adjacency = self.adjacency_for_lookup(key, dst)?;
         if adjacency.is_empty() {
             return None;
         }
@@ -687,6 +871,15 @@ impl RoutingTables {
         let Some(adjacency) = self.adjacency.get(key) else {
             return HashMap::new();
         };
+        self.routes_avoiding_first_hop_on(adjacency, self_id, avoid_first_hop)
+    }
+
+    fn routes_avoiding_first_hop_on(
+        &self,
+        adjacency: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+        self_id: NodeIdentifier,
+        avoid_first_hop: NodeIdentifier,
+    ) -> HashMap<NodeIdentifier, RouteEntry> {
         if adjacency.is_empty() {
             return HashMap::new();
         }

@@ -34,6 +34,7 @@ use super::connection::{
 };
 use super::connection::{DATAGRAM_LANE_SHED_HARD_THRESHOLD, DATAGRAM_LANE_SHED_THRESHOLD};
 use super::connection::{OutboundEnvelope, TransportPayloadPlan};
+use super::latest_wins_queue::SojournTracker;
 use super::duplicate_identity::{
     DuplicateIdentityEvidence, DuplicateIdentitySignal, IdentityLivenessOracle, InitialSeedDials,
     SELF_LOOP_ACCEPT_GRACE, SelfLoopRegistry,
@@ -833,6 +834,75 @@ fn datagram_lane_congestion(
             .unwrap_or_default(),
         queueing_delay: link.and_then(LinkMetrics::queueing_delay_us).map(micros),
         rtt_baseline: link.and_then(LinkMetrics::rtt_baseline_us).map(micros),
+    }
+}
+
+/// Local congestion and capacity evidence on the link to one peer, read from
+/// metrics the transport already keeps: standing send-queue delay of the
+/// datagram and stream lanes, datagram sheds, and the passive delivery rate per
+/// stream transport. The overlay turns it into advertised link load.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkLoadSnapshot {
+    datagram_standing_delay: Duration,
+    datagram_sheds: usize,
+    stream_standing_delay: Duration,
+    has_datagram_lane: bool,
+    has_stream_lane: bool,
+    delivery_rates_bps: enum_map::EnumMap<TransportKind, u64>,
+}
+
+impl LinkLoadSnapshot {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        datagram_standing_delay: Duration,
+        datagram_sheds: usize,
+        stream_standing_delay: Duration,
+        has_datagram_lane: bool,
+        has_stream_lane: bool,
+        delivery_rates_bps: &[(TransportKind, u64)],
+    ) -> Self {
+        let mut rates = enum_map::EnumMap::default();
+        for (transport, bps) in delivery_rates_bps {
+            rates[*transport] = *bps;
+        }
+        Self {
+            datagram_standing_delay,
+            datagram_sheds,
+            stream_standing_delay,
+            has_datagram_lane,
+            has_stream_lane,
+            delivery_rates_bps: rates,
+        }
+    }
+
+    /// Standing queue delay of the best-effort datagram lane (max over the
+    /// live UDP and QUIC lanes).
+    pub fn datagram_standing_delay(&self) -> Duration {
+        self.datagram_standing_delay
+    }
+
+    /// Datagram frames shed at the send path within the shed window.
+    pub fn datagram_sheds(&self) -> usize {
+        self.datagram_sheds
+    }
+
+    /// Standing queue delay of the reliable stream lanes (Regular and
+    /// HighPriority).
+    pub fn stream_standing_delay(&self) -> Duration {
+        self.stream_standing_delay
+    }
+
+    pub fn has_datagram_lane(&self) -> bool {
+        self.has_datagram_lane
+    }
+
+    pub fn has_stream_lane(&self) -> bool {
+        self.has_stream_lane
+    }
+
+    /// Windowed-max delivery rate in bytes/sec on `transport`; 0 = no estimate.
+    pub fn delivery_rate_bps(&self, transport: TransportKind) -> u64 {
+        self.delivery_rates_bps[transport]
     }
 }
 
@@ -2215,6 +2285,40 @@ impl ConnectionManager {
             .collect()
     }
 
+    /// Congestion and capacity evidence on the link to `node`; `None` when the
+    /// peer is unknown.
+    pub fn link_load(&self, node: NodeIdentifier) -> Option<LinkLoadSnapshot> {
+        let peer = self.inner.get_peer(node)?;
+        let now = Instant::now();
+        let lanes: Vec<Duration> = [TransportKind::Udp, TransportKind::Quic]
+            .into_iter()
+            .filter_map(|transport| peer.datagram_lane_standing_delay(transport))
+            .collect();
+        // `delivery_rates_bps` stays empty until the delivery-rate estimator lands.
+        Some(LinkLoadSnapshot {
+            has_datagram_lane: !lanes.is_empty(),
+            datagram_standing_delay: lanes.into_iter().max().unwrap_or_default(),
+            datagram_sheds: peer.datagram_lane_shed_count(now),
+            stream_standing_delay: peer.stream_standing_delay(),
+            has_stream_lane: peer.live_kinds().iter().any(|kind| kind.is_stream()),
+            ..LinkLoadSnapshot::default()
+        })
+    }
+
+    /// `link_load` of every live peer, sorted by node id.
+    pub fn link_loads(&self) -> Vec<(NodeIdentifier, LinkLoadSnapshot)> {
+        let mut nodes: Vec<NodeIdentifier> = self
+            .live_peers()
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect();
+        nodes.sort_unstable();
+        nodes
+            .into_iter()
+            .filter_map(|node| self.link_load(node).map(|load| (node, load)))
+            .collect()
+    }
+
     /// Health of the best-effort datagram lane for `node` — the lane voice
     /// rides. Composite conversational pressure cannot express a hard-Blocked
     /// lane (the reliable fallback can look clean while voice has no datagram
@@ -3535,6 +3639,10 @@ struct OutboundScheduler {
     consecutive_high_priority: usize,
     next_id: u64,
     next_purge_lane: usize,
+    /// Minimum-wait tracker over dispatched Reliable/ReliableLowLatency
+    /// Regular and HighPriority frames (the stream standing delay). BestEffort
+    /// and Control frames dispatch near-instantly and would mask a standing queue.
+    sojourn: SojournTracker,
 }
 
 struct SchedulerNode {
@@ -3717,7 +3825,13 @@ impl OutboundScheduler {
         while attempts < max_attempts {
             if !control_blocked {
                 attempts += 1;
-                match try_dispatch_lane(&mut self.control, peer, selection, false) {
+                match try_dispatch_lane(
+                    &mut self.control,
+                    peer,
+                    selection,
+                    false,
+                    &mut self.sojourn,
+                ) {
                     DispatchAttempt::Dispatched => {
                         made_progress = true;
                         continue;
@@ -3741,7 +3855,13 @@ impl OutboundScheduler {
                 }
                 attempts += 1;
                 let allow_regular_backlog = !first.2 && regular_first;
-                match try_dispatch_lane(first.0, peer, selection, allow_regular_backlog) {
+                match try_dispatch_lane(
+                    first.0,
+                    peer,
+                    selection,
+                    allow_regular_backlog,
+                    &mut self.sojourn,
+                ) {
                     DispatchAttempt::Dispatched => {
                         made_progress = true;
                         if first.2 {
@@ -3772,7 +3892,13 @@ impl OutboundScheduler {
                 }
                 attempts += 1;
                 let allow_regular_backlog = !second.2 && regular_first;
-                match try_dispatch_lane(second.0, peer, selection, allow_regular_backlog) {
+                match try_dispatch_lane(
+                    second.0,
+                    peer,
+                    selection,
+                    allow_regular_backlog,
+                    &mut self.sojourn,
+                ) {
                     DispatchAttempt::Dispatched => {
                         made_progress = true;
                         if second.2 {
@@ -3804,8 +3930,28 @@ impl OutboundScheduler {
         }
         if self.is_empty() {
             self.consecutive_high_priority = 0;
+            self.sojourn.mark_drained(Instant::now());
         }
         attempts >= max_attempts && !self.is_empty()
+    }
+
+    /// Standing queue delay of the reliable stream lanes: the minimum wait of
+    /// frames dispatched over the last interval, or the oldest waiting frame's
+    /// age once it has waited a whole interval (a blocked dispatch produces no
+    /// wait samples at all). Zero when nothing is queued.
+    fn standing_delay(&mut self, now: Instant) -> Duration {
+        if self.is_empty() {
+            self.sojourn.mark_drained(now);
+            return Duration::ZERO;
+        }
+        let head_age = |lane: &SchedulerLane| {
+            lane.head
+                .and_then(|id| lane.nodes.get(&id))
+                .map(|node| now.saturating_duration_since(node.queued.enqueued_at()))
+                .unwrap_or_default()
+        };
+        let age = head_age(&self.high_priority).max(head_age(&self.regular));
+        self.sojourn.standing_with_head_age(now, age)
     }
 }
 
@@ -3814,17 +3960,25 @@ fn try_dispatch_lane(
     peer: &Arc<PeerState>,
     selection: TransportSelectionConfig,
     allow_regular_backlog: bool,
+    sojourn: &mut SojournTracker,
 ) -> DispatchAttempt {
     let Some((id, node)) = lane.pop_front() else {
         return DispatchAttempt::Empty;
     };
     let queued = node.queued;
     let class = queued.item().class();
+    let level = queued.item().level();
     let queue_age = queued.enqueued_at().elapsed();
     match queued.try_consume(|envelope| {
         try_dispatch_envelope_with_policy(peer, envelope, selection, allow_regular_backlog)
     }) {
         Ok(()) => {
+            // Only reliable stream frames feed the stream standing delay:
+            // BestEffort and Control frames dispatch near-instantly and would
+            // hide a standing queue behind a near-zero minimum.
+            if level != ServiceLevel::BestEffort && class != MessageClass::Control {
+                sojourn.observe(queue_age, false, Instant::now());
+            }
             trace!(
                 peer = %peer.node_id(),
                 ?class,
@@ -3894,6 +4048,9 @@ async fn run_peer_outbound_dispatcher(
             TransportSelectionConfig::from_config(inner.cfg()),
             MAX_OUTBOUND_DISPATCH_ATTEMPTS_PER_TURN,
         );
+        // The retry tick (armed while the scheduler is non-empty) re-runs this
+        // loop, so a stalled queue keeps republishing its growing head age.
+        peer.publish_stream_standing_delay(scheduler.standing_delay(Instant::now()));
 
         if scheduler.is_empty() && receiver.is_closed() {
             return;
@@ -4427,6 +4584,7 @@ fn try_dispatch_envelope_with_policy(
                     );
                 }
                 if outcome.evicted_items() > 0 {
+                    note_datagram_evictions(peer, outcome.evicted_items());
                     if quic_v2_datagram {
                         for _ in 0..outcome.evicted_items() {
                             sender.record_quic_datagram_drop();
@@ -4579,6 +4737,16 @@ fn try_dispatch_envelope_with_policy(
     Err(envelope)
 }
 
+/// Feeds enqueue-time evictions (expired or over-cap frames purged from a
+/// datagram lane) into the peer's shed signal. At most
+/// `DATAGRAM_LANE_SHED_HARD_THRESHOLD` are recorded per call: that already
+/// saturates every consumer, and it bounds the shed window under a purge storm.
+fn note_datagram_evictions(peer: &PeerState, evicted: usize) {
+    for _ in 0..evicted.min(DATAGRAM_LANE_SHED_HARD_THRESHOLD) {
+        peer.record_datagram_lane_shed();
+    }
+}
+
 fn record_datagram_enqueue_result(
     peer: &PeerState,
     sender: &SessionSender,
@@ -4593,6 +4761,7 @@ fn record_datagram_enqueue_result(
                     DatagramPathEvidenceEvent::EnqueueAccepted,
                 );
             }
+            note_datagram_evictions(peer, outcome.evicted_items());
             for _ in 0..outcome.evicted_items() {
                 sender.record_quic_datagram_drop();
                 super::metrics::record_quic_datagram_drop(
@@ -4839,7 +5008,13 @@ pub(crate) fn adaptive_lane_bytes(
 
 fn outbound_queue_bytes(cfg: &TransportConfig) -> usize {
     let budget = AdaptiveQueueBudget::auto();
-    adaptive_lane_bytes(budget.max_bytes(), cfg.outbound_capacity(), 50)
+    let bytes = adaptive_lane_bytes(budget.max_bytes(), cfg.outbound_capacity(), 50);
+    // 0 keeps the legacy sizing; otherwise a per-peer ceiling bounds the
+    // node-wide worst case at (peers x cap).
+    match cfg.outbound_queue_peer_max_bytes() {
+        0 => bytes,
+        cap => bytes.min(cap),
+    }
 }
 
 fn test_outbound_queue_with_bytes(
@@ -6287,6 +6462,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn outbound_queue_bytes_is_capped_per_peer() {
+        let cfg = TransportConfig::new("ca.pem".into(), "cert.pem".into(), "key.pem".into());
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), 8 * 1024 * 1024);
+        let bytes = outbound_queue_bytes(&cfg);
+        assert!(
+            bytes <= 8 * 1024 * 1024,
+            "per-peer outbound budget {bytes} exceeds the 8 MiB cap"
+        );
+    }
+
+    #[test]
+    fn outbound_queue_bytes_zero_cap_keeps_legacy_sizing() {
+        let cfg = TransportConfig::new("ca.pem".into(), "cert.pem".into(), "key.pem".into())
+            .with_outbound_queue_peer_max_bytes(0);
+        assert_eq!(
+            outbound_queue_bytes(&cfg),
+            adaptive_lane_bytes(
+                AdaptiveQueueBudget::auto().max_bytes(),
+                cfg.outbound_capacity(),
+                50
+            )
+        );
+    }
+
     #[tokio::test]
     async fn conversational_path_pressure_sees_congestion_without_loss() {
         let (transport, _receivers) =
@@ -6368,6 +6568,187 @@ mod tests {
         assert_eq!(grade(0, 0, Some(60), Some(300)), 0, "25% of a 300 ms path");
         assert_eq!(grade(0, 0, Some(150), Some(300)), 2);
         assert_eq!(grade(0, 0, Some(10_000), Some(20)), 2, "never a failed hop");
+    }
+
+    #[tokio::test]
+    async fn link_load_of_unknown_peer_is_none_and_fresh_peer_is_default() {
+        let (transport, _receivers) =
+            ConnectionManager::test_with_live_streams(1, 2, &[TransportKind::Udp]);
+        assert_eq!(transport.link_load(99), None);
+        let load = transport.link_load(2).expect("live peer");
+        assert_eq!(load, LinkLoadSnapshot::default());
+        assert_eq!(load.datagram_standing_delay(), Duration::ZERO);
+        assert_eq!(load.datagram_sheds(), 0);
+        assert_eq!(load.stream_standing_delay(), Duration::ZERO);
+        assert!(!load.has_datagram_lane());
+        assert!(!load.has_stream_lane());
+        assert_eq!(load.delivery_rate_bps(TransportKind::Tcp), 0);
+        assert_eq!(load.delivery_rate_bps(TransportKind::Quic), 0);
+        let loads = transport.link_loads();
+        assert_eq!(loads, vec![(2, LinkLoadSnapshot::default())]);
+
+        let populated = LinkLoadSnapshot::for_test(
+            Duration::from_millis(70),
+            4,
+            Duration::from_millis(900),
+            true,
+            true,
+            &[(TransportKind::Quic, 123_456)],
+        );
+        assert_eq!(populated.datagram_standing_delay(), Duration::from_millis(70));
+        assert_eq!(populated.datagram_sheds(), 4);
+        assert_eq!(populated.stream_standing_delay(), Duration::from_millis(900));
+        assert!(populated.has_datagram_lane());
+        assert!(populated.has_stream_lane());
+        assert_eq!(populated.delivery_rate_bps(TransportKind::Quic), 123_456);
+        assert_eq!(populated.delivery_rate_bps(TransportKind::Tcp), 0);
+        assert_ne!(populated, LinkLoadSnapshot::default());
+    }
+
+    #[test]
+    fn note_datagram_evictions_feeds_the_shed_signal() {
+        let (peer, _receivers) = peer_with_live_transports(&[TransportKind::Udp]);
+        assert!(!peer.datagram_lane_shedding(Instant::now()));
+        note_datagram_evictions(&peer, 0);
+        assert_eq!(peer.datagram_lane_shed_count(Instant::now()), 0);
+        note_datagram_evictions(&peer, 2);
+        assert_eq!(peer.datagram_lane_shed_count(Instant::now()), 2);
+        assert!(peer.datagram_lane_shedding(Instant::now()));
+        // A purge storm is bounded: at most the hard threshold is recorded per call.
+        note_datagram_evictions(&peer, 1_000_000);
+        assert!(
+            peer.datagram_lane_shed_count(Instant::now()) <= 2 + DATAGRAM_LANE_SHED_HARD_THRESHOLD
+        );
+    }
+
+    fn queued_routed_envelope(
+        level: ServiceLevel,
+        class: MessageClass,
+        payload: &'static [u8],
+    ) -> Queued<OutboundEnvelope> {
+        let budget = AdaptiveQueueBudget::new(1 << 20);
+        let (sender, mut receiver) = AdaptiveQueueSender::new(budget.split(1 << 20));
+        sender
+            .try_send(OutboundEnvelope::routed_with_payloads(
+                level,
+                RoutingMetric::default_for_level(level),
+                class,
+                TransportPayloadPlan::new(Bytes::from_static(payload)),
+                SendOptions::default(),
+            ))
+            .expect("test envelope should fit");
+        receiver
+            .try_recv_queued()
+            .expect("test envelope should be queued")
+    }
+
+    #[test]
+    fn scheduler_standing_delay_is_zero_when_empty() {
+        let mut scheduler = OutboundScheduler::default();
+        assert_eq!(scheduler.standing_delay(Instant::now()), Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(scheduler.standing_delay(Instant::now()), Duration::ZERO);
+    }
+
+    #[test]
+    fn scheduler_standing_delay_reports_head_age_when_dispatch_is_blocked() {
+        let (peer, _receivers) = peer_with_live_transports(&[TransportKind::Tcp]);
+        fill_stream_queue(&peer, TransportKind::Tcp, 1024 * 1024 - 512);
+        let mut scheduler = OutboundScheduler::default();
+        scheduler.push(queued_envelope(
+            TransportKind::Tcp,
+            MessageClass::Regular,
+            b"blocked regular",
+            SendOptions::default(),
+        ));
+        scheduler.dispatch_ready(&peer, TransportRoutingPolicy::default().into(), 128);
+        assert_eq!(scheduler.regular.len(), 1, "the frame must stay blocked");
+        assert!(scheduler.standing_delay(Instant::now()) < Duration::from_millis(100));
+
+        // Nothing dequeues, so no wait samples exist: the head's age is the signal.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(scheduler.standing_delay(Instant::now()) >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn scheduler_standing_delay_ignores_best_effort_and_control_frames() {
+        let (peer, _tcp_receivers) = peer_with_live_transports(&[TransportKind::Tcp]);
+        let _quic_receivers = install_test_quic_v2(&peer, socket("127.0.0.1:64741"), 1400);
+        fill_stream_queue(&peer, TransportKind::Tcp, 1024 * 1024 - 512);
+        let mut scheduler = OutboundScheduler::default();
+        scheduler.push(queued_routed_envelope(
+            ServiceLevel::BestEffort,
+            MessageClass::HighPriority,
+            b"voice",
+        ));
+        scheduler.push(queued_envelope(
+            TransportKind::Quic,
+            MessageClass::Control,
+            b"control",
+            SendOptions::default(),
+        ));
+        // Both wait far longer than a sojourn interval before dispatch.
+        std::thread::sleep(Duration::from_millis(400));
+        // A blocked reliable frame keeps the scheduler non-empty, so a clean
+        // drain does not mask what the tracker was fed.
+        scheduler.push(queued_envelope(
+            TransportKind::Tcp,
+            MessageClass::Regular,
+            b"blocked regular",
+            SendOptions::default(),
+        ));
+        scheduler.dispatch_ready(&peer, TransportRoutingPolicy::default().into(), 128);
+        assert!(scheduler.control.is_empty(), "control frame dispatched");
+        assert!(scheduler.high_priority.is_empty(), "voice frame dispatched");
+        assert_eq!(scheduler.regular.len(), 1, "the reliable frame stays blocked");
+
+        // The completed interval must not have seen the 400 ms BestEffort or
+        // Control waits (the blocked head is only ~110 ms old here).
+        std::thread::sleep(Duration::from_millis(110));
+        let standing = scheduler.standing_delay(Instant::now());
+        assert!(
+            standing < Duration::from_millis(300),
+            "BestEffort/Control waits leaked into the stream sojourn tracker: {standing:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn link_load_reports_datagram_standing_delay_sheds_and_stream_delay() {
+        let (transport, _receivers) =
+            ConnectionManager::test_with_live_streams(1, 2, &[TransportKind::Tcp]);
+        let peer = transport.inner.get_peer(2).expect("peer");
+        let (datagram_tx, _datagram_rx) =
+            super::super::latest_wins_queue::latest_wins_queue_unbounded();
+        peer.install_stream(ActiveStream::new_latest_wins(
+            TransportKind::Udp,
+            None,
+            datagram_tx.clone(),
+            CancellationToken::new(),
+            false,
+        ));
+        datagram_tx
+            .try_send(OutboundFrame::new(
+                ServiceLevel::BestEffort,
+                MessageClass::HighPriority,
+                Bytes::from_static(b"voice"),
+            ))
+            .expect("datagram enqueue");
+        for _ in 0..3 {
+            peer.record_datagram_lane_shed();
+        }
+
+        // The datagram queue never drains: its head's age is the standing delay.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The peer's own outbound dispatcher republishes the (empty) stream
+        // standing delay whenever it runs, so publish after the last await and
+        // read back without yielding (current-thread runtime).
+        peer.publish_stream_standing_delay(Duration::from_millis(750));
+        let load = transport.link_load(2).expect("live peer");
+        assert!(load.has_datagram_lane());
+        assert!(load.has_stream_lane());
+        assert!(load.datagram_standing_delay() >= Duration::from_millis(100));
+        assert_eq!(load.datagram_sheds(), 3);
+        assert_eq!(load.stream_standing_delay(), Duration::from_millis(750));
     }
 
     #[tokio::test]

@@ -26,7 +26,7 @@ use super::adaptive_queue::{
 };
 use super::latest_wins_queue::{
     LatestWinsQueueItem, LatestWinsReceiver, LatestWinsSendError, LatestWinsSender,
-    latest_wins_queue_unbounded,
+    latest_wins_queue_deadline_bounded,
 };
 use super::metrics::{
     DatagramPathEvidenceSnapshot, DatagramPathHealthReason, DatagramPathHealthSnapshot,
@@ -247,6 +247,10 @@ impl LatestWinsQueueItem for OutboundFrame {
             self.payload.clone(),
         )
         .encoded_len()
+    }
+
+    fn is_expired_at(&self, now: Instant) -> bool {
+        self.options.is_expired_at(now)
     }
 }
 
@@ -978,12 +982,32 @@ pub(crate) enum SessionTrySendError {
     UnsupportedPath,
 }
 
+/// Default byte ceiling of a QUIC DATAGRAM lane's queue (matches the
+/// `datagram_lane_max_bytes` default).
+pub(crate) const DEFAULT_DATAGRAM_LANE_MAX_BYTES: usize = 1_048_576;
+
 impl QuicV2SessionSender {
     pub(crate) fn new(
         stream_lane_bytes: usize,
         datagram_bytes: usize,
         datagram_receive_buffer_bytes: usize,
         max_datagram_size: usize,
+    ) -> (Self, QuicV2SessionReceivers) {
+        Self::new_with_datagram_cap(
+            stream_lane_bytes,
+            datagram_bytes,
+            datagram_receive_buffer_bytes,
+            max_datagram_size,
+            DEFAULT_DATAGRAM_LANE_MAX_BYTES,
+        )
+    }
+
+    pub(crate) fn new_with_datagram_cap(
+        stream_lane_bytes: usize,
+        datagram_bytes: usize,
+        datagram_receive_buffer_bytes: usize,
+        max_datagram_size: usize,
+        datagram_lane_max_bytes: usize,
     ) -> (Self, QuicV2SessionReceivers) {
         // Each reliable lane owns an independent budget. A stalled Regular
         // writer must not consume the reservation pool used by Control or
@@ -997,13 +1021,15 @@ impl QuicV2SessionSender {
             AdaptiveQueueSender::new(high_budget.split(stream_lane_bytes));
         let (regular, regular_rx) =
             AdaptiveQueueSender::new(regular_budget.split(stream_lane_bytes));
-        // The DATAGRAM lane is unbounded: `send_datagram_wait` already
-        // backpressures on quinn's datagram buffer when the wire is the
+        // The DATAGRAM lane has no byte budget of its own: `send_datagram_wait`
+        // already backpressures on quinn's datagram buffer when the wire is the
         // bottleneck, so an arbitrary app-side byte budget on top of that only
         // sheds still-viable frames. Real-time freshness is shed by frame
-        // deadline at dequeue time, which bounds the queue by offered rate ×
-        // deadline. `datagram_bytes` remains the reported send-buffer size.
-        let (datagram, datagram_rx) = latest_wins_queue_unbounded();
+        // deadline at dequeue time, and expired frames are also purged at
+        // enqueue, so a stalled drain cannot grow the queue past offered rate
+        // × deadline. `datagram_lane_max_bytes` is only a safety ceiling
+        // (0 = none). `datagram_bytes` remains the reported send-buffer size.
+        let (datagram, datagram_rx) = latest_wins_queue_deadline_bounded(datagram_lane_max_bytes);
         (
             Self {
                 control,
@@ -1646,6 +1672,9 @@ pub(crate) struct PeerState {
     /// the datagram lane, so redundancy sent over it is shed too — the FEC gate
     /// keys on this to skip parity while the lane is evicting.
     datagram_lane_sheds: Mutex<VecDeque<Instant>>,
+    /// Standing queue delay (us) of the reliable stream lanes (Regular and
+    /// HighPriority), published by the peer outbound dispatcher.
+    stream_standing_delay_us: AtomicU64,
     /// When the peer was last seen to come up or restart. Dial failures from
     /// attempts started before this describe an incarnation that was not
     /// listening yet, not the addresses themselves.
@@ -1714,6 +1743,7 @@ impl PeerState {
             udp_mtu_probe_stop_noted: AtomicBool::new(false),
             expired_outbound_drops: ExpiredOutboundDropCounters::default(),
             datagram_lane_sheds: Mutex::new(VecDeque::new()),
+            stream_standing_delay_us: AtomicU64::new(0),
             address_failures_forgotten_at: Mutex::new(None),
             transport_health_exclusions: Mutex::new(HashMap::new()),
             datagram_path_health: Mutex::new(HashMap::new()),
@@ -2761,6 +2791,18 @@ impl PeerState {
             sheds.pop_front();
         }
         sheds.len()
+    }
+
+    /// Publishes the standing delay of this peer's reliable stream lanes.
+    pub(crate) fn publish_stream_standing_delay(&self, delay: Duration) {
+        let micros = delay.as_micros().min(u128::from(u64::MAX)) as u64;
+        self.stream_standing_delay_us
+            .store(micros, Ordering::Relaxed);
+    }
+
+    /// The last published stream-lane standing delay (zero before any).
+    pub(crate) fn stream_standing_delay(&self) -> Duration {
+        Duration::from_micros(self.stream_standing_delay_us.load(Ordering::Relaxed))
     }
 
     /// Standing queue delay of the newest live `transport` session's datagram
@@ -3964,6 +4006,35 @@ mod tests {
         assert_eq!(sender.runtime_status().datagrams_dropped, 1);
     }
 
+    #[tokio::test]
+    async fn datagram_lane_purges_expired_frames_while_drain_is_stalled() {
+        let (sender, receivers) = QuicV2SessionSender::new(64 * 1024, 64 * 1024, 256 * 1024, 1200);
+        // Never read the receivers: the drain is stalled for the whole test.
+        let _receivers = receivers;
+        let session = SessionSender::QuicV2(sender.clone());
+        let frame = |ttl_ms: u64| {
+            OutboundFrame::with_options(
+                ServiceLevel::BestEffort,
+                MessageClass::Regular,
+                Bytes::from(vec![0u8; 100]),
+                SendOptions::default().expire_after(Duration::from_millis(ttl_ms)),
+            )
+        };
+        let frame_bytes = frame(5).estimated_queue_bytes();
+        for _ in 0..200 {
+            session.try_send(frame(5)).expect("enqueue");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        session.try_send(frame(5)).expect("fresh frame");
+
+        let (depth, _capacity) =
+            sender.depth_capacity(ServiceLevel::BestEffort, MessageClass::Regular);
+        assert!(
+            depth < frame_bytes * 2,
+            "expired frames must be purged at enqueue while the drain is stalled: depth={depth} frame_bytes={frame_bytes}"
+        );
+    }
+
     #[test]
     fn live_quic_v2_status_is_an_immutable_runtime_snapshot() {
         let peer = peer_for_address_tests();
@@ -4270,6 +4341,22 @@ mod tests {
             MetricsTuning::default(),
             1024 * 1024,
         )
+    }
+
+    #[test]
+    fn peer_stream_standing_delay_publish_roundtrip() {
+        let peer = peer_for_address_tests();
+        assert_eq!(peer.stream_standing_delay(), Duration::ZERO);
+        peer.publish_stream_standing_delay(Duration::from_millis(750));
+        assert_eq!(peer.stream_standing_delay(), Duration::from_millis(750));
+        peer.publish_stream_standing_delay(Duration::ZERO);
+        assert_eq!(peer.stream_standing_delay(), Duration::ZERO);
+        // Saturates instead of wrapping.
+        peer.publish_stream_standing_delay(Duration::MAX);
+        assert_eq!(
+            peer.stream_standing_delay(),
+            Duration::from_micros(u64::MAX)
+        );
     }
 
     #[test]

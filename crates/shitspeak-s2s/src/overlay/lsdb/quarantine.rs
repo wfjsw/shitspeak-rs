@@ -22,16 +22,19 @@ const LEVELS: [ServiceLevel; 3] = [
     ServiceLevel::BestEffort,
 ];
 
+/// Index of BestEffort in `LEVELS`.
+const BEST_EFFORT_INDEX: usize = 2;
+
 /// A latched exclusion: when it latched and how long it must hold.
 #[derive(Clone, Copy, Debug)]
-struct Latched {
+pub(super) struct Latched {
     since: Instant,
     hold: Duration,
 }
 
 /// Hysteresis state of one (neighbor, level).
 #[derive(Clone, Copy, Debug, Default)]
-struct LevelLatch {
+pub(super) struct LevelLatch {
     /// Start of the current continuous confident-over-enter run, while unlatched.
     pending_since: Option<Instant>,
     /// Set while the level is excluded.
@@ -40,6 +43,27 @@ struct LevelLatch {
     last_exit: Option<Instant>,
     /// Consecutive entries inside the flap window; doubles the hold.
     flaps: u32,
+}
+
+impl LevelLatch {
+    /// Whether the level is latched now.
+    pub(super) fn is_latched(&self) -> bool {
+        self.latched.is_some()
+    }
+
+    /// Forget an unlatched confirm run whose continuity is broken.
+    pub(super) fn clear_pending(&mut self) {
+        self.pending_since = None;
+    }
+
+    /// Release a latched level at once, regardless of its hold. The release
+    /// counts as an exit for flap detection, so an immediate re-entry doubles
+    /// the next hold. A level that is not latched is untouched.
+    pub(super) fn force_release(&mut self, now: Instant) {
+        if self.latched.take().is_some() {
+            self.last_exit = Some(now);
+        }
+    }
 }
 
 /// Latch state of one neighbor.
@@ -131,6 +155,19 @@ impl QuarantineTable {
         self.peers.len()
     }
 
+    /// Live neighbors whose BestEffort is loss-quarantined now. A departed
+    /// neighbor is not a usable egress even while its latch is retained.
+    pub(crate) fn best_effort_excluded_peers(&self) -> HashSet<NodeIdentifier> {
+        self.peers
+            .iter()
+            .filter(|(_, latches)| {
+                latches.departed_at.is_none()
+                    && latches.levels[BEST_EFFORT_INDEX].is_latched()
+            })
+            .map(|(peer, _)| *peer)
+            .collect()
+    }
+
     /// Earliest pending transition (confirm window end or hold end) that lies
     /// after the last `observe` time. Holds that have elapsed but still wait for
     /// clean confident evidence are not reported, so the caller cannot spin.
@@ -164,7 +201,8 @@ impl QuarantineTable {
     }
 }
 
-/// Advance one level's latch. Returns whether the level is excluded now.
+/// Advance one level's latch from loss evidence. Returns whether the level is
+/// excluded now.
 fn step_level(
     latch: &mut LevelLatch,
     now: Instant,
@@ -174,18 +212,40 @@ fn step_level(
     cfg: &OverlayConfig,
 ) -> bool {
     let confident = samples >= MIN_ROUTE_LOSS_EXCLUSION_SAMPLES;
+    let enter_ppm = cfg.route_exclusion_loss_ppm(level);
+    let exit = u64::from(enter_ppm) * u64::from(cfg.route_exclusion_exit_ratio_pct()) / 100;
+    step_latch(
+        latch,
+        now,
+        confident && loss_ppm >= enter_ppm,
+        confident && u64::from(loss_ppm) < exit,
+        cfg,
+    )
+}
+
+/// The hysteresis machine shared by the loss quarantine and the congestion
+/// latch. `enter`: the evidence is over the enter threshold (and trustworthy)
+/// now; it must hold for `route_exclusion_confirm` before the latch sets.
+/// `exit_ok`: the evidence is clean enough to release; release also needs the
+/// hold to have elapsed. A re-entry inside the flap window doubles the hold, up
+/// to `route_quarantine_hold_max`. Returns whether the latch is set now.
+pub(super) fn step_latch(
+    latch: &mut LevelLatch,
+    now: Instant,
+    enter: bool,
+    exit_ok: bool,
+    cfg: &OverlayConfig,
+) -> bool {
     if let Some(active) = latch.latched {
-        let enter = cfg.route_exclusion_loss_ppm(level) as u64;
-        let exit = enter * cfg.route_exclusion_exit_ratio_pct() as u64 / 100;
         let held = now.saturating_duration_since(active.since) >= active.hold;
-        if held && confident && (loss_ppm as u64) < exit {
+        if held && exit_ok {
             latch.latched = None;
             latch.last_exit = Some(now);
         }
         return latch.latched.is_some();
     }
 
-    if !(confident && loss_ppm >= cfg.route_exclusion_loss_ppm(level)) {
+    if !enter {
         latch.pending_since = None;
         return false;
     }
@@ -249,6 +309,23 @@ mod tests {
 
     fn at(base: Instant, ms: u64) -> Instant {
         base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn best_effort_excluded_peers_lists_live_best_effort_latches_only() {
+        let cfg = cfg();
+        let base = Instant::now();
+        let mut table = QuarantineTable::new();
+        for ms in [0u64, 500, 1_000] {
+            table.observe(PEER, at(base, ms), be_only(120_000, 32), &cfg);
+            // A Reliable-only latch (other peer) does not count.
+            table.observe(PEER + 1, at(base, ms), [(300_000, 32), (0, 32), (0, 32)], &cfg);
+        }
+        assert_eq!(table.best_effort_excluded_peers(), HashSet::from([PEER]));
+
+        // A departed neighbor keeps its latch but is not a usable egress.
+        table.retain_peers(&HashSet::from([PEER + 1]), at(base, 2_000), &cfg);
+        assert!(table.best_effort_excluded_peers().is_empty());
     }
 
     #[test]

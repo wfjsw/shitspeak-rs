@@ -109,6 +109,7 @@ pub use identity::{
 pub use manager::PeerAddressSnapshot;
 pub use manager::{
     AdaptiveInboundReceiver, ConnectionManager, DatagramLaneCongestion, Inbound, InboundMessage,
+    LinkLoadSnapshot,
 };
 pub use metrics::{
     DatagramPathHealthReason, DatagramPathHealthSnapshot, DatagramPathHealthState,

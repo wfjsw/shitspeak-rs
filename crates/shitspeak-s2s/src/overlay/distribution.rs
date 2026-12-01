@@ -4883,7 +4883,7 @@ mod tests {
         rtt_us: u64,
     ) -> crate::overlay::lsdb::LinkAdvertised {
         use crate::overlay::config::transport_bit;
-        use crate::overlay::lsdb::{LinkAdvertised, LinkTransportAdvertised};
+        use crate::overlay::lsdb::{LinkAdvertised, LinkLoad, LinkTransportAdvertised};
         use shitspeak_s2s_transport::TransportKind;
         LinkAdvertised {
             neighbor,
@@ -4906,6 +4906,7 @@ mod tests {
             datagram_rtt_us: 0,
             datagram_jitter_us: 0,
             excluded_levels: 0,
+            load: LinkLoad::default(),
             transport_metrics: vec![LinkTransportAdvertised::new(
                 TransportKind::Tcp,
                 rtt_us,

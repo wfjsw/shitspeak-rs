@@ -74,6 +74,21 @@ pub struct TransportConfig {
     standby_ping_interval: Duration,
     /// Stop UDP MTU probing after this many consecutive lost probes (0 = never).
     udp_mtu_probe_max_consecutive_losses: u32,
+    /// Safety cap on the bytes one best-effort datagram send lane may queue
+    /// (0 = no cap; expired frames are purged regardless).
+    datagram_lane_max_bytes: usize,
+    /// Cap on one peer's outbound queue budget in bytes (0 = legacy sizing).
+    outbound_queue_peer_max_bytes: usize,
+    /// Estimate the per-peer, per-stream-transport delivery rate passively.
+    delivery_rate_enabled: bool,
+    /// Delivery-rate sampling interval (zero disables sampling).
+    delivery_rate_sample_interval: Duration,
+    /// Max-filter window of the delivery-rate estimate.
+    delivery_rate_window: Duration,
+    /// Qualifying samples a window needs before an estimate is published.
+    delivery_rate_min_samples: u32,
+    /// Minimum bytes/sec of a delivery-rate sample to count.
+    delivery_rate_min_bytes_per_sec: u64,
     bandwidth_window: Duration,
 
     /// Deprecated no-op retained so older config files and tests still parse.
@@ -180,6 +195,15 @@ impl TransportConfig {
             standby_after: Duration::from_secs(30),
             standby_ping_interval: Duration::from_secs(15),
             udp_mtu_probe_max_consecutive_losses: 3,
+            datagram_lane_max_bytes: default_datagram_lane_max_bytes(),
+            outbound_queue_peer_max_bytes: default_outbound_queue_peer_max_bytes(),
+            delivery_rate_enabled: default_delivery_rate_enabled(),
+            delivery_rate_sample_interval: Duration::from_millis(
+                default_delivery_rate_sample_interval_ms(),
+            ),
+            delivery_rate_window: Duration::from_secs(default_delivery_rate_window_secs()),
+            delivery_rate_min_samples: default_delivery_rate_min_samples(),
+            delivery_rate_min_bytes_per_sec: default_delivery_rate_min_bytes_per_sec(),
             bandwidth_window: Duration::from_secs(5),
             bandwidth_probe_interval: Duration::ZERO,
             bandwidth_probe_size: 0,
@@ -385,6 +409,38 @@ impl TransportConfig {
     }
     pub fn udp_mtu_probe_max_consecutive_losses(&self) -> u32 {
         self.udp_mtu_probe_max_consecutive_losses
+    }
+    /// Byte cap of one best-effort datagram send lane (0 = no cap).
+    pub fn datagram_lane_max_bytes(&self) -> usize {
+        self.datagram_lane_max_bytes
+    }
+    /// Cap on one peer's outbound queue budget (0 = legacy sizing). Nonzero
+    /// values are raised to at least 1 MiB and to at least the maximum frame
+    /// size: a cap below one frame rejects every full-size envelope.
+    pub fn outbound_queue_peer_max_bytes(&self) -> usize {
+        match self.outbound_queue_peer_max_bytes {
+            0 => 0,
+            n => n
+                .max(MIN_OUTBOUND_QUEUE_PEER_MAX_BYTES)
+                .max(self.max_frame_bytes),
+        }
+    }
+    pub fn delivery_rate_enabled(&self) -> bool {
+        self.delivery_rate_enabled
+    }
+    pub fn delivery_rate_sample_interval(&self) -> Duration {
+        self.delivery_rate_sample_interval
+    }
+    /// Max-filter window, at least 5 s.
+    pub fn delivery_rate_window(&self) -> Duration {
+        self.delivery_rate_window
+            .max(Duration::from_secs(MIN_DELIVERY_RATE_WINDOW_SECS))
+    }
+    pub fn delivery_rate_min_samples(&self) -> u32 {
+        self.delivery_rate_min_samples
+    }
+    pub fn delivery_rate_min_bytes_per_sec(&self) -> u64 {
+        self.delivery_rate_min_bytes_per_sec
     }
 
     pub fn bandwidth_window(&self) -> Duration {
@@ -746,6 +802,41 @@ impl TransportConfig {
 
     pub fn with_udp_mtu_probe_max_consecutive_losses(mut self, n: u32) -> Self {
         self.udp_mtu_probe_max_consecutive_losses = n;
+        self
+    }
+
+    pub fn with_datagram_lane_max_bytes(mut self, bytes: usize) -> Self {
+        self.datagram_lane_max_bytes = bytes;
+        self
+    }
+
+    pub fn with_outbound_queue_peer_max_bytes(mut self, bytes: usize) -> Self {
+        self.outbound_queue_peer_max_bytes = bytes;
+        self
+    }
+
+    pub fn with_delivery_rate_enabled(mut self, enabled: bool) -> Self {
+        self.delivery_rate_enabled = enabled;
+        self
+    }
+
+    pub fn with_delivery_rate_sample_interval(mut self, d: Duration) -> Self {
+        self.delivery_rate_sample_interval = d;
+        self
+    }
+
+    pub fn with_delivery_rate_window(mut self, d: Duration) -> Self {
+        self.delivery_rate_window = d;
+        self
+    }
+
+    pub fn with_delivery_rate_min_samples(mut self, n: u32) -> Self {
+        self.delivery_rate_min_samples = n;
+        self
+    }
+
+    pub fn with_delivery_rate_min_bytes_per_sec(mut self, bytes_per_sec: u64) -> Self {
+        self.delivery_rate_min_bytes_per_sec = bytes_per_sec;
         self
     }
 
@@ -1543,6 +1634,20 @@ pub struct TransportTuning {
     pub standby_ping_interval_secs: u64,
     #[serde(default = "default_udp_mtu_probe_max_consecutive_losses")]
     pub udp_mtu_probe_max_consecutive_losses: u32,
+    #[serde(default = "default_datagram_lane_max_bytes")]
+    datagram_lane_max_bytes: usize,
+    #[serde(default = "default_outbound_queue_peer_max_bytes")]
+    outbound_queue_peer_max_bytes: usize,
+    #[serde(default = "default_delivery_rate_enabled")]
+    delivery_rate_enabled: bool,
+    #[serde(default = "default_delivery_rate_sample_interval_ms")]
+    delivery_rate_sample_interval_ms: u64,
+    #[serde(default = "default_delivery_rate_window_secs")]
+    delivery_rate_window_secs: u64,
+    #[serde(default = "default_delivery_rate_min_samples")]
+    delivery_rate_min_samples: u32,
+    #[serde(default = "default_delivery_rate_min_bytes_per_sec")]
+    delivery_rate_min_bytes_per_sec: u64,
     #[serde(default = "default_native_stats_interval_secs")]
     pub native_stats_interval_secs: u64,
     #[serde(default = "default_stream_write_timeout_ms")]
@@ -1626,6 +1731,13 @@ impl Default for TransportTuning {
             standby_after_secs: default_standby_after_secs(),
             standby_ping_interval_secs: default_standby_ping_interval_secs(),
             udp_mtu_probe_max_consecutive_losses: default_udp_mtu_probe_max_consecutive_losses(),
+            datagram_lane_max_bytes: default_datagram_lane_max_bytes(),
+            outbound_queue_peer_max_bytes: default_outbound_queue_peer_max_bytes(),
+            delivery_rate_enabled: default_delivery_rate_enabled(),
+            delivery_rate_sample_interval_ms: default_delivery_rate_sample_interval_ms(),
+            delivery_rate_window_secs: default_delivery_rate_window_secs(),
+            delivery_rate_min_samples: default_delivery_rate_min_samples(),
+            delivery_rate_min_bytes_per_sec: default_delivery_rate_min_bytes_per_sec(),
             native_stats_interval_secs: default_native_stats_interval_secs(),
             stream_write_timeout_ms: default_stream_write_timeout_ms(),
             quic_session_setup_timeout_ms: default_quic_session_setup_timeout_ms(),
@@ -1686,6 +1798,15 @@ impl TransportTuning {
             .with_standby_after(Duration::from_secs(self.standby_after_secs))
             .with_standby_ping_interval(Duration::from_secs(self.standby_ping_interval_secs))
             .with_udp_mtu_probe_max_consecutive_losses(self.udp_mtu_probe_max_consecutive_losses)
+            .with_datagram_lane_max_bytes(self.datagram_lane_max_bytes)
+            .with_outbound_queue_peer_max_bytes(self.outbound_queue_peer_max_bytes)
+            .with_delivery_rate_enabled(self.delivery_rate_enabled)
+            .with_delivery_rate_sample_interval(Duration::from_millis(
+                self.delivery_rate_sample_interval_ms,
+            ))
+            .with_delivery_rate_window(Duration::from_secs(self.delivery_rate_window_secs))
+            .with_delivery_rate_min_samples(self.delivery_rate_min_samples)
+            .with_delivery_rate_min_bytes_per_sec(self.delivery_rate_min_bytes_per_sec)
             .with_native_stats_interval(Duration::from_secs(self.native_stats_interval_secs))
             .with_stream_write_timeout(Duration::from_millis(self.stream_write_timeout_ms))
             .with_quic_session_setup_timeout(Duration::from_millis(
@@ -1809,6 +1930,31 @@ fn default_standby_ping_interval_secs() -> u64 {
 }
 fn default_udp_mtu_probe_max_consecutive_losses() -> u32 {
     3
+}
+/// A nonzero per-peer outbound queue cap is raised to at least this.
+const MIN_OUTBOUND_QUEUE_PEER_MAX_BYTES: usize = 1_048_576;
+/// The delivery-rate window is raised to at least this many seconds.
+const MIN_DELIVERY_RATE_WINDOW_SECS: u64 = 5;
+fn default_datagram_lane_max_bytes() -> usize {
+    1_048_576
+}
+fn default_outbound_queue_peer_max_bytes() -> usize {
+    8_388_608
+}
+fn default_delivery_rate_enabled() -> bool {
+    true
+}
+fn default_delivery_rate_sample_interval_ms() -> u64 {
+    1_000
+}
+fn default_delivery_rate_window_secs() -> u64 {
+    30
+}
+fn default_delivery_rate_min_samples() -> u32 {
+    3
+}
+fn default_delivery_rate_min_bytes_per_sec() -> u64 {
+    8_192
 }
 fn default_native_stats_interval_secs() -> u64 {
     1
@@ -2047,6 +2193,83 @@ mod tests {
         assert_eq!(cfg.standby_after(), Duration::ZERO);
         assert_eq!(cfg.standby_ping_interval(), Duration::ZERO);
         assert_eq!(cfg.udp_mtu_probe_max_consecutive_losses(), 0);
+    }
+
+    #[test]
+    fn transport_tuning_queue_bounds_and_delivery_rate_defaults() {
+        let cfg = TransportTuning::default().try_apply(base_config()).unwrap();
+        assert_eq!(cfg.datagram_lane_max_bytes(), 1_048_576);
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), 8_388_608);
+        assert!(cfg.delivery_rate_enabled());
+        assert_eq!(cfg.delivery_rate_sample_interval(), Duration::from_secs(1));
+        assert_eq!(cfg.delivery_rate_window(), Duration::from_secs(30));
+        assert_eq!(cfg.delivery_rate_min_samples(), 3);
+        assert_eq!(cfg.delivery_rate_min_bytes_per_sec(), 8192);
+
+        let cfg = parse_tuning("").try_apply(base_config()).unwrap();
+        assert_eq!(cfg.datagram_lane_max_bytes(), 1_048_576);
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), 8_388_608);
+
+        let cfg = parse_tuning(
+            r#"
+                datagram_lane_max_bytes = 0
+                outbound_queue_peer_max_bytes = 0
+                delivery_rate_enabled = false
+                delivery_rate_sample_interval_ms = 0
+                delivery_rate_window_secs = 1
+                delivery_rate_min_samples = 7
+                delivery_rate_min_bytes_per_sec = 1
+            "#,
+        )
+        .try_apply(base_config())
+        .unwrap();
+        // 0 disables the datagram safety cap and restores legacy peer sizing.
+        assert_eq!(cfg.datagram_lane_max_bytes(), 0);
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), 0);
+        assert!(!cfg.delivery_rate_enabled());
+        assert_eq!(cfg.delivery_rate_sample_interval(), Duration::ZERO);
+        // The window getter clamps to at least 5 s.
+        assert_eq!(cfg.delivery_rate_window(), Duration::from_secs(5));
+        assert_eq!(cfg.delivery_rate_min_samples(), 7);
+        assert_eq!(cfg.delivery_rate_min_bytes_per_sec(), 1);
+
+        // A nonzero per-peer cap is clamped up to 1 MiB.
+        let cfg = parse_tuning("outbound_queue_peer_max_bytes = 4096")
+            .try_apply(base_config())
+            .unwrap();
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), 1_048_576);
+    }
+
+    #[test]
+    fn transport_tuning_peer_queue_cap_is_at_least_the_max_frame_bytes() {
+        // A queue cap below the largest frame would reject every full-size
+        // envelope, which the manager reports as a closed peer.
+        let four_mib = 4 << 20;
+        let cfg = parse_tuning("outbound_queue_peer_max_bytes = 4096")
+            .try_apply(base_config().with_max_frame_bytes(four_mib))
+            .unwrap();
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), four_mib);
+
+        // The getter follows the frame size whichever setter ran last.
+        let cfg = base_config()
+            .with_outbound_queue_peer_max_bytes(2 << 20)
+            .with_max_frame_bytes(four_mib);
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), four_mib);
+
+        // A cap already above the frame size is untouched; the 1 MiB floor
+        // still applies below a small frame size; 0 stays legacy sizing.
+        let cfg = base_config()
+            .with_outbound_queue_peer_max_bytes(8 << 20)
+            .with_max_frame_bytes(four_mib);
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), 8 << 20);
+        let cfg = base_config()
+            .with_outbound_queue_peer_max_bytes(4096)
+            .with_max_frame_bytes(64 * 1024);
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), 1_048_576);
+        let cfg = base_config()
+            .with_outbound_queue_peer_max_bytes(0)
+            .with_max_frame_bytes(four_mib);
+        assert_eq!(cfg.outbound_queue_peer_max_bytes(), 0);
     }
 
     #[test]

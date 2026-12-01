@@ -31,6 +31,12 @@ use tokio::sync::Notify;
 /// Supplies the number of bytes an item consumes in this queue.
 pub(crate) trait LatestWinsQueueItem {
     fn estimated_queue_bytes(&self) -> usize;
+
+    /// Whether the item's own deadline has passed. Deadline-bounded lanes purge
+    /// expired head items at enqueue; other lanes never consult this.
+    fn is_expired_at(&self, _now: Instant) -> bool {
+        false
+    }
 }
 
 /// Window over which the minimum item wait is taken as the standing delay.
@@ -51,7 +57,7 @@ struct State<T> {
 }
 
 /// Minimum-wait tracker over consecutive [`SOJOURN_INTERVAL`]s.
-struct SojournTracker {
+pub(crate) struct SojournTracker {
     interval_start: Instant,
     interval_min: Option<Duration>,
     /// The queue drained empty at some point this interval: no standing queue.
@@ -60,8 +66,14 @@ struct SojournTracker {
     standing: Duration,
 }
 
+impl Default for SojournTracker {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
 impl SojournTracker {
-    fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
             interval_start: now,
             interval_min: None,
@@ -83,10 +95,27 @@ impl SojournTracker {
         self.drained = false;
     }
 
-    fn observe(&mut self, waited: Duration, drained: bool, now: Instant) {
+    pub(crate) fn observe(&mut self, waited: Duration, drained: bool, now: Instant) {
         self.roll(now);
         self.interval_min = Some(self.interval_min.map_or(waited, |min| min.min(waited)));
         self.drained |= drained;
+    }
+
+    /// Records that the queue is empty: no standing queue this interval.
+    pub(crate) fn mark_drained(&mut self, now: Instant) {
+        self.roll(now);
+        self.drained = true;
+    }
+
+    /// The last interval's minimum wait, or `head_age` once the head item has
+    /// waited a whole interval (a stalled drain produces no wait samples).
+    pub(crate) fn standing_with_head_age(&mut self, now: Instant, head_age: Duration) -> Duration {
+        self.roll(now);
+        if head_age >= SOJOURN_INTERVAL {
+            self.standing.max(head_age)
+        } else {
+            self.standing
+        }
     }
 }
 
@@ -117,17 +146,12 @@ impl<T> State<T> {
     /// head item's age once it has waited a whole interval (a stalled drain
     /// dequeues nothing, so it produces no wait samples at all).
     fn standing_delay(&mut self, now: Instant) -> Duration {
-        self.sojourn.roll(now);
         let head_age = self
             .items
             .front()
             .map(|entry| now.saturating_duration_since(entry.enqueued_at))
             .unwrap_or_default();
-        if head_age >= SOJOURN_INTERVAL {
-            self.sojourn.standing.max(head_age)
-        } else {
-            self.sojourn.standing
-        }
+        self.sojourn.standing_with_head_age(now, head_age)
     }
 }
 
@@ -137,6 +161,11 @@ struct Inner<T> {
     /// never evicts or rejects; stale frames are shed by their own deadline at
     /// dequeue time, so the footprint stays bounded by offered rate × deadline.
     capacity_bytes: Option<usize>,
+    /// Unbounded lane that purges expired head items at enqueue (see
+    /// [`latest_wins_queue_deadline_bounded`]).
+    deadline_bounded: bool,
+    /// Byte ceiling of a deadline-bounded lane; 0 disables the ceiling.
+    safety_cap_bytes: usize,
     sender_count: AtomicUsize,
     receiver_alive: AtomicUsize,
     notify: Notify,
@@ -233,6 +262,8 @@ pub(crate) fn latest_wins_queue<T>(
         // A zero-byte queue cannot make progress. Keeping the normalization
         // here also makes zero-size item accounting deterministic.
         capacity_bytes: Some(capacity_bytes.max(1)),
+        deadline_bounded: false,
+        safety_cap_bytes: 0,
         sender_count: AtomicUsize::new(1),
         receiver_alive: AtomicUsize::new(1),
         notify: Notify::new(),
@@ -258,6 +289,37 @@ pub(crate) fn latest_wins_queue_unbounded<T>() -> (LatestWinsSender<T>, LatestWi
     let inner = Arc::new(Inner {
         state: Mutex::new(State::new(Instant::now())),
         capacity_bytes: None,
+        deadline_bounded: false,
+        safety_cap_bytes: 0,
+        sender_count: AtomicUsize::new(1),
+        receiver_alive: AtomicUsize::new(1),
+        notify: Notify::new(),
+    });
+    (
+        LatestWinsSender {
+            inner: Arc::clone(&inner),
+        },
+        LatestWinsReceiver { inner },
+    )
+}
+
+/// Creates an unbounded-capacity, single-receiver latest-wins queue whose
+/// footprint stays bounded even while the drain side is stalled.
+///
+/// Like [`latest_wins_queue_unbounded`] it never rejects and reports a "no
+/// ceiling" `capacity_bytes()`, but every send first purges the expired items
+/// at the head of the queue (items carry one TTL policy per lane, so expiry is
+/// front-only), then evicts the oldest items while the queue would exceed
+/// `safety_cap_bytes` (0 disables the ceiling, never the expiry purge). The
+/// evictions are reported in the send result.
+pub(crate) fn latest_wins_queue_deadline_bounded<T>(
+    safety_cap_bytes: usize,
+) -> (LatestWinsSender<T>, LatestWinsReceiver<T>) {
+    let inner = Arc::new(Inner {
+        state: Mutex::new(State::new(Instant::now())),
+        capacity_bytes: None,
+        deadline_bounded: true,
+        safety_cap_bytes,
         sender_count: AtomicUsize::new(1),
         receiver_alive: AtomicUsize::new(1),
         notify: Notify::new(),
@@ -298,6 +360,31 @@ where
                 {
                     return Err(LatestWinsSendError::Closed(item));
                 }
+                let mut evicted_items = 0usize;
+                let mut evicted_bytes = 0usize;
+                if self.inner.deadline_bounded {
+                    let now = Instant::now();
+                    while state
+                        .items
+                        .front()
+                        .is_some_and(|entry| entry.item.is_expired_at(now))
+                    {
+                        let entry = state.items.pop_front().expect("front checked");
+                        state.depth_bytes = state.depth_bytes.saturating_sub(entry.bytes);
+                        evicted_items += 1;
+                        evicted_bytes = evicted_bytes.saturating_add(entry.bytes);
+                    }
+                    let cap = self.inner.safety_cap_bytes;
+                    while cap > 0
+                        && !state.items.is_empty()
+                        && state.depth_bytes.saturating_add(item_bytes) > cap
+                    {
+                        let entry = state.items.pop_front().expect("non-empty checked");
+                        state.depth_bytes = state.depth_bytes.saturating_sub(entry.bytes);
+                        evicted_items += 1;
+                        evicted_bytes = evicted_bytes.saturating_add(entry.bytes);
+                    }
+                }
                 state.depth_bytes = state.depth_bytes.saturating_add(item_bytes);
                 state.items.push_back(Entry {
                     item,
@@ -305,8 +392,8 @@ where
                     enqueued_at: Instant::now(),
                 });
                 LatestWinsSendResult {
-                    evicted_items: 0,
-                    evicted_bytes: 0,
+                    evicted_items,
+                    evicted_bytes,
                     depth_items: state.items.len(),
                     depth_bytes: state.depth_bytes,
                 }
@@ -699,6 +786,131 @@ mod tests {
                 "FIFO order for {id}"
             );
         }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ExpiringItem {
+        id: u8,
+        bytes: usize,
+        deadline: Option<Instant>,
+    }
+
+    impl ExpiringItem {
+        fn new(id: u8, bytes: usize, deadline: Option<Instant>) -> Self {
+            Self {
+                id,
+                bytes,
+                deadline,
+            }
+        }
+    }
+
+    impl LatestWinsQueueItem for ExpiringItem {
+        fn estimated_queue_bytes(&self) -> usize {
+            self.bytes
+        }
+
+        fn is_expired_at(&self, now: Instant) -> bool {
+            self.deadline.is_some_and(|deadline| deadline <= now)
+        }
+    }
+
+    #[test]
+    fn sojourn_tracker_reports_head_age_and_mark_drained_clears_standing() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut tracker = SojournTracker::new(t0);
+
+        // A queue that never empties: every item waited at least 35 ms.
+        tracker.observe(Duration::from_millis(40), false, ms(10));
+        tracker.observe(Duration::from_millis(35), false, ms(60));
+        assert_eq!(
+            tracker.standing_with_head_age(ms(100), Duration::ZERO),
+            Duration::from_millis(35)
+        );
+
+        // A head item that has waited a whole interval dominates the minimum.
+        assert_eq!(
+            tracker.standing_with_head_age(ms(150), Duration::from_millis(250)),
+            Duration::from_millis(250)
+        );
+        // A short head age does not.
+        assert_eq!(
+            tracker.standing_with_head_age(ms(150), Duration::from_millis(50)),
+            Duration::from_millis(35)
+        );
+
+        // The queue drained empty: the next completed interval has no standing delay.
+        tracker.mark_drained(ms(160));
+        assert_eq!(
+            tracker.standing_with_head_age(ms(210), Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn deadline_bounded_queue_purges_expired_head_on_send() {
+        let (tx, mut rx) = latest_wins_queue_deadline_bounded::<ExpiringItem>(0);
+        assert_eq!(tx.capacity_bytes(), usize::MAX);
+        let soon = Instant::now() + Duration::from_millis(5);
+        for id in 1..=3 {
+            let result = tx
+                .try_send(ExpiringItem::new(id, 4, Some(soon)))
+                .expect("enqueue expiring item");
+            assert_eq!(result.evicted_items(), 0, "nothing expired yet at {id}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        let result = tx
+            .try_send(ExpiringItem::new(4, 4, None))
+            .expect("enqueue live item");
+        assert_eq!(result.evicted_items(), 3);
+        assert_eq!(result.evicted_bytes(), 12);
+        assert_eq!(result.depth_items(), 1);
+        assert_eq!(tx.depth_bytes(), 4);
+        assert_eq!(rx.recv().await, Some(ExpiringItem::new(4, 4, None)));
+    }
+
+    #[tokio::test]
+    async fn deadline_bounded_queue_evicts_oldest_beyond_safety_cap() {
+        let (tx, mut rx) = latest_wins_queue_deadline_bounded::<ExpiringItem>(10);
+        tx.try_send(ExpiringItem::new(1, 4, None)).expect("first");
+        tx.try_send(ExpiringItem::new(2, 4, None)).expect("second");
+        let result = tx.try_send(ExpiringItem::new(3, 4, None)).expect("third");
+        assert_eq!(result.evicted_items(), 1);
+        assert_eq!(result.evicted_bytes(), 4);
+        for id in 4..=20 {
+            tx.try_send(ExpiringItem::new(id, 4, None))
+                .expect("enqueue");
+            assert!(tx.depth_bytes() <= 10, "depth must stay under the cap");
+        }
+        assert_eq!(rx.recv().await, Some(ExpiringItem::new(19, 4, None)));
+        assert_eq!(rx.recv().await, Some(ExpiringItem::new(20, 4, None)));
+    }
+
+    #[tokio::test]
+    async fn deadline_bounded_zero_cap_never_evicts_live_items() {
+        let (tx, _rx) = latest_wins_queue_deadline_bounded::<ExpiringItem>(0);
+        let far = Instant::now() + Duration::from_secs(60);
+        for id in 0..100u8 {
+            let result = tx
+                .try_send(ExpiringItem::new(id, 4, Some(far)))
+                .expect("zero cap never rejects");
+            assert_eq!(result.evicted_items(), 0, "item {id} must not evict");
+        }
+        assert_eq!(tx.depth_bytes(), 400);
+    }
+
+    #[test]
+    fn deadline_bounded_queue_still_reports_head_age_when_stalled() {
+        let (tx, _rx) = latest_wins_queue_deadline_bounded::<ExpiringItem>(1 << 20);
+        tx.try_send(ExpiringItem::new(1, 4, None)).expect("enqueue");
+        assert_eq!(tx.standing_delay(), Duration::ZERO);
+        std::thread::sleep(SOJOURN_INTERVAL + Duration::from_millis(60));
+        assert!(
+            tx.standing_delay() >= SOJOURN_INTERVAL,
+            "a stalled drain must report the head item's age"
+        );
     }
 
     #[tokio::test]

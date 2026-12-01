@@ -278,6 +278,18 @@ standby_after_secs = 30
 standby_ping_interval_secs = 15
 # Stop UDP MTU probing after this many consecutive lost probes (0 = never).
 udp_mtu_probe_max_consecutive_losses = 3
+# Safety cap on one best-effort datagram send lane's queued bytes (0 = no cap; expired frames are still purged).
+datagram_lane_max_bytes = 1048576
+# Cap on one peer's outbound queue budget in bytes (0 = legacy sizing; nonzero values are raised to at least 1 MiB).
+outbound_queue_peer_max_bytes = 8388608
+# Passive delivery-rate estimate per peer and stream transport (kill switch: delivery_rate_enabled=false).
+delivery_rate_enabled = true
+# Sampling interval in ms (0 disables) and max-filter window in seconds (clamped to >= 5).
+delivery_rate_sample_interval_ms = 1000
+delivery_rate_window_secs = 30
+# Samples and bytes/sec a window needs before an estimate is published.
+delivery_rate_min_samples = 3
+delivery_rate_min_bytes_per_sec = 8192
 # Maximum write deadline for TCP/QUIC streams. KCP uses its native
 # no-progress watchdog unless `no_progress_close_ms` is zero.
 stream_write_timeout_ms = 1000
@@ -501,6 +513,28 @@ route_quarantine_hold_max_ms = 120000
 route_quarantine_flap_window_ms = 60000
 # Minimum spacing between urgent (exclusion / recovery / full-dup) LSA emits.
 lsa_urgent_min_interval_ms = 1000
+# Congestion advertisement: a node floods the standing send-queue delay and an
+# origin-latched congested bit per service level; route_congestion_advertise=false
+# is the kill switch (LSAs wire-identical to before).
+route_congestion_advertise = true
+# Honor advertised congestion when routing; route_congestion_honor=false is the receive-side kill switch.
+route_congestion_honor = true
+# Standing queue delay (ms) that latches congestion: datagram lane (BestEffort), stream lanes (RLL, Reliable).
+route_congestion_delay_ms_best_effort = 60
+route_congestion_delay_ms_rll = 500
+route_congestion_delay_ms_reliable = 2000
+# Datagram frames shed within 1 s that latch BestEffort congestion.
+route_congestion_sheds_best_effort = 10
+# How often the origin samples congestion evidence (clamped to >= 100 ms).
+route_congestion_sample_interval_ms = 500
+# Half-life of the advertised queue delay after it falls (clamped to >= 1000 ms).
+route_congestion_decay_half_life_ms = 10000
+# Delivery-capacity cost term; route_capacity_enabled=false is the kill switch.
+route_capacity_enabled = true
+# Utilization percent (1..=99) above which the capacity term applies.
+route_capacity_knee_pct = 70
+# Upper bound of the capacity cost multiplier, percent (100..=1000).
+route_capacity_max_factor_pct = 400
 # Whether this node may be used as a transit router for other nodes' S2S
 # overlay data. Local delivery and locally originated messages still work.
 route_transit_messages = true

@@ -303,7 +303,58 @@ pub struct LinkAdvertised {
     /// Origin-latched route exclusion per service level: bit0 Reliable,
     /// bit1 ReliableLowLatency, bit2 BestEffort. 0 = none or unknown.
     pub excluded_levels: u32,
+    /// Congestion/capacity evidence; all zero for a legacy advertiser.
+    pub load: LinkLoad,
     pub transport_metrics: Vec<LinkTransportAdvertised>,
+}
+
+/// Congestion and delivery-capacity evidence an origin advertises for one
+/// link. Every field is 0 for "none, unknown or legacy advertiser".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkLoad {
+    datagram_queue_delay_us: u64,
+    stream_queue_delay_us: u64,
+    congested_levels: u32,
+    delivery_rate_bps: u64,
+    utilization_ppm: u32,
+}
+
+impl LinkLoad {
+    pub fn datagram_queue_delay_us(&self) -> u64 {
+        self.datagram_queue_delay_us
+    }
+    pub fn stream_queue_delay_us(&self) -> u64 {
+        self.stream_queue_delay_us
+    }
+    pub fn congested_levels(&self) -> u32 {
+        self.congested_levels
+    }
+    pub fn delivery_rate_bps(&self) -> u64 {
+        self.delivery_rate_bps
+    }
+    pub fn utilization_ppm(&self) -> u32 {
+        self.utilization_ppm
+    }
+    pub fn with_datagram_queue_delay_us(mut self, v: u64) -> Self {
+        self.datagram_queue_delay_us = v;
+        self
+    }
+    pub fn with_stream_queue_delay_us(mut self, v: u64) -> Self {
+        self.stream_queue_delay_us = v;
+        self
+    }
+    pub fn with_congested_levels(mut self, v: u32) -> Self {
+        self.congested_levels = v;
+        self
+    }
+    pub fn with_delivery_rate_bps(mut self, v: u64) -> Self {
+        self.delivery_rate_bps = v;
+        self
+    }
+    pub fn with_utilization_ppm(mut self, v: u32) -> Self {
+        self.utilization_ppm = v.min(1_000_000);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -716,6 +767,12 @@ impl LsaEntry {
                     datagram_rtt_us: l.datagram_rtt_us,
                     datagram_jitter_us: l.datagram_jitter_us,
                     excluded_levels: l.excluded_levels,
+                    load: LinkLoad::default()
+                        .with_datagram_queue_delay_us(l.datagram_queue_delay_us)
+                        .with_stream_queue_delay_us(l.stream_queue_delay_us)
+                        .with_congested_levels(l.congested_levels)
+                        .with_delivery_rate_bps(l.delivery_rate_bps)
+                        .with_utilization_ppm(l.utilization_ppm),
                     transport_metrics: l
                         .transport_metrics
                         .iter()
@@ -792,6 +849,11 @@ impl LsaEntry {
                     datagram_rtt_us: l.datagram_rtt_us,
                     datagram_jitter_us: l.datagram_jitter_us,
                     excluded_levels: l.excluded_levels,
+                    datagram_queue_delay_us: l.load.datagram_queue_delay_us(),
+                    stream_queue_delay_us: l.load.stream_queue_delay_us(),
+                    congested_levels: l.load.congested_levels(),
+                    delivery_rate_bps: l.load.delivery_rate_bps(),
+                    utilization_ppm: l.load.utilization_ppm(),
                     transport_metrics: l
                         .transport_metrics
                         .iter()
@@ -1515,6 +1577,7 @@ mod tests {
             datagram_rtt_us: 0,
             datagram_jitter_us: 0,
             excluded_levels: 0,
+            load: LinkLoad::default(),
             transport_metrics: Vec::new(),
         }
     }
@@ -1687,6 +1750,7 @@ mod tests {
             datagram_rtt_us: 0,
             datagram_jitter_us: 0,
             excluded_levels: 0,
+            load: LinkLoad::default(),
             transport_metrics: vec![LinkTransportAdvertised::new(
                 TransportKind::Udp,
                 1_250,
@@ -2022,6 +2086,67 @@ mod tests {
         assert_eq!(link.datagram_rtt_us, 777_000);
         assert_eq!(link.datagram_jitter_us, 55_000);
         assert_eq!(link.excluded_levels, 0b101);
+    }
+
+    #[test]
+    fn link_advert_load_fields_roundtrip_through_pb() {
+        let mut lsa = entry(1, 100, 1, false);
+        let mut link = test_link(2, 1_000);
+        let load = LinkLoad::default()
+            .with_datagram_queue_delay_us(30_000)
+            .with_stream_queue_delay_us(400_000)
+            .with_congested_levels(0b101)
+            .with_delivery_rate_bps(1_234_567)
+            .with_utilization_ppm(850_000);
+        link.load = load;
+        lsa.links = vec![link];
+
+        let pb = lsa.to_pb();
+        let wire_link = pb.links.first().unwrap();
+        assert_eq!(wire_link.datagram_queue_delay_us, 30_000);
+        assert_eq!(wire_link.stream_queue_delay_us, 400_000);
+        assert_eq!(wire_link.congested_levels, 5);
+        assert_eq!(wire_link.delivery_rate_bps, 1_234_567);
+        assert_eq!(wire_link.utilization_ppm, 850_000);
+
+        let roundtrip = LsaEntry::from_pb(&pb).unwrap();
+        let link = roundtrip.links.first().unwrap();
+        assert_eq!(link.load, load);
+        assert_eq!(link.load.datagram_queue_delay_us(), 30_000);
+        assert_eq!(link.load.stream_queue_delay_us(), 400_000);
+        assert_eq!(link.load.congested_levels(), 0b101);
+        assert_eq!(link.load.delivery_rate_bps(), 1_234_567);
+        assert_eq!(link.load.utilization_ppm(), 850_000);
+    }
+
+    #[test]
+    fn legacy_link_advert_decodes_to_zero_load() {
+        let wire = pb::LinkStateAdvert {
+            origin: 1,
+            boot_epoch: 100,
+            seq: 1,
+            links: vec![pb::LinkAdvert {
+                neighbor: 2,
+                rtt_us: 1_000,
+                loss_ppm: 25_000,
+                datagram_rtt_us: 777_000,
+                datagram_jitter_us: 55_000,
+                excluded_levels: 0b101,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let lsa = LsaEntry::from_pb(&wire).unwrap();
+        let link = lsa.links.first().unwrap();
+        assert_eq!(link.load, LinkLoad::default());
+
+        let reencoded = lsa.to_pb();
+        let reencoded_link = reencoded.links.first().unwrap();
+        assert_eq!(reencoded_link.datagram_queue_delay_us, 0);
+        assert_eq!(reencoded_link.stream_queue_delay_us, 0);
+        assert_eq!(reencoded_link.congested_levels, 0);
+        assert_eq!(reencoded_link.delivery_rate_bps, 0);
+        assert_eq!(reencoded_link.utilization_ppm, 0);
     }
 
     #[test]

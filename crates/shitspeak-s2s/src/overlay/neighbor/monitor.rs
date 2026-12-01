@@ -37,6 +37,7 @@ use super::super::link_metrics::{
     record_exchange, record_passive_save, record_suppressed, record_transition, remove_link,
     set_link_interval_ms, set_link_mode, set_peer_proto,
 };
+use super::super::lsdb::LinkLoad;
 use super::super::membership::{MemberIncarnation, MembershipEvent};
 use super::super::proto::transports_to_mask;
 use super::super::routing::dijkstra::MIN_ROUTE_LOSS_EXCLUSION_SAMPLES;
@@ -100,6 +101,10 @@ pub struct NeighborSnapshot {
     /// Origin-latched route exclusion bitmask (see `LinkAdvertised::excluded_levels`).
     /// The monitor leaves it 0; the LSA emitter fills it from its quarantine table.
     pub excluded_levels: u32,
+    /// Congestion/capacity evidence (see `LinkAdvertised::load`). The monitor
+    /// fills delivery rate / utilization; the LSA emitter fills the queue
+    /// delays and the congestion latch. All zero until then.
+    pub load: LinkLoad,
     pub transport_metrics: Vec<NeighborTransportMetric>,
 }
 
@@ -730,6 +735,7 @@ impl NeighborMonitor {
                 datagram_rtt_us,
                 datagram_jitter_us,
                 excluded_levels: 0,
+                load: LinkLoad::default(),
                 transport_metrics,
             });
         }

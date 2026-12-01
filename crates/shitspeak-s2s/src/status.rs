@@ -169,6 +169,11 @@ pub(crate) struct TopologyLink {
     data_health_ppm: u32,
     loss_sample_count: u64,
     transports: Vec<&'static str>,
+    datagram_queue_delay_us: u64,
+    stream_queue_delay_us: u64,
+    congested_levels: u32,
+    delivery_rate_bps: u64,
+    utilization_ppm: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -571,6 +576,11 @@ pub(crate) fn build_topology_snapshot(
                 data_health_ppm: link.data_health_ppm,
                 loss_sample_count: link.loss_sample_count,
                 transports: transport_names_from_mask(link.transports_mask),
+                datagram_queue_delay_us: link.load.datagram_queue_delay_us(),
+                stream_queue_delay_us: link.load.stream_queue_delay_us(),
+                congested_levels: link.load.congested_levels(),
+                delivery_rate_bps: link.load.delivery_rate_bps(),
+                utilization_ppm: link.load.utilization_ppm(),
             });
         }
     }
@@ -1035,6 +1045,31 @@ impl<'a> PrometheusWriter<'a> {
         self.header(
             "shitspeak_s2s_link_throughput_confidence_ppm",
             "S2S advertised link throughput confidence.",
+            "gauge",
+        );
+        self.header(
+            "shitspeak_s2s_link_datagram_queue_delay_us",
+            "S2S advertised datagram-lane queueing delay of the link.",
+            "gauge",
+        );
+        self.header(
+            "shitspeak_s2s_link_stream_queue_delay_us",
+            "S2S advertised stream-lane queueing delay of the link.",
+            "gauge",
+        );
+        self.header(
+            "shitspeak_s2s_link_congested",
+            "S2S advertised link congestion latch by service level (1 = congested).",
+            "gauge",
+        );
+        self.header(
+            "shitspeak_s2s_link_delivery_rate_bps",
+            "S2S advertised link delivery rate.",
+            "gauge",
+        );
+        self.header(
+            "shitspeak_s2s_link_utilization_ppm",
+            "S2S advertised link utilization.",
             "gauge",
         );
         self.header(
@@ -2155,6 +2190,39 @@ fn samples_from_snapshot(snapshot: &TopologySnapshot) -> Vec<PrometheusSample> {
             "shitspeak_s2s_link_throughput_confidence_ppm",
             &base,
             link.throughput_confidence_ppm as f64,
+        ));
+        out.push(sample_with_base(
+            "shitspeak_s2s_link_datagram_queue_delay_us",
+            &base,
+            link.datagram_queue_delay_us as f64,
+        ));
+        out.push(sample_with_base(
+            "shitspeak_s2s_link_stream_queue_delay_us",
+            &base,
+            link.stream_queue_delay_us as f64,
+        ));
+        for (level, bit) in [
+            (ServiceLevel::BestEffort, 4_u32),
+            (ServiceLevel::ReliableLowLatency, 2),
+            (ServiceLevel::Reliable, 1),
+        ] {
+            let mut labels = base.clone();
+            labels.push(("level", service_level_name(level)));
+            out.push(sample(
+                "shitspeak_s2s_link_congested",
+                labels,
+                if link.congested_levels & bit != 0 { 1.0 } else { 0.0 },
+            ));
+        }
+        out.push(sample_with_base(
+            "shitspeak_s2s_link_delivery_rate_bps",
+            &base,
+            link.delivery_rate_bps as f64,
+        ));
+        out.push(sample_with_base(
+            "shitspeak_s2s_link_utilization_ppm",
+            &base,
+            link.utilization_ppm as f64,
         ));
         for status in ["active", "stale"] {
             let mut labels = base.clone();
@@ -3600,6 +3668,114 @@ mod tests {
     }
 
     #[test]
+    fn prometheus_exports_link_load_gauges() {
+        let snapshot = TopologySnapshot {
+            local_node: 1,
+            generated_at_unix_ms: 1,
+            nodes: Vec::new(),
+            links: vec![TopologyLink {
+                source: 1,
+                target: 2,
+                status: "active",
+                rtt_us: 1_500,
+                jitter_us: 250,
+                throughput_bps: 50_000,
+                observed_recv_bps: 40_000,
+                observed_sent_bps: 45_000,
+                throughput_confidence_ppm: 750_000,
+                loss_ppm: 25_000,
+                probe_loss_ppm: 10_000,
+                native_loss_ppm: 40_000,
+                data_health_ppm: 5_000,
+                loss_sample_count: 12,
+                transports: vec!["tcp"],
+                datagram_queue_delay_us: 45_000,
+                stream_queue_delay_us: 120_000,
+                // Reliable (1) and BestEffort (4) latched, RLL (2) clear.
+                congested_levels: 0b101,
+                delivery_rate_bps: 7_000_000,
+                utilization_ppm: 600_000,
+            }],
+            routes: Vec::new(),
+            duplicate_nodes: Vec::new(),
+            local_metrics: Vec::new(),
+            outbound_queues: Vec::new(),
+            inbound_queues: Vec::new(),
+            expired_outbound_drops: Vec::new(),
+            transport_health_exclusions: Vec::new(),
+            datagram_path_health: Vec::new(),
+            datagram_lane_congestion: Vec::new(),
+            delivery_path_selections: Vec::new(),
+            voice_transport_bindings: Vec::new(),
+            voice_transport_binding_events: Vec::new(),
+            voice_transport_challengers: Vec::new(),
+            quic_lanes: Vec::new(),
+            quic_datagram_drops: Vec::new(),
+            quic_protocol_events: Vec::new(),
+            quic_protocol_errors: Vec::new(),
+            quic_sessions: Vec::new(),
+            debug_packet_io: Vec::new(),
+        };
+
+        let mut rendered = String::new();
+        PrometheusWriter::new(&mut rendered).render(&snapshot);
+
+        let value_of = |metric: &str, extra: &str| -> Option<String> {
+            rendered
+                .lines()
+                .find(|line| {
+                    line.starts_with(&format!("{metric}{{"))
+                        && line.contains("source=\"1\",target=\"2\"")
+                        && line.contains(extra)
+                })
+                .and_then(|line| line.rsplit(' ').next().map(str::to_owned))
+        };
+        for metric in [
+            "shitspeak_s2s_link_datagram_queue_delay_us",
+            "shitspeak_s2s_link_stream_queue_delay_us",
+            "shitspeak_s2s_link_congested",
+            "shitspeak_s2s_link_delivery_rate_bps",
+            "shitspeak_s2s_link_utilization_ppm",
+        ] {
+            assert!(
+                rendered.contains(&format!("# TYPE {metric} gauge\n")),
+                "{metric} header"
+            );
+        }
+        assert_eq!(
+            value_of("shitspeak_s2s_link_datagram_queue_delay_us", "").as_deref(),
+            Some("45000")
+        );
+        assert_eq!(
+            value_of("shitspeak_s2s_link_stream_queue_delay_us", "").as_deref(),
+            Some("120000")
+        );
+        assert_eq!(
+            value_of("shitspeak_s2s_link_delivery_rate_bps", "").as_deref(),
+            Some("7000000")
+        );
+        assert_eq!(
+            value_of("shitspeak_s2s_link_utilization_ppm", "").as_deref(),
+            Some("600000")
+        );
+        for (level, expected) in [
+            ("best_effort", "1"),
+            ("reliable_low_latency", "0"),
+            ("reliable", "1"),
+        ] {
+            assert_eq!(
+                value_of(
+                    "shitspeak_s2s_link_congested",
+                    &format!("level=\"{level}\"")
+                )
+                .as_deref(),
+                Some(expected),
+                "congested level {level}"
+            );
+        }
+    }
+
+    #[test]
     fn prometheus_exposition_escapes_labels_and_renders_topology_samples() {
         let snapshot = TopologySnapshot {
             local_node: 1,
@@ -3661,6 +3837,11 @@ mod tests {
                     data_health_ppm: 5_000,
                     loss_sample_count: 12,
                     transports: vec!["tcp", "quic"],
+                    datagram_queue_delay_us: 0,
+                    stream_queue_delay_us: 0,
+                    congested_levels: 0,
+                    delivery_rate_bps: 0,
+                    utilization_ppm: 0,
                 },
                 TopologyLink {
                     source: 2,
@@ -3678,6 +3859,11 @@ mod tests {
                     data_health_ppm: 6_000,
                     loss_sample_count: 13,
                     transports: vec!["tcp"],
+                    datagram_queue_delay_us: 0,
+                    stream_queue_delay_us: 0,
+                    congested_levels: 0,
+                    delivery_rate_bps: 0,
+                    utilization_ppm: 0,
                 },
             ],
             routes: vec![TopologyRoute {

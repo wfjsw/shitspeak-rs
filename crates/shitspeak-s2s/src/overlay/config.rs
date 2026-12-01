@@ -7,6 +7,10 @@ use serde::Deserialize;
 use shitspeak_core::NodeIdentifier;
 use shitspeak_s2s_transport::{PeerAddress, ServiceLevel, TransportKind, TransportRoutingPolicy};
 
+/// Shortest congestion enter delay. A zero delay would make the latch enter
+/// on every sample and never exit.
+const MIN_ROUTE_CONGESTION_ENTER_DELAY: Duration = Duration::from_millis(1);
+
 /// Bitmask over `TransportKind` values (1 << TransportKind::Tcp etc).
 /// Used as an admission filter on routing edges per service-level.
 pub type TransportMask = u32;
@@ -100,6 +104,23 @@ pub struct OverlayConfig {
     route_quarantine_hold_max: Duration,
     route_quarantine_flap_window: Duration,
     lsa_urgent_min_interval: Duration,
+
+    // ── Congestion advertisement/honoring and delivery-capacity cost ──
+    /// Kill switch: false = LSAs carry no congestion fields (wire-identical
+    /// to before the feature).
+    route_congestion_advertise: bool,
+    /// Kill switch: false = receivers ignore advertised congestion.
+    route_congestion_honor: bool,
+    route_congestion_delay_best_effort: Duration,
+    route_congestion_delay_rll: Duration,
+    route_congestion_delay_reliable: Duration,
+    route_congestion_sheds_best_effort: u32,
+    route_congestion_sample_interval: Duration,
+    route_congestion_decay_half_life: Duration,
+    /// Kill switch: false = receivers ignore advertised delivery capacity.
+    route_capacity_enabled: bool,
+    route_capacity_knee_pct: u32,
+    route_capacity_max_factor_pct: u32,
 
     // ── Cost-change re-emit thresholds ──
     cost_rerun_rtt_pct: f64, // re-emit when RTT shifts >= this fraction
@@ -196,6 +217,18 @@ impl OverlayConfig {
             route_quarantine_hold_max: Duration::from_millis(120_000),
             route_quarantine_flap_window: Duration::from_millis(60_000),
             lsa_urgent_min_interval: Duration::from_millis(1_000),
+
+            route_congestion_advertise: true,
+            route_congestion_honor: true,
+            route_congestion_delay_best_effort: Duration::from_millis(60),
+            route_congestion_delay_rll: Duration::from_millis(500),
+            route_congestion_delay_reliable: Duration::from_millis(2_000),
+            route_congestion_sheds_best_effort: 10,
+            route_congestion_sample_interval: Duration::from_millis(500),
+            route_congestion_decay_half_life: Duration::from_millis(10_000),
+            route_capacity_enabled: true,
+            route_capacity_knee_pct: 70,
+            route_capacity_max_factor_pct: 400,
 
             cost_rerun_rtt_pct: 0.25,
             cost_rerun_throughput_pct: 0.50,
@@ -327,6 +360,43 @@ impl OverlayConfig {
     }
     pub fn lsa_urgent_min_interval(&self) -> Duration {
         self.lsa_urgent_min_interval
+    }
+    pub fn route_congestion_advertise(&self) -> bool {
+        self.route_congestion_advertise
+    }
+    pub fn route_congestion_honor(&self) -> bool {
+        self.route_congestion_honor
+    }
+    /// Standing queue delay at or above which the origin latches congestion
+    /// for `level` (datagram lane for BestEffort, stream lanes otherwise).
+    pub fn route_congestion_enter_delay(&self, level: ServiceLevel) -> Duration {
+        match level {
+            ServiceLevel::Reliable => self.route_congestion_delay_reliable,
+            ServiceLevel::ReliableLowLatency => self.route_congestion_delay_rll,
+            ServiceLevel::BestEffort => self.route_congestion_delay_best_effort,
+        }
+    }
+    /// Datagram frames shed within one second that latch BestEffort congestion.
+    pub fn route_congestion_sheds_best_effort(&self) -> usize {
+        self.route_congestion_sheds_best_effort as usize
+    }
+    pub fn route_congestion_sample_interval(&self) -> Duration {
+        self.route_congestion_sample_interval
+    }
+    pub fn route_congestion_decay_half_life(&self) -> Duration {
+        self.route_congestion_decay_half_life
+    }
+    pub fn route_capacity_enabled(&self) -> bool {
+        self.route_capacity_enabled
+    }
+    /// Utilization (ppm of the delivery-rate estimate) above which the
+    /// capacity cost term applies.
+    pub fn route_capacity_knee_ppm(&self) -> u32 {
+        self.route_capacity_knee_pct * 10_000
+    }
+    /// Upper bound of the capacity cost multiplier.
+    pub fn route_capacity_max_factor(&self) -> f64 {
+        f64::from(self.route_capacity_max_factor_pct) / 100.0
     }
     pub fn cost_rerun_rtt_pct(&self) -> f64 {
         self.cost_rerun_rtt_pct
@@ -536,6 +606,50 @@ impl OverlayConfig {
         self.lsa_urgent_min_interval = d;
         self
     }
+    pub fn with_route_congestion_advertise(mut self, enabled: bool) -> Self {
+        self.route_congestion_advertise = enabled;
+        self
+    }
+    pub fn with_route_congestion_honor(mut self, enabled: bool) -> Self {
+        self.route_congestion_honor = enabled;
+        self
+    }
+    pub fn with_route_congestion_delay_best_effort(mut self, d: Duration) -> Self {
+        self.route_congestion_delay_best_effort = d.max(MIN_ROUTE_CONGESTION_ENTER_DELAY);
+        self
+    }
+    pub fn with_route_congestion_delay_rll(mut self, d: Duration) -> Self {
+        self.route_congestion_delay_rll = d.max(MIN_ROUTE_CONGESTION_ENTER_DELAY);
+        self
+    }
+    pub fn with_route_congestion_delay_reliable(mut self, d: Duration) -> Self {
+        self.route_congestion_delay_reliable = d.max(MIN_ROUTE_CONGESTION_ENTER_DELAY);
+        self
+    }
+    pub fn with_route_congestion_sheds_best_effort(mut self, n: u32) -> Self {
+        self.route_congestion_sheds_best_effort = n.max(1);
+        self
+    }
+    pub fn with_route_congestion_sample_interval(mut self, d: Duration) -> Self {
+        self.route_congestion_sample_interval = d.max(Duration::from_millis(100));
+        self
+    }
+    pub fn with_route_congestion_decay_half_life(mut self, d: Duration) -> Self {
+        self.route_congestion_decay_half_life = d.max(Duration::from_millis(1_000));
+        self
+    }
+    pub fn with_route_capacity_enabled(mut self, enabled: bool) -> Self {
+        self.route_capacity_enabled = enabled;
+        self
+    }
+    pub fn with_route_capacity_knee_pct(mut self, pct: u32) -> Self {
+        self.route_capacity_knee_pct = pct.clamp(1, 99);
+        self
+    }
+    pub fn with_route_capacity_max_factor_pct(mut self, pct: u32) -> Self {
+        self.route_capacity_max_factor_pct = pct.clamp(100, 1_000);
+        self
+    }
     pub fn with_cost_rerun_min_interval(mut self, d: Duration) -> Self {
         self.cost_rerun_min_interval = d;
         self
@@ -723,6 +837,37 @@ pub struct OverlayTuning {
     #[serde(default = "default_lsa_urgent_min_interval_ms")]
     pub lsa_urgent_min_interval_ms: u64,
 
+    /// Kill switch: false = advertise no congestion (LSAs wire-identical to
+    /// before the feature).
+    #[serde(default = "default_route_congestion_advertise")]
+    route_congestion_advertise: bool,
+    /// Kill switch: false = ignore advertised congestion when routing.
+    #[serde(default = "default_route_congestion_honor")]
+    route_congestion_honor: bool,
+    /// Standing datagram-lane delay that latches BestEffort congestion.
+    #[serde(default = "default_route_congestion_delay_ms_best_effort")]
+    route_congestion_delay_ms_best_effort: u64,
+    /// Standing stream delay that latches ReliableLowLatency congestion.
+    #[serde(default = "default_route_congestion_delay_ms_rll")]
+    route_congestion_delay_ms_rll: u64,
+    /// Standing stream delay that latches Reliable congestion.
+    #[serde(default = "default_route_congestion_delay_ms_reliable")]
+    route_congestion_delay_ms_reliable: u64,
+    /// Datagram sheds within 1 s that latch BestEffort congestion.
+    #[serde(default = "default_route_congestion_sheds_best_effort")]
+    route_congestion_sheds_best_effort: u32,
+    #[serde(default = "default_route_congestion_sample_interval_ms")]
+    route_congestion_sample_interval_ms: u64,
+    #[serde(default = "default_route_congestion_decay_half_life_ms")]
+    route_congestion_decay_half_life_ms: u64,
+    /// Kill switch: false = ignore advertised delivery capacity.
+    #[serde(default = "default_route_capacity_enabled")]
+    route_capacity_enabled: bool,
+    #[serde(default = "default_route_capacity_knee_pct")]
+    route_capacity_knee_pct: u32,
+    #[serde(default = "default_route_capacity_max_factor_pct")]
+    route_capacity_max_factor_pct: u32,
+
     #[serde(default = "default_cost_rerun_min_interval_ms")]
     pub cost_rerun_min_interval_ms: u64,
     #[serde(default = "default_cost_rerun_loss_ppm")]
@@ -795,6 +940,17 @@ impl Default for OverlayTuning {
             route_quarantine_hold_max_ms: default_route_quarantine_hold_max_ms(),
             route_quarantine_flap_window_ms: default_route_quarantine_flap_window_ms(),
             lsa_urgent_min_interval_ms: default_lsa_urgent_min_interval_ms(),
+            route_congestion_advertise: default_route_congestion_advertise(),
+            route_congestion_honor: default_route_congestion_honor(),
+            route_congestion_delay_ms_best_effort: default_route_congestion_delay_ms_best_effort(),
+            route_congestion_delay_ms_rll: default_route_congestion_delay_ms_rll(),
+            route_congestion_delay_ms_reliable: default_route_congestion_delay_ms_reliable(),
+            route_congestion_sheds_best_effort: default_route_congestion_sheds_best_effort(),
+            route_congestion_sample_interval_ms: default_route_congestion_sample_interval_ms(),
+            route_congestion_decay_half_life_ms: default_route_congestion_decay_half_life_ms(),
+            route_capacity_enabled: default_route_capacity_enabled(),
+            route_capacity_knee_pct: default_route_capacity_knee_pct(),
+            route_capacity_max_factor_pct: default_route_capacity_max_factor_pct(),
             cost_rerun_min_interval_ms: default_cost_rerun_min_interval_ms(),
             cost_rerun_loss_ppm: default_cost_rerun_loss_ppm(),
             ordered_lane_cap: default_ordered_lane_cap(),
@@ -858,6 +1014,27 @@ impl OverlayTuning {
                 self.route_quarantine_flap_window_ms,
             ))
             .with_lsa_urgent_min_interval(Duration::from_millis(self.lsa_urgent_min_interval_ms))
+            .with_route_congestion_advertise(self.route_congestion_advertise)
+            .with_route_congestion_honor(self.route_congestion_honor)
+            .with_route_congestion_delay_best_effort(Duration::from_millis(
+                self.route_congestion_delay_ms_best_effort,
+            ))
+            .with_route_congestion_delay_rll(Duration::from_millis(
+                self.route_congestion_delay_ms_rll,
+            ))
+            .with_route_congestion_delay_reliable(Duration::from_millis(
+                self.route_congestion_delay_ms_reliable,
+            ))
+            .with_route_congestion_sheds_best_effort(self.route_congestion_sheds_best_effort)
+            .with_route_congestion_sample_interval(Duration::from_millis(
+                self.route_congestion_sample_interval_ms,
+            ))
+            .with_route_congestion_decay_half_life(Duration::from_millis(
+                self.route_congestion_decay_half_life_ms,
+            ))
+            .with_route_capacity_enabled(self.route_capacity_enabled)
+            .with_route_capacity_knee_pct(self.route_capacity_knee_pct)
+            .with_route_capacity_max_factor_pct(self.route_capacity_max_factor_pct)
             .with_ordered_lane_cap(
                 NonZeroUsize::new(self.ordered_lane_cap)
                     .unwrap_or_else(|| NonZeroUsize::new(default_ordered_lane_cap()).unwrap()),
@@ -965,6 +1142,39 @@ fn default_route_quarantine_flap_window_ms() -> u64 {
 }
 fn default_lsa_urgent_min_interval_ms() -> u64 {
     1_000
+}
+fn default_route_congestion_advertise() -> bool {
+    true
+}
+fn default_route_congestion_honor() -> bool {
+    true
+}
+fn default_route_congestion_delay_ms_best_effort() -> u64 {
+    60
+}
+fn default_route_congestion_delay_ms_rll() -> u64 {
+    500
+}
+fn default_route_congestion_delay_ms_reliable() -> u64 {
+    2_000
+}
+fn default_route_congestion_sheds_best_effort() -> u32 {
+    10
+}
+fn default_route_congestion_sample_interval_ms() -> u64 {
+    500
+}
+fn default_route_congestion_decay_half_life_ms() -> u64 {
+    10_000
+}
+fn default_route_capacity_enabled() -> bool {
+    true
+}
+fn default_route_capacity_knee_pct() -> u32 {
+    70
+}
+fn default_route_capacity_max_factor_pct() -> u32 {
+    400
 }
 
 fn default_ordered_lane_cap() -> usize {
@@ -1085,5 +1295,151 @@ mod tests {
             120_000
         );
         assert_eq!(ceiling.route_exclusion_exit_ratio_pct(), 100);
+    }
+
+    #[test]
+    fn overlay_tuning_congestion_and_capacity_defaults_and_overrides() {
+        let cfg = OverlayTuning::default().apply(OverlayConfig::new(vec![]));
+        for cfg in [&cfg, &OverlayConfig::new(vec![])] {
+            assert!(cfg.route_congestion_advertise());
+            assert!(cfg.route_congestion_honor());
+            assert_eq!(
+                cfg.route_congestion_enter_delay(ServiceLevel::BestEffort),
+                Duration::from_millis(60)
+            );
+            assert_eq!(
+                cfg.route_congestion_enter_delay(ServiceLevel::ReliableLowLatency),
+                Duration::from_millis(500)
+            );
+            assert_eq!(
+                cfg.route_congestion_enter_delay(ServiceLevel::Reliable),
+                Duration::from_millis(2_000)
+            );
+            assert_eq!(cfg.route_congestion_sheds_best_effort(), 10);
+            assert_eq!(
+                cfg.route_congestion_sample_interval(),
+                Duration::from_millis(500)
+            );
+            assert_eq!(
+                cfg.route_congestion_decay_half_life(),
+                Duration::from_millis(10_000)
+            );
+            assert!(cfg.route_capacity_enabled());
+            assert_eq!(cfg.route_capacity_knee_ppm(), 700_000);
+            assert_eq!(cfg.route_capacity_max_factor(), 4.0);
+        }
+
+        let tuning = OverlayTuning {
+            route_congestion_advertise: false,
+            route_congestion_honor: false,
+            route_congestion_delay_ms_best_effort: 40,
+            route_congestion_delay_ms_rll: 300,
+            route_congestion_delay_ms_reliable: 1_500,
+            route_congestion_sheds_best_effort: 4,
+            route_congestion_sample_interval_ms: 250,
+            route_congestion_decay_half_life_ms: 20_000,
+            route_capacity_enabled: false,
+            route_capacity_knee_pct: 50,
+            route_capacity_max_factor_pct: 200,
+            ..OverlayTuning::default()
+        };
+        let cfg = tuning.apply(OverlayConfig::new(vec![]));
+        assert!(!cfg.route_congestion_advertise());
+        assert!(!cfg.route_congestion_honor());
+        assert_eq!(
+            cfg.route_congestion_enter_delay(ServiceLevel::BestEffort),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            cfg.route_congestion_enter_delay(ServiceLevel::ReliableLowLatency),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            cfg.route_congestion_enter_delay(ServiceLevel::Reliable),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(cfg.route_congestion_sheds_best_effort(), 4);
+        assert_eq!(
+            cfg.route_congestion_sample_interval(),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            cfg.route_congestion_decay_half_life(),
+            Duration::from_millis(20_000)
+        );
+        assert!(!cfg.route_capacity_enabled());
+        assert_eq!(cfg.route_capacity_knee_ppm(), 500_000);
+        assert_eq!(cfg.route_capacity_max_factor(), 2.0);
+
+        // Clamps: sample interval >= 100 ms, half-life >= 1 s, knee 1..=99 %,
+        // max factor 100..=1000 %.
+        let clamped = OverlayConfig::new(vec![])
+            .with_route_congestion_sample_interval(Duration::from_millis(1))
+            .with_route_congestion_decay_half_life(Duration::from_millis(1))
+            .with_route_capacity_knee_pct(0)
+            .with_route_capacity_max_factor_pct(5);
+        assert_eq!(
+            clamped.route_congestion_sample_interval(),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            clamped.route_congestion_decay_half_life(),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(clamped.route_capacity_knee_ppm(), 10_000);
+        assert_eq!(clamped.route_capacity_max_factor(), 1.0);
+        let clamped = OverlayConfig::new(vec![])
+            .with_route_capacity_knee_pct(500)
+            .with_route_capacity_max_factor_pct(50_000);
+        assert_eq!(clamped.route_capacity_knee_ppm(), 990_000);
+        assert_eq!(clamped.route_capacity_max_factor(), 10.0);
+    }
+
+    #[test]
+    fn route_congestion_zero_thresholds_are_clamped_so_links_do_not_latch_forever() {
+        // A zero enter delay / shed count would make `enter` always true and
+        // `exit` never true: every link latched for good.
+        let one_ms = Duration::from_millis(1);
+        let clamped = OverlayConfig::new(vec![])
+            .with_route_congestion_delay_best_effort(Duration::ZERO)
+            .with_route_congestion_delay_rll(Duration::ZERO)
+            .with_route_congestion_delay_reliable(Duration::ZERO)
+            .with_route_congestion_sheds_best_effort(0);
+        for level in [
+            ServiceLevel::Reliable,
+            ServiceLevel::ReliableLowLatency,
+            ServiceLevel::BestEffort,
+        ] {
+            assert_eq!(clamped.route_congestion_enter_delay(level), one_ms, "{level:?}");
+        }
+        assert_eq!(clamped.route_congestion_sheds_best_effort(), 1);
+
+        // The same through the file tuning (`apply`).
+        let tuning = OverlayTuning {
+            route_congestion_delay_ms_best_effort: 0,
+            route_congestion_delay_ms_rll: 0,
+            route_congestion_delay_ms_reliable: 0,
+            route_congestion_sheds_best_effort: 0,
+            ..OverlayTuning::default()
+        };
+        let applied = tuning.apply(OverlayConfig::new(vec![]));
+        for level in [
+            ServiceLevel::Reliable,
+            ServiceLevel::ReliableLowLatency,
+            ServiceLevel::BestEffort,
+        ] {
+            assert_eq!(applied.route_congestion_enter_delay(level), one_ms, "{level:?}");
+        }
+        assert_eq!(applied.route_congestion_sheds_best_effort(), 1);
+
+        // Nonzero values pass through unchanged.
+        let kept = OverlayConfig::new(vec![])
+            .with_route_congestion_delay_best_effort(Duration::from_millis(40))
+            .with_route_congestion_sheds_best_effort(4);
+        assert_eq!(
+            kept.route_congestion_enter_delay(ServiceLevel::BestEffort),
+            Duration::from_millis(40)
+        );
+        assert_eq!(kept.route_congestion_sheds_best_effort(), 4);
     }
 }

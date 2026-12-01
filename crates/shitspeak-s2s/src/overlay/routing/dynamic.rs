@@ -88,12 +88,24 @@ impl DynamicSpf {
         let mut out = RoutingTables::empty();
         out.set_transit_disabled_from_graph(&self.graph);
         for (key, table) in &self.tables {
-            out.insert_table_with_adjacency(
-                key.metric,
-                key.level,
-                table.routes.clone(),
-                dijkstra::adjacency_for(&self.graph, key.level, key.metric, cfg),
-            );
+            let adjacency = dijkstra::adjacency_for(&self.graph, key.level, key.metric, cfg);
+            if key.level == ServiceLevel::BestEffort {
+                out.install_best_effort(
+                    &self.graph,
+                    self.self_id,
+                    key.metric,
+                    cfg,
+                    table.routes.clone(),
+                    adjacency,
+                );
+            } else {
+                out.insert_table_with_adjacency(
+                    key.metric,
+                    key.level,
+                    table.routes.clone(),
+                    adjacency,
+                );
+            }
             out.insert_degraded(
                 key.metric,
                 key.level,
@@ -375,7 +387,7 @@ mod tests {
     use super::*;
     use crate::overlay::config::transport_bit;
     use crate::overlay::lsdb::{
-        ApplicationServices, LinkAdvertised, LsaEntry, LsaFloor, ReplicationServices,
+        ApplicationServices, LinkAdvertised, LinkLoad, LsaEntry, LsaFloor, ReplicationServices,
     };
     use shitspeak_s2s_transport::TransportKind;
 
@@ -403,6 +415,7 @@ mod tests {
             datagram_rtt_us: 0,
             datagram_jitter_us: 0,
             excluded_levels: 0,
+            load: LinkLoad::default(),
             transport_metrics: Vec::new(),
         }
     }

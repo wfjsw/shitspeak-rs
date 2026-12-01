@@ -199,6 +199,22 @@ message LinkAdvert {
   // BestEffort. Receivers agree on the latch because it is decided once, at
   // the origin, with hysteresis.
   uint32 excluded_levels = 19;
+  // Optional (fields 20-24): 0 = none, unknown or legacy advertiser.
+  // Standing send-queue delay (us) on the origin's active best-effort datagram
+  // lane toward `neighbor`: CoDel-style minimum wait, peak-held with decay;
+  // values under 10 ms are reported as 0.
+  uint64 datagram_queue_delay_us = 20;
+  // Same for the reliable stream lanes (Regular+HighPriority); under 100 ms is 0.
+  uint64 stream_queue_delay_us = 21;
+  // Origin-latched congestion per service level, same bits as excluded_levels:
+  // bit0 Reliable, bit1 ReliableLowLatency, bit2 BestEffort.
+  uint32 congested_levels = 22;
+  // Windowed-max passive delivery rate, bytes/sec, best stream transport,
+  // measured only while the sender was backlogged. 0 = no estimate.
+  uint64 delivery_rate_bps = 23;
+  // wire_sent / delivery_rate for that transport, ppm 0..=1_000_000; 0 when
+  // delivery_rate_bps is 0.
+  uint32 utilization_ppm = 24;
 }
 
 message LinkTransportMetric {

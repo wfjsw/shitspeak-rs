@@ -293,7 +293,7 @@ mod tests {
 
     use super::super::super::config::transport_bit;
     use super::super::super::lsdb::{
-        ApplicationServices, LinkAdvertised, LsaEntry, LsaFloor, ReplicationServices,
+        ApplicationServices, LinkAdvertised, LinkLoad, LsaEntry, LsaFloor, ReplicationServices,
     };
     use shitspeak_s2s_transport::TransportKind;
     use std::sync::Barrier;
@@ -327,6 +327,7 @@ mod tests {
                     datagram_rtt_us: 0,
                     datagram_jitter_us: 0,
                     excluded_levels: 0,
+                    load: LinkLoad::default(),
                     transport_metrics: Vec::new(),
                 })
                 .collect(),

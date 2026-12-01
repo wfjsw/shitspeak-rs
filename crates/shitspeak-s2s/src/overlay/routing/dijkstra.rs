@@ -230,16 +230,34 @@ pub(crate) fn level_loss_inputs(
     (inputs.loss_ppm, inputs.loss_sample_count)
 }
 
+/// Which edges `adjacency_with_filter` keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeFilter {
+    /// The level's filtered table: loss exclusion (hard) and, when honoured,
+    /// the congestion bit.
+    Strict,
+    /// Last-resort Reliable/RLL graph: only the legacy single loss bar.
+    Degraded,
+    /// `Strict` with the congestion bit ignored (loss exclusion stays hard).
+    /// Costs still carry the queue-delay penalty.
+    IgnoreCongestion,
+}
+
 /// Whether the edge is dropped for `level`: the origin latched the level in
 /// `excluded_levels`, or the evidence is confident and at or over the level's
-/// enter threshold.
+/// enter threshold, or (`congestion_excludes`) the origin advertises the level
+/// as congested.
 fn link_excluded_with_inputs(
     link: &LinkAdvertised,
     level: ServiceLevel,
     inputs: EdgeMetricInputs,
     cfg: &OverlayConfig,
+    congestion_excludes: bool,
 ) -> bool {
     link.excluded_levels & level_bit(level) != 0
+        || (congestion_excludes
+            && cfg.route_congestion_honor()
+            && link.load.congested_levels() & level_bit(level) != 0)
         || has_confident_excessive_loss(
             inputs.loss_ppm,
             inputs.loss_sample_count,
@@ -270,7 +288,57 @@ pub(crate) fn adjacency_for(
     metric: RoutingMetric,
     cfg: &OverlayConfig,
 ) -> HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>> {
-    adjacency_with_filter(graph, level, metric, cfg, false)
+    adjacency_with_filter(graph, level, metric, cfg, EdgeFilter::Strict)
+}
+
+/// BestEffort routes recovered for destinations the filtered BestEffort
+/// `table` lacks only because of the congestion bit.
+pub(crate) struct CongestionRescue {
+    /// Routes for the rescued destinations only.
+    pub(crate) routes: HashMap<NodeIdentifier, RouteEntry>,
+    /// BestEffort adjacency with the congestion bit ignored; path-aware
+    /// lookups of a rescued destination search it.
+    pub(crate) adjacency: HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+}
+
+/// Congestion is a preference, loss exclusion is hard. A destination missing
+/// from the BestEffort `table` that a graph with the congestion bit ignored
+/// reaches (loss exclusion and origin latches still enforced) gets a BestEffort
+/// route over that graph; destinations the table already has are untouched, so
+/// a clean alternative always wins. Returns `None` when there is nothing to
+/// rescue, in particular with `route_congestion_honor` off (the table already
+/// ignores congestion).
+pub(crate) fn best_effort_congestion_rescue_on_graph(
+    graph: &RoutingGraph,
+    self_id: NodeIdentifier,
+    metric: RoutingMetric,
+    cfg: &OverlayConfig,
+    table: &HashMap<NodeIdentifier, RouteEntry>,
+) -> Option<CongestionRescue> {
+    let level = ServiceLevel::BestEffort;
+    if !cfg.route_congestion_honor()
+        || graph
+            .active_nodes()
+            .all(|node| node == self_id || table.contains_key(&node))
+        || !graph.links_by_origin().any(|(_, links)| {
+            links
+                .iter()
+                .any(|link| link.load.congested_levels() & level_bit(level) != 0)
+        })
+    {
+        return None;
+    }
+    let adjacency =
+        adjacency_with_filter(graph, level, metric, cfg, EdgeFilter::IgnoreCongestion);
+    let tree = shortest_path_tree_on(graph, self_id, &adjacency);
+    let routes: HashMap<NodeIdentifier, RouteEntry> = route_table_from_tree(&tree, self_id)
+        .into_iter()
+        .filter(|(dst, _)| !table.contains_key(dst))
+        .collect();
+    if routes.is_empty() {
+        return None;
+    }
+    Some(CongestionRescue { routes, adjacency })
 }
 
 /// Last-resort routes for the destinations `table` (the filtered table of
@@ -294,11 +362,54 @@ pub(crate) fn degraded_fallback_on_graph(
     {
         return HashMap::new();
     }
-    let adj = adjacency_with_filter(graph, level, metric, cfg, true);
+    let adj = adjacency_with_filter(graph, level, metric, cfg, EdgeFilter::Degraded);
     let tree = shortest_path_tree_on(graph, self_id, &adj);
     route_table_from_tree(&tree, self_id)
         .into_iter()
         .filter(|(dst, _)| !table.contains_key(dst))
+        .collect()
+}
+
+/// Destinations the BestEffort `table` lacks only because every BestEffort
+/// path is loss-excluded (loss exclusion or origin latch). The congestion bit
+/// is a preference and never lands here: pass the table already merged with
+/// `best_effort_congestion_rescue_on_graph`. They are reachable over
+/// BestEffort-capable edges when the exclusions are ignored. A destination with no BestEffort-capable path at all (no
+/// datagram-capable transport on some edge of every path) is not included:
+/// that structural absence is what the Reliable/RLL lookup fallback is for.
+pub(crate) fn best_effort_excluded_on_graph(
+    graph: &RoutingGraph,
+    self_id: NodeIdentifier,
+    cfg: &OverlayConfig,
+    table: &HashMap<NodeIdentifier, RouteEntry>,
+) -> HashSet<NodeIdentifier> {
+    if graph
+        .active_nodes()
+        .all(|node| node == self_id || table.contains_key(&node))
+    {
+        return HashSet::new();
+    }
+    let mask = cfg.best_effort_transports_mask();
+    let mut seen = HashSet::from([self_id]);
+    let mut stack = vec![self_id];
+    while let Some(node) = stack.pop() {
+        if node != self_id && graph.transit_disabled.contains(&node) {
+            continue;
+        }
+        let Some(links) = graph.links.get(&node) else {
+            continue;
+        };
+        for link in links {
+            if link.transports_mask & mask != 0
+                && graph.is_active(link.neighbor)
+                && seen.insert(link.neighbor)
+            {
+                stack.push(link.neighbor);
+            }
+        }
+    }
+    seen.into_iter()
+        .filter(|node| *node != self_id && !table.contains_key(node))
         .collect()
 }
 
@@ -307,7 +418,7 @@ fn adjacency_with_filter(
     level: ServiceLevel,
     metric: RoutingMetric,
     cfg: &OverlayConfig,
-    degraded: bool,
+    filter: EdgeFilter,
 ) -> HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>> {
     let mask = match level {
         ServiceLevel::Reliable => cfg.reliable_transports_mask(),
@@ -320,10 +431,14 @@ fn adjacency_with_filter(
         let mut edges = Vec::new();
         for link in links {
             let metric_inputs = edge_metric_inputs(link, level, metric, cfg);
-            let excluded = if degraded {
-                link_excluded_degraded(link, metric_inputs, cfg)
-            } else {
-                link_excluded_with_inputs(link, level, metric_inputs, cfg)
+            let excluded = match filter {
+                EdgeFilter::Degraded => link_excluded_degraded(link, metric_inputs, cfg),
+                EdgeFilter::Strict => {
+                    link_excluded_with_inputs(link, level, metric_inputs, cfg, true)
+                }
+                EdgeFilter::IgnoreCongestion => {
+                    link_excluded_with_inputs(link, level, metric_inputs, cfg, false)
+                }
             };
             if !graph.is_active(link.neighbor) || link.transports_mask & mask == 0 || excluded {
                 continue;
@@ -425,6 +540,28 @@ struct EdgeMetricInputs {
 }
 
 fn edge_metric_inputs(
+    link: &LinkAdvertised,
+    level: ServiceLevel,
+    metric: RoutingMetric,
+    cfg: &OverlayConfig,
+) -> EdgeMetricInputs {
+    let mut inputs = edge_metric_inputs_base(link, level, metric, cfg);
+    if cfg.route_congestion_honor() {
+        // `conversational_effective_delay_us` uses rtt / 2, so adding twice the
+        // datagram queue delay to the rtt adds the delay once, one way.
+        let queue_delay_us = match (metric, level) {
+            (RoutingMetric::BestEffortCost, _)
+            | (RoutingMetric::ConversationalQuality, ServiceLevel::BestEffort) => {
+                link.load.datagram_queue_delay_us().saturating_mul(2)
+            }
+            _ => link.load.stream_queue_delay_us(),
+        };
+        inputs.rtt_us = inputs.rtt_us.saturating_add(queue_delay_us);
+    }
+    inputs
+}
+
+fn edge_metric_inputs_base(
     link: &LinkAdvertised,
     level: ServiceLevel,
     metric: RoutingMetric,
@@ -675,7 +812,8 @@ mod tests {
 
     use super::super::super::config::transport_bit;
     use super::super::super::lsdb::{
-        ApplicationServices, LinkTransportAdvertised, LsaEntry, LsaFloor, ReplicationServices,
+        ApplicationServices, LinkLoad, LinkTransportAdvertised, LsaEntry, LsaFloor,
+        ReplicationServices,
     };
     use shitspeak_s2s_transport::{TransportKind, TransportRoutingPolicy};
 
@@ -746,6 +884,7 @@ mod tests {
                     datagram_rtt_us: 0,
                     datagram_jitter_us: 0,
                     excluded_levels: 0,
+                    load: LinkLoad::default(),
                     transport_metrics: Vec::new(),
                 })
                 .collect(),
@@ -806,6 +945,7 @@ mod tests {
                         datagram_rtt_us: 0,
                         datagram_jitter_us: 0,
                         excluded_levels: 0,
+                        load: LinkLoad::default(),
                         transport_metrics: Vec::new(),
                     },
                 )
@@ -863,6 +1003,7 @@ mod tests {
                         datagram_rtt_us: 0,
                         datagram_jitter_us: 0,
                         excluded_levels: 0,
+                        load: LinkLoad::default(),
                         transport_metrics: udp
                             .map(|(udp_rtt, udp_jitter, udp_loss, samples)| {
                                 vec![LinkTransportAdvertised::new(
@@ -932,6 +1073,7 @@ mod tests {
                             datagram_rtt_us: 0,
                             datagram_jitter_us: 0,
                             excluded_levels: 0,
+                            load: LinkLoad::default(),
                             transport_metrics: vec![LinkTransportAdvertised::new(
                                 TransportKind::Udp,
                                 rtt_us,
@@ -987,6 +1129,7 @@ mod tests {
                             datagram_rtt_us: 0,
                             datagram_jitter_us: 0,
                             excluded_levels: 0,
+                            load: LinkLoad::default(),
                             transport_metrics,
                         }
                     },
@@ -1746,6 +1889,7 @@ mod tests {
             datagram_rtt_us: 0,
             datagram_jitter_us: 0,
             excluded_levels: 0,
+            load: LinkLoad::default(),
             transport_metrics: Vec::new(),
         }
     }
@@ -1975,6 +2119,821 @@ mod tests {
         assert_eq!(
             MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
             shitspeak_s2s_transport::ROUTE_LOSS_CONFIDENT_SAMPLES
+        );
+    }
+
+    fn loaded_link(neighbor: NodeIdentifier, rtt_us: u64, load: LinkLoad) -> LinkAdvertised {
+        LinkAdvertised {
+            load,
+            ..plain_link(neighbor, rtt_us)
+        }
+    }
+
+    const ALL_METRICS: [RoutingMetric; 4] = [
+        RoutingMetric::ReliableCost,
+        RoutingMetric::ReliableLowLatencyCost,
+        RoutingMetric::BestEffortCost,
+        RoutingMetric::ConversationalQuality,
+    ];
+
+    /// Node 1 reaches node 2 directly (`direct`) or through node 3 at a
+    /// higher cost.
+    fn direct_and_alternate_graph(direct: LinkAdvertised) -> RoutingGraph {
+        RoutingGraph::from_entries(&[
+            lsa_with_links(1, vec![direct, plain_link(3, 30_000)]),
+            lsa_with_links(2, vec![plain_link(1, 10_000), plain_link(3, 30_000)]),
+            lsa_with_links(3, vec![plain_link(1, 30_000), plain_link(2, 30_000)]),
+        ])
+    }
+
+    fn direct_only_graph(direct: LinkAdvertised) -> RoutingGraph {
+        RoutingGraph::from_entries(&[
+            lsa_with_links(1, vec![direct]),
+            lsa_with_links(2, vec![plain_link(1, 10_000)]),
+        ])
+    }
+
+    fn primary_table(
+        graph: &RoutingGraph,
+        level: ServiceLevel,
+        cfg: &OverlayConfig,
+    ) -> HashMap<NodeIdentifier, RouteEntry> {
+        compute_on_graph(
+            graph,
+            1,
+            level,
+            RoutingMetric::default_for_level(level),
+            cfg,
+        )
+    }
+
+    #[test]
+    fn congested_best_effort_bit_excludes_edge_for_voice_only() {
+        let load = LinkLoad::default().with_congested_levels(level_bit(ServiceLevel::BestEffort));
+
+        // Direct-only: voice loses the route, the reliable levels keep it.
+        let graph = direct_only_graph(loaded_link(2, 10_000, load));
+        assert!(!primary_table(&graph, ServiceLevel::BestEffort, &cfg()).contains_key(&2));
+        for metric in [RoutingMetric::BestEffortCost, RoutingMetric::ConversationalQuality] {
+            assert!(
+                !compute_on_graph(&graph, 1, ServiceLevel::BestEffort, metric, &cfg())
+                    .contains_key(&2),
+                "{metric:?} on BestEffort must exclude the congested edge"
+            );
+        }
+        for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
+            assert_eq!(
+                primary_table(&graph, level, &cfg()).get(&2).map(|r| r.next_hop),
+                Some(2),
+                "{level:?} must keep the congested-for-voice edge"
+            );
+        }
+
+        // With an alternate path voice routes around, the others stay direct.
+        let graph = direct_and_alternate_graph(loaded_link(2, 10_000, load));
+        assert_eq!(primary_table(&graph, ServiceLevel::BestEffort, &cfg())[&2].next_hop, 3);
+        assert_eq!(primary_table(&graph, ServiceLevel::Reliable, &cfg())[&2].next_hop, 2);
+        assert_eq!(
+            primary_table(&graph, ServiceLevel::ReliableLowLatency, &cfg())[&2].next_hop,
+            2
+        );
+    }
+
+    #[test]
+    fn congested_reliable_bit_excludes_primary_table_but_degraded_fallback_keeps_it() {
+        let load = LinkLoad::default().with_congested_levels(level_bit(ServiceLevel::Reliable));
+        let graph = direct_only_graph(loaded_link(2, 10_000, load));
+        let cfg = cfg();
+
+        let primary = primary_table(&graph, ServiceLevel::Reliable, &cfg);
+        assert!(!primary.contains_key(&2), "primary Reliable table excludes the edge");
+        // The other levels are unaffected.
+        for level in [ServiceLevel::ReliableLowLatency, ServiceLevel::BestEffort] {
+            assert!(primary_table(&graph, level, &cfg).contains_key(&2), "{level:?}");
+        }
+
+        let fallback = degraded_fallback_on_graph(
+            &graph,
+            1,
+            ServiceLevel::Reliable,
+            RoutingMetric::ReliableCost,
+            &cfg,
+            &primary,
+        );
+        assert_eq!(fallback.get(&2).map(|r| r.next_hop), Some(2));
+
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        assert_eq!(
+            tables.lookup(2, ServiceLevel::Reliable).map(|r| r.next_hop),
+            Some(2),
+            "reliable traffic still flows over the degraded last resort"
+        );
+
+        // With an alternate path the primary table routes around the edge.
+        let graph = direct_and_alternate_graph(loaded_link(2, 10_000, load));
+        assert_eq!(primary_table(&graph, ServiceLevel::Reliable, &cfg)[&2].next_hop, 3);
+    }
+
+    #[test]
+    fn best_effort_congested_edge_has_no_degraded_table_but_is_rescued_as_a_preference() {
+        let load = LinkLoad::default().with_congested_levels(level_bit(ServiceLevel::BestEffort));
+        let graph = direct_only_graph(loaded_link(2, 10_000, load));
+        let cfg = cfg();
+
+        // The filtered primary table and the (absent) degraded table still
+        // exclude the congested edge; the congestion rescue merged into the
+        // routing tables below is what keeps the destination reachable.
+        let primary = primary_table(&graph, ServiceLevel::BestEffort, &cfg);
+        assert!(primary.is_empty());
+        for metric in [RoutingMetric::BestEffortCost, RoutingMetric::ConversationalQuality] {
+            assert!(
+                degraded_fallback_on_graph(
+                    &graph,
+                    1,
+                    ServiceLevel::BestEffort,
+                    metric,
+                    &cfg,
+                    &primary
+                )
+                .is_empty(),
+                "{metric:?}"
+            );
+        }
+        // Congestion is a preference: a destination reachable only over a
+        // congested edge keeps a BestEffort route.
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        assert_eq!(
+            tables
+                .for_level(ServiceLevel::BestEffort)
+                .get(&2)
+                .map(|r| r.next_hop),
+            Some(2)
+        );
+
+        // Congested at every level: the reliable levels keep a degraded
+        // route and best-effort keeps the congestion rescue.
+        let all = LinkLoad::default().with_congested_levels(7);
+        let graph = direct_only_graph(loaded_link(2, 10_000, all));
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        for level in ALL_LEVELS {
+            assert_eq!(
+                tables.lookup(2, level).map(|r| r.next_hop),
+                Some(2),
+                "{level:?}"
+            );
+        }
+        assert_eq!(
+            tables
+                .lookup_with_metric(
+                    2,
+                    ServiceLevel::BestEffort,
+                    RoutingMetric::ConversationalQuality
+                )
+                .map(|r| r.next_hop),
+            Some(2)
+        );
+    }
+
+    /// Every BestEffort lookup form for node 2 on a direct-only graph.
+    fn best_effort_lookups_for_node_2(
+        tables: &super::super::RoutingTables,
+    ) -> Vec<(String, Option<NodeIdentifier>)> {
+        let mut out = vec![(
+            "lookup".to_string(),
+            tables.lookup(2, ServiceLevel::BestEffort).map(|r| r.next_hop),
+        )];
+        for metric in ALL_METRICS {
+            out.push((
+                format!("lookup_with_metric({metric:?})"),
+                tables
+                    .lookup_with_metric(2, ServiceLevel::BestEffort, metric)
+                    .map(|r| r.next_hop),
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn best_effort_lookup_never_rides_loss_excluded_edge() {
+        // Loss exclusion is hard: only the soft congestion bit is a
+        // preference (see `congested_best_effort_edge_is_a_preference_*`).
+        let cfg = cfg();
+        let be = level_bit(ServiceLevel::BestEffort);
+        let congested = LinkLoad::default().with_congested_levels(be);
+        let mut latched = plain_link(2, 10_000);
+        latched.excluded_levels = be;
+        let cases = [
+            ("origin excluded_levels bit", latched),
+            ("loss over the BestEffort threshold", lossy_link(2, 10_000, 120_000, 32)),
+        ];
+        for (name, link) in cases {
+            let graph = direct_only_graph(link);
+            assert!(
+                !primary_table(&graph, ServiceLevel::BestEffort, &cfg).contains_key(&2),
+                "{name}: BestEffort table must exclude the edge"
+            );
+            let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+            for (form, next_hop) in best_effort_lookups_for_node_2(&tables) {
+                assert_eq!(
+                    next_hop, None,
+                    "{name}: {form} must not fall back to a reliable table"
+                );
+            }
+            // The reliable levels are not affected by the BestEffort exclusion.
+            for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
+                assert_eq!(
+                    tables.lookup(2, level).map(|r| r.next_hop),
+                    Some(2),
+                    "{name}: {level:?}"
+                );
+            }
+        }
+
+        // Control: with the congestion bit ignored the edge is usable again.
+        let honor_off = cfg.clone().with_route_congestion_honor(false);
+        let graph = direct_only_graph(loaded_link(2, 10_000, congested));
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &honor_off);
+        for (form, next_hop) in best_effort_lookups_for_node_2(&tables) {
+            assert_eq!(next_hop, Some(2), "honor off: {form}");
+        }
+    }
+
+    #[test]
+    fn best_effort_lookup_still_falls_back_when_no_datagram_path_exists() {
+        // Structural absence: the only edge carries no BestEffort-capable
+        // transport, so the BestEffort table lacks node 2 for a reason that is
+        // not a metric exclusion and the legacy Reliable fallback applies.
+        let cfg = cfg().with_best_effort_transports_mask(
+            transport_bit(TransportKind::Udp) | transport_bit(TransportKind::Quic),
+        );
+        let tcp_only = LinkAdvertised {
+            transports_mask: transport_bit(TransportKind::Tcp),
+            ..plain_link(2, 10_000)
+        };
+        let graph = RoutingGraph::from_entries(&[
+            lsa_with_links(1, vec![tcp_only.clone()]),
+            lsa_with_links(
+                2,
+                vec![LinkAdvertised {
+                    transports_mask: transport_bit(TransportKind::Tcp),
+                    ..plain_link(1, 10_000)
+                }],
+            ),
+        ]);
+        assert!(!primary_table(&graph, ServiceLevel::BestEffort, &cfg).contains_key(&2));
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        for (form, next_hop) in best_effort_lookups_for_node_2(&tables) {
+            assert_eq!(next_hop, Some(2), "structural absence: {form}");
+        }
+
+        // A destination that is structurally absent keeps the fallback even
+        // when another destination is blocked by a BestEffort congestion bit.
+        let congested = LinkLoad::default()
+            .with_congested_levels(level_bit(ServiceLevel::BestEffort));
+        let graph = RoutingGraph::from_entries(&[
+            lsa_with_links(
+                1,
+                vec![
+                    loaded_link(2, 10_000, congested),
+                    LinkAdvertised {
+                        transports_mask: transport_bit(TransportKind::Tcp),
+                        ..plain_link(3, 10_000)
+                    },
+                ],
+            ),
+            lsa_with_links(2, vec![plain_link(1, 10_000)]),
+            lsa_with_links(3, vec![plain_link(1, 10_000)]),
+        ]);
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        // Node 2 is congested only (a preference): it keeps its BestEffort route.
+        assert_eq!(
+            tables.lookup(2, ServiceLevel::BestEffort).map(|r| r.next_hop),
+            Some(2)
+        );
+        assert_eq!(
+            tables.lookup(3, ServiceLevel::BestEffort).map(|r| r.next_hop),
+            Some(3)
+        );
+    }
+
+    /// 1->2 (congested for BestEffort, cheapest), 1->3, 2->4, 3->4 with node 1
+    /// reaching node 4. The BestEffort primary is 1->3->4; the only other path
+    /// rides the BestEffort-congested edge 1->2.
+    fn diamond_with_congested_first_edge(be_mask_tcp_only: bool) -> RoutingGraph {
+        let load = LinkLoad::default()
+            .with_congested_levels(level_bit(ServiceLevel::BestEffort));
+        let link = |neighbor, rtt_us| {
+            if be_mask_tcp_only {
+                LinkAdvertised {
+                    transports_mask: transport_bit(TransportKind::Tcp),
+                    ..plain_link(neighbor, rtt_us)
+                }
+            } else {
+                plain_link(neighbor, rtt_us)
+            }
+        };
+        let first_edge = LinkAdvertised {
+            load,
+            ..link(2, 10_000)
+        };
+        RoutingGraph::from_entries(&[
+            lsa_with_links(1, vec![first_edge, link(3, 20_000)]),
+            lsa_with_links(2, vec![link(1, 10_000), link(4, 10_000)]),
+            lsa_with_links(3, vec![link(1, 20_000), link(4, 10_000)]),
+            lsa_with_links(4, vec![link(2, 10_000), link(3, 10_000)]),
+        ])
+    }
+
+    #[test]
+    fn best_effort_path_aware_lookups_never_ride_metric_excluded_edge() {
+        let cfg = cfg();
+        let level = ServiceLevel::BestEffort;
+        let none: HashSet<NodeIdentifier> = HashSet::new();
+        let via_3: HashSet<NodeIdentifier> = HashSet::from([3]);
+        let graph = diamond_with_congested_first_edge(false);
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        for metric in [
+            RoutingMetric::BestEffortCost,
+            RoutingMetric::ConversationalQuality,
+        ] {
+            assert_eq!(
+                tables.lookup_with_metric(4, level, metric).map(|r| r.next_hop),
+                Some(3),
+                "{metric:?}: the BestEffort primary avoids the congested edge"
+            );
+            // Avoiding the clean first hop would have to use the congested edge.
+            assert_eq!(
+                tables.lookup_avoiding_first_hop_with_metric(1, 4, level, metric, &none, 3),
+                None,
+                "{metric:?}: avoiding first hop 3 must not use 1->2"
+            );
+            // Pinning the first hop to the congested edge.
+            assert_eq!(
+                tables.lookup_via_first_hop_with_metric(1, 4, level, metric, &none, 2),
+                None,
+                "{metric:?}: first hop 2 is the congested edge"
+            );
+            // The path trace forbids the clean branch.
+            assert_eq!(
+                tables.lookup_path_aware_with_metric(1, 4, level, metric, &via_3),
+                None,
+                "{metric:?}: path-aware lookup must not use 1->2"
+            );
+            // The clean branch itself still works.
+            assert_eq!(
+                tables
+                    .lookup_via_first_hop_with_metric(1, 4, level, metric, &none, 3)
+                    .map(|r| r.next_hop),
+                Some(3),
+                "{metric:?}"
+            );
+            // The reliable levels are not affected by the BestEffort bit.
+            assert_eq!(
+                tables
+                    .lookup_avoiding_first_hop_with_metric(
+                        1,
+                        4,
+                        ServiceLevel::Reliable,
+                        metric,
+                        &none,
+                        3
+                    )
+                    .map(|r| r.next_hop),
+                Some(2),
+                "{metric:?}: Reliable keeps the 1->2 alternate"
+            );
+        }
+
+        // The precomputed voice alternate for primary hop 3 must not be the
+        // congested edge either.
+        assert_eq!(
+            tables.compute_voice_alternates(1).get(&(4, 3)),
+            Some(&None),
+            "no BestEffort-clean alternate to 4 once first hop 3 is avoided"
+        );
+
+        // Destination reachable only over a congested edge (direct-only): the
+        // congestion rescue keeps it reachable in every path-aware form too.
+        let congested = LinkLoad::default()
+            .with_congested_levels(level_bit(ServiceLevel::BestEffort));
+        let graph = direct_only_graph(loaded_link(2, 10_000, congested));
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        for metric in ALL_METRICS {
+            assert_eq!(
+                tables
+                    .lookup_path_aware_with_metric(1, 2, level, metric, &none)
+                    .map(|r| r.next_hop),
+                Some(2),
+                "{metric:?}"
+            );
+            assert_eq!(
+                tables
+                    .lookup_via_first_hop_with_metric(1, 2, level, metric, &none, 2)
+                    .map(|r| r.next_hop),
+                Some(2),
+                "{metric:?}"
+            );
+            assert_eq!(
+                tables
+                    .lookup_avoiding_first_hop_with_metric(1, 2, level, metric, &none, 3)
+                    .map(|r| r.next_hop),
+                Some(2),
+                "{metric:?}"
+            );
+            // Avoiding the only (congested) first hop leaves nothing.
+            assert_eq!(
+                tables.lookup_avoiding_first_hop_with_metric(1, 2, level, metric, &none, 2),
+                None,
+                "{metric:?}"
+            );
+        }
+    }
+
+    /// 1->2, 1->3 (2 cheaper), 2->4 and 3->4, with the given BestEffort
+    /// congestion bits on the edges 2->4 and 3->4.
+    fn diamond_with_congested_far_edges(congested_2_4: bool, congested_3_4: bool) -> RoutingGraph {
+        let load = |on: bool| {
+            if on {
+                LinkLoad::default().with_congested_levels(level_bit(ServiceLevel::BestEffort))
+            } else {
+                LinkLoad::default()
+            }
+        };
+        RoutingGraph::from_entries(&[
+            lsa_with_links(1, vec![plain_link(2, 10_000), plain_link(3, 20_000)]),
+            lsa_with_links(
+                2,
+                vec![plain_link(1, 10_000), loaded_link(4, 10_000, load(congested_2_4))],
+            ),
+            lsa_with_links(
+                3,
+                vec![plain_link(1, 20_000), loaded_link(4, 10_000, load(congested_3_4))],
+            ),
+            lsa_with_links(4, vec![plain_link(2, 10_000), plain_link(3, 10_000)]),
+        ])
+    }
+
+    #[test]
+    fn congested_best_effort_edge_is_a_preference_not_unreachability() {
+        let cfg = cfg();
+        let level = ServiceLevel::BestEffort;
+        let none: HashSet<NodeIdentifier> = HashSet::new();
+
+        // Every edge into node 4 is congested: node 4 must still get voice,
+        // over the cheaper path (via node 2).
+        let graph = diamond_with_congested_far_edges(true, true);
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        assert_eq!(
+            tables.lookup(4, level).map(|r| r.next_hop),
+            Some(2),
+            "all edges into 4 congested: lookup"
+        );
+        for metric in ALL_METRICS {
+            assert_eq!(
+                tables.lookup_with_metric(4, level, metric).map(|r| r.next_hop),
+                Some(2),
+                "{metric:?}"
+            );
+            // The path-aware forms agree with the table.
+            assert_eq!(
+                tables
+                    .lookup_path_aware_with_metric(1, 4, level, metric, &none)
+                    .map(|r| r.next_hop),
+                Some(2),
+                "{metric:?}: path-aware"
+            );
+            assert_eq!(
+                tables
+                    .lookup_via_first_hop_with_metric(1, 4, level, metric, &none, 3)
+                    .map(|r| r.next_hop),
+                Some(3),
+                "{metric:?}: via the dearer first hop"
+            );
+            assert_eq!(
+                tables
+                    .lookup_avoiding_first_hop_with_metric(1, 4, level, metric, &none, 2)
+                    .map(|r| r.next_hop),
+                Some(3),
+                "{metric:?}: avoiding the cheaper first hop"
+            );
+            assert_eq!(
+                tables
+                    .lookup_path_aware_with_metric(1, 4, level, metric, &HashSet::from([2]))
+                    .map(|r| r.next_hop),
+                Some(3),
+                "{metric:?}: path trace forbids node 2"
+            );
+        }
+        // Voice alternates: the primary first hop 2 has the other congested
+        // branch as its alternate.
+        assert_eq!(
+            tables
+                .compute_voice_alternates(1)
+                .get(&(4, 2))
+                .copied()
+                .flatten()
+                .map(|r| r.next_hop),
+            Some(3)
+        );
+        // Loss-driven exclusion is not what blocks node 4, so the Reliable
+        // fallback is not consulted and the route is a BestEffort one.
+        assert!(tables.for_level(level).contains_key(&4));
+
+        // The dynamic (incremental) routing tables agree.
+        let dynamic = super::super::dynamic::DynamicSpf::from_graph(
+            diamond_with_congested_far_edges(true, true),
+            1,
+            &cfg,
+        )
+        .routing_tables(&cfg);
+        assert_eq!(dynamic.lookup(4, level).map(|r| r.next_hop), Some(2));
+
+        // Only 2->4 congested: the clean alternative via node 3 wins even
+        // though it is the dearer path.
+        let graph = diamond_with_congested_far_edges(true, false);
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        assert_eq!(tables.lookup(4, level).map(|r| r.next_hop), Some(3));
+
+        // Only 3->4 congested: the cheaper clean path via node 2 wins.
+        let graph = diamond_with_congested_far_edges(false, true);
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        assert_eq!(tables.lookup(4, level).map(|r| r.next_hop), Some(2));
+
+        // Single-homed behind one congested edge: still reachable.
+        let be = level_bit(ServiceLevel::BestEffort);
+        let congested = LinkLoad::default().with_congested_levels(be);
+        let graph = direct_only_graph(loaded_link(2, 10_000, congested));
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        assert_eq!(tables.lookup(2, level).map(|r| r.next_hop), Some(2));
+    }
+
+    #[test]
+    fn congestion_rescue_never_crosses_a_loss_excluded_edge() {
+        let cfg = cfg();
+        let level = ServiceLevel::BestEffort;
+        let be = level_bit(ServiceLevel::BestEffort);
+        let congested = LinkLoad::default().with_congested_levels(be);
+        let mut latched = plain_link(3, 10_000);
+        latched.excluded_levels = be;
+
+        // 1 -> 2 (congested, rescued); 1 -> 3 (origin-latched); 1 -> 5 (120 k loss);
+        // 2 -> 4 and 4 behind 3: node 6 sits behind the congested edge and then
+        // a loss-excluded one.
+        let graph = RoutingGraph::from_entries(&[
+            lsa_with_links(
+                1,
+                vec![
+                    loaded_link(2, 10_000, congested),
+                    latched,
+                    lossy_link(5, 10_000, 120_000, 32),
+                ],
+            ),
+            lsa_with_links(
+                2,
+                vec![plain_link(1, 10_000), lossy_link(6, 10_000, 120_000, 32)],
+            ),
+            lsa_with_links(3, vec![plain_link(1, 10_000)]),
+            lsa_with_links(5, vec![plain_link(1, 10_000)]),
+            lsa_with_links(6, vec![plain_link(2, 10_000)]),
+        ]);
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        assert_eq!(tables.lookup(2, level).map(|r| r.next_hop), Some(2), "congested only");
+        for (name, dst) in [("latched", 3), ("lossy", 5), ("congested then lossy", 6)] {
+            for metric in ALL_METRICS {
+                assert_eq!(
+                    tables.lookup_with_metric(dst, level, metric),
+                    None,
+                    "{name} ({metric:?}) stays BestEffort-unreachable, no Reliable fallback"
+                );
+            }
+            // The reliable levels are not affected.
+            assert!(tables.lookup(dst, ServiceLevel::Reliable).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn congestion_honor_off_keeps_the_head_tables_without_a_rescue() {
+        let honor_off = cfg().with_route_congestion_honor(false);
+        let graph = diamond_with_congested_far_edges(true, true);
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &honor_off);
+        let clean = diamond_with_congested_far_edges(false, false);
+        let reference = super::super::RoutingTables::from_graph(&clean, 1, &honor_off);
+        for metric in ALL_METRICS {
+            assert_eq!(
+                tables.for_metric_level(metric, ServiceLevel::BestEffort),
+                reference.for_metric_level(metric, ServiceLevel::BestEffort),
+                "{metric:?}: honor off must equal the no-congestion tables"
+            );
+        }
+    }
+
+    #[test]
+    fn best_effort_path_aware_lookups_still_fall_back_on_structural_absence() {
+        // No BestEffort-capable transport on any edge: the BestEffort table is
+        // empty for a structural reason, so the Reliable fallback stays.
+        let cfg = cfg().with_best_effort_transports_mask(
+            transport_bit(TransportKind::Udp) | transport_bit(TransportKind::Quic),
+        );
+        let level = ServiceLevel::BestEffort;
+        let none: HashSet<NodeIdentifier> = HashSet::new();
+        let via_3: HashSet<NodeIdentifier> = HashSet::from([3]);
+        let graph = diamond_with_congested_first_edge(true);
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        let metric = RoutingMetric::ConversationalQuality;
+        assert!(!tables.for_metric_level(metric, level).contains_key(&4));
+        assert_eq!(
+            tables.lookup_with_metric(4, level, metric).map(|r| r.next_hop),
+            Some(2)
+        );
+        assert_eq!(
+            tables
+                .lookup_avoiding_first_hop_with_metric(1, 4, level, metric, &none, 2)
+                .map(|r| r.next_hop),
+            Some(3)
+        );
+        assert_eq!(
+            tables
+                .lookup_via_first_hop_with_metric(1, 4, level, metric, &none, 2)
+                .map(|r| r.next_hop),
+            Some(2)
+        );
+        assert_eq!(
+            tables
+                .lookup_path_aware_with_metric(1, 4, level, metric, &via_3)
+                .map(|r| r.next_hop),
+            Some(2)
+        );
+        assert_eq!(
+            tables
+                .compute_voice_alternates(1)
+                .get(&(4, 2))
+                .copied()
+                .flatten()
+                .map(|r| r.next_hop),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn congestion_honor_off_ignores_bits_and_delays() {
+        let honor_off = cfg().with_route_congestion_honor(false);
+        let heavy = LinkLoad::default()
+            .with_congested_levels(7)
+            .with_datagram_queue_delay_us(200_000)
+            .with_stream_queue_delay_us(900_000);
+        let loaded = direct_and_alternate_graph(loaded_link(2, 10_000, heavy));
+        let clean = direct_and_alternate_graph(plain_link(2, 10_000));
+
+        for level in ALL_LEVELS {
+            for metric in ALL_METRICS {
+                assert_eq!(
+                    compute_on_graph(&loaded, 1, level, metric, &honor_off),
+                    compute_on_graph(&clean, 1, level, metric, &honor_off),
+                    "{level:?}/{metric:?} must equal the no-load HEAD result with honor off"
+                );
+            }
+            assert_eq!(primary_table(&loaded, level, &honor_off)[&2].next_hop, 2);
+        }
+
+        // Direct-only: every level keeps its route, no degraded table needed.
+        let graph = direct_only_graph(loaded_link(2, 10_000, heavy));
+        for level in ALL_LEVELS {
+            assert!(primary_table(&graph, level, &honor_off).contains_key(&2), "{level:?}");
+        }
+    }
+
+    #[test]
+    fn stream_queue_delay_adds_to_reliable_and_rll_cost() {
+        let stream_delay = 30_000;
+        // Datagram delay must not leak into stream levels.
+        let load = LinkLoad::default()
+            .with_stream_queue_delay_us(stream_delay)
+            .with_datagram_queue_delay_us(5_000);
+        let loaded = direct_only_graph(loaded_link(2, 10_000, load));
+        let inflated = direct_only_graph(plain_link(2, 10_000 + stream_delay));
+        let base = direct_only_graph(plain_link(2, 10_000));
+        let cfg = cfg();
+
+        for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
+            let with_load = primary_table(&loaded, level, &cfg)[&2];
+            let reference = primary_table(&inflated, level, &cfg)[&2];
+            let unloaded = primary_table(&base, level, &cfg)[&2];
+            assert_eq!(with_load, reference, "{level:?} adds the stream delay once");
+            assert_eq!(with_load.latency_us, 10_000 + stream_delay, "{level:?}");
+            assert!(with_load.cost > unloaded.cost, "{level:?} cost must grow");
+        }
+
+        // The conversational metric on a reliable level also uses stream delay.
+        for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
+            assert_eq!(
+                compute_on_graph(&loaded, 1, level, RoutingMetric::ConversationalQuality, &cfg)[&2],
+                compute_on_graph(
+                    &inflated,
+                    1,
+                    level,
+                    RoutingMetric::ConversationalQuality,
+                    &cfg
+                )[&2],
+                "{level:?}/ConversationalQuality uses the stream delay"
+            );
+        }
+    }
+
+    #[test]
+    fn datagram_queue_delay_adds_twice_to_conversational_rtt() {
+        let delay = 20_000;
+        // Stream delay must not leak into the datagram lane.
+        let load = LinkLoad::default()
+            .with_datagram_queue_delay_us(delay)
+            .with_stream_queue_delay_us(7_000);
+        let loaded = direct_only_graph(loaded_link(2, 10_000, load));
+        let doubled = direct_only_graph(plain_link(2, 10_000 + 2 * delay));
+        let single = direct_only_graph(plain_link(2, 10_000 + delay));
+        let cfg = cfg();
+
+        for metric in [RoutingMetric::BestEffortCost, RoutingMetric::ConversationalQuality] {
+            let with_load =
+                compute_on_graph(&loaded, 1, ServiceLevel::BestEffort, metric, &cfg)[&2];
+            let reference =
+                compute_on_graph(&doubled, 1, ServiceLevel::BestEffort, metric, &cfg)[&2];
+            let wrong = compute_on_graph(&single, 1, ServiceLevel::BestEffort, metric, &cfg)[&2];
+            assert_eq!(with_load, reference, "{metric:?} adds 2 * datagram delay to rtt");
+            assert_ne!(with_load, wrong, "{metric:?} must not add the delay once");
+        }
+        assert_eq!(
+            compute_on_graph(
+                &loaded,
+                1,
+                ServiceLevel::BestEffort,
+                RoutingMetric::BestEffortCost,
+                &cfg
+            )[&2]
+                .latency_us,
+            10_000 + 2 * delay
+        );
+
+        // A datagram-lane advertiser: the inflation lands on the datagram rtt.
+        let datagram_loaded = LinkAdvertised {
+            datagram_loss_sample_count: 40,
+            datagram_rtt_us: 15_000,
+            load,
+            ..plain_link(2, 10_000)
+        };
+        let datagram_doubled = LinkAdvertised {
+            datagram_loss_sample_count: 40,
+            datagram_rtt_us: 15_000 + 2 * delay,
+            ..plain_link(2, 10_000)
+        };
+        assert_eq!(
+            compute_on_graph(
+                &direct_only_graph(datagram_loaded),
+                1,
+                ServiceLevel::BestEffort,
+                RoutingMetric::BestEffortCost,
+                &cfg
+            ),
+            compute_on_graph(
+                &direct_only_graph(datagram_doubled),
+                1,
+                ServiceLevel::BestEffort,
+                RoutingMetric::BestEffortCost,
+                &cfg
+            )
+        );
+    }
+
+    #[test]
+    fn advert_without_load_costs_exactly_as_before() {
+        let honor_off = cfg().with_route_congestion_honor(false);
+        let honor_on = cfg();
+        let graph = direct_and_alternate_graph(plain_link(2, 10_000));
+
+        for level in ALL_LEVELS {
+            for metric in ALL_METRICS {
+                assert_eq!(
+                    compute_on_graph(&graph, 1, level, metric, &honor_on),
+                    compute_on_graph(&graph, 1, level, metric, &honor_off),
+                    "{level:?}/{metric:?}: all-zero load must be inert"
+                );
+            }
+        }
+        // Utilization and delivery rate alone are not routing inputs here.
+        let rate_only = LinkLoad::default()
+            .with_delivery_rate_bps(5_000_000)
+            .with_utilization_ppm(900_000);
+        let rate_graph = direct_and_alternate_graph(loaded_link(2, 10_000, rate_only));
+        for level in ALL_LEVELS {
+            for metric in ALL_METRICS {
+                assert_eq!(
+                    compute_on_graph(&rate_graph, 1, level, metric, &honor_on),
+                    compute_on_graph(&graph, 1, level, metric, &honor_on),
+                    "{level:?}/{metric:?}"
+                );
+            }
+        }
+        assert_eq!(
+            primary_table(&graph, ServiceLevel::BestEffort, &honor_on)[&2].latency_us,
+            10_000
         );
     }
 }
