@@ -40,7 +40,11 @@ use super::frame::{FrameType, build_frame, encode_frame_to_bytes};
 use super::manager::ManagerInner;
 use super::native_stats::BoxedNativeLossSampler;
 use super::service_level::{MessageClass, PeerAddress, SeedAddress, ServiceLevel, TransportKind};
-use super::stream_io::{StreamPumpConfig, spawn_stream_pump};
+use super::session_metrics::{
+    HandshakeDirection, HandshakeFailureReason, classify_handshake_error, record_dial_attempt,
+    record_dial_result, record_handshake_failure,
+};
+use super::stream_io::{KeepalivePolicy, StreamPumpConfig, spawn_stream_pump};
 
 pub(crate) mod kcp;
 pub(crate) mod mux;
@@ -300,7 +304,8 @@ pub(crate) fn install_stream_session<S>(
         inner.cfg().compression_config().clone(),
         inner.cfg().max_pending_pings(),
     )
-    .with_dial_started_at(dial_started_at);
+    .with_dial_started_at(dial_started_at)
+    .with_keepalive_policy(KeepalivePolicy::from_config(inner.cfg(), transport));
     let active = spawn_stream_pump(
         stream,
         cfg,
@@ -315,11 +320,84 @@ pub(crate) fn install_stream_session<S>(
         active.cancel();
         return;
     }
-    if let Err(rejected) = peer.try_install_stream(active) {
-        // The exact connection key is already live; close the duplicate without
-        // disturbing the survivor.
-        rejected.cancel();
+    match peer.try_install_stream(active) {
+        Ok(()) => schedule_redundant_session_check(inner, &peer, transport),
+        Err(rejected) => {
+            // The exact connection key is already live; close the duplicate without
+            // disturbing the survivor.
+            rejected.cancel();
+        }
     }
+}
+
+/// Whether `addr` belongs to a known peer endpoint. Distinguishes handshake
+/// failures from our own cluster (a bug or a limit) from internet noise.
+pub(crate) fn remote_ip_is_known_peer(inner: &ManagerInner, addr: SocketAddr) -> bool {
+    inner
+        .iter_peers()
+        .into_iter()
+        .any(|(_, peer)| peer.remote_ip_is_known(addr.ip()))
+}
+
+/// Count an inbound handshake failure and return what the caller should log:
+/// the reason, the time the handshake ran for, and whether the remote IP is a
+/// known peer.
+pub(crate) fn record_inbound_handshake_failure(
+    inner: &ManagerInner,
+    transport: TransportKind,
+    remote: SocketAddr,
+    error: &io::Error,
+    started: Instant,
+) -> (HandshakeFailureReason, u128, bool) {
+    let reason = classify_handshake_error(error);
+    let elapsed = started.elapsed();
+    let known = remote_ip_is_known_peer(inner, remote);
+    record_handshake_failure(
+        transport,
+        HandshakeDirection::Inbound,
+        reason,
+        elapsed,
+        known,
+    );
+    (reason, elapsed.as_millis(), known)
+}
+
+/// Whether a dial to `addr` would be redundant: either a live outgoing session
+/// already covers it, or (with dedupe enabled) a healthy accepted session of
+/// the same stream transport already reaches the peer.
+fn dial_covered(peer: &PeerState, cfg: &TransportConfig, addr: PeerAddress) -> bool {
+    peer.has_live_outgoing_to(addr)
+        || (cfg.dedupe_redundant_sessions()
+            && peer.has_healthy_inbound_session_on(addr.transport()))
+}
+
+/// Run the redundant-session election for `transport` after a successful
+/// install, once the grace period has let the remote end's own install settle.
+pub(crate) fn schedule_redundant_session_check(
+    inner: &Arc<ManagerInner>,
+    peer: &Arc<PeerState>,
+    transport: TransportKind,
+) {
+    if !inner.cfg().dedupe_redundant_sessions() || !transport.is_stream() {
+        return;
+    }
+    let local = inner.self_id();
+    let grace = inner.cfg().redundant_session_close_grace();
+    if grace.is_zero() {
+        peer.close_redundant_sessions(local, transport);
+        return;
+    }
+    let peer = peer.clone();
+    let shutdown = inner.shutdown().clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {}
+            _ = sleep(grace) => {
+                peer.close_redundant_sessions(local, transport);
+            }
+        }
+    });
 }
 
 /// Supervisor: every `reconnect_check_interval`, walk the peer table and
@@ -339,7 +417,12 @@ pub(crate) async fn run_supervisor(inner: Arc<ManagerInner>) {
         let mut candidates: Vec<_> = inner
             .iter_peers()
             .into_iter()
-            .inspect(|(_, peer)| peer.clear_failures_for_durable_transports(now))
+            .inspect(|(_, peer)| {
+                peer.clear_failures_for_durable_udp(now);
+                if inner.cfg().dedupe_redundant_sessions() {
+                    peer.clear_failures_for_durable_inbound(now);
+                }
+            })
             .filter(|(_, peer)| needs_dial(peer, inner.cfg(), now, wall_now, local_ip_capability))
             .collect();
         let mandatory_targets = mandatory_backbone_targets(&inner);
@@ -537,7 +620,7 @@ fn peer_retry_ready(
         if !local_ip_capability.supports_remote(addr.addr().ip()) {
             return false;
         }
-        if peer.has_live_outgoing_to(*addr) {
+        if dial_covered(peer, cfg, *addr) {
             return false;
         }
         let retry_policy = address_retry_policy(peer, cfg, *addr, wall_now, has_live_connection);
@@ -793,7 +876,7 @@ async fn try_dial_peer(
             continue;
         }
         let transport = addr.transport();
-        if peer.has_live_outgoing_to(addr) {
+        if dial_covered(peer, inner.cfg(), addr) {
             continue;
         }
         let retry_policy =
@@ -820,10 +903,12 @@ async fn try_dial_peer(
             );
         }
         peer.record_address_attempt(addr);
+        record_dial_attempt(peer.node_id(), transport);
         planned_outgoing += 1;
         attempts.push(async move {
+            let started = Instant::now();
             let result = dispatch_dial_with_timeout(inner, peer, addr).await;
-            (addr, transport, result)
+            (addr, transport, result, started.elapsed())
         });
         if planned_outgoing >= inner.cfg().max_dial_attempts_per_peer_tick() {
             break;
@@ -836,7 +921,20 @@ async fn try_dial_peer(
 
     let mut any_success = false;
     let mut last_err: Option<io::Error> = None;
-    for (addr, transport, result) in join_all(attempts).await {
+    for (addr, transport, result, elapsed) in join_all(attempts).await {
+        match &result {
+            Ok(()) => record_dial_result(transport, true),
+            Err(e) => {
+                record_dial_result(transport, false);
+                record_handshake_failure(
+                    transport,
+                    HandshakeDirection::Outbound,
+                    classify_handshake_error(e),
+                    elapsed,
+                    true,
+                );
+            }
+        }
         match result {
             Ok(()) => {
                 peer.confirm_address(addr);
@@ -851,6 +949,7 @@ async fn try_dial_peer(
                     peer=%peer.node_id(),
                     ?addr,
                     error=%e,
+                    elapsed_ms=elapsed.as_millis(),
                     "ignoring dial failure that predates the peer coming up"
                 );
             }
@@ -888,6 +987,7 @@ async fn try_dial_peer(
                             ?addr,
                             transport=?transport,
                             error=%e,
+                            elapsed_ms=elapsed.as_millis(),
                             retry_cap_ms=retry_policy.retry_cap().as_millis(),
                             next_backoff_base_ms=backoff.next_delay().as_millis(),
                             consecutive_failures=backoff.consecutive_failures(),
@@ -899,6 +999,7 @@ async fn try_dial_peer(
                             ?addr,
                             transport=?transport,
                             error=%e,
+                            elapsed_ms=elapsed.as_millis(),
                             retry_in_ms=backoff.retry_delay().as_millis(),
                             retry_floor_ms=retry_policy.retry_floor().as_millis(),
                             retry_cap_ms=retry_policy.retry_cap().as_millis(),
@@ -913,6 +1014,7 @@ async fn try_dial_peer(
                                 ?addr,
                                 transport=?transport,
                                 error=%e,
+                                elapsed_ms=elapsed.as_millis(),
                                 retry_in_ms=backoff.retry_delay().as_millis(),
                                 retry_cap_ms=retry_policy.retry_cap().as_millis(),
                                 next_backoff_base_ms=backoff.next_delay().as_millis(),
@@ -925,6 +1027,7 @@ async fn try_dial_peer(
                                 ?addr,
                                 transport=?transport,
                                 error=%e,
+                                elapsed_ms=elapsed.as_millis(),
                                 retry_in_ms=backoff.retry_delay().as_millis(),
                                 retry_cap_ms=retry_policy.retry_cap().as_millis(),
                                 next_backoff_base_ms=backoff.next_delay().as_millis(),

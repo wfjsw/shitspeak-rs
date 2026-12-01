@@ -80,6 +80,7 @@ use super::{
 };
 use crate::overlay::{LaneId, MemberStatus, MembershipEvent, OverlayNetwork, OverlaySendOptions};
 use shitspeak_core::NodeIdentifier;
+use shitspeak_core::memory::{self, ComponentMemory};
 use shitspeak_s2s_transport::{MessageClass, OriginSignature, RoutingMetric, ServiceLevel};
 
 // ---------- Tunables ----------
@@ -2342,6 +2343,33 @@ enum MembershipTransition {
 }
 
 impl StrictState {
+    /// Report the sizes of the maps that grow with strict operation volume.
+    pub(crate) fn memory_report(&self, scope: &str, out: &mut Vec<ComponentMemory>) {
+        let mut push = |component: &'static str, items: usize| {
+            out.push(ComponentMemory::new(component, items).with_scope(scope));
+        };
+        push(
+            "strict_state_terminal_decisions",
+            self.terminal_decisions.len(),
+        );
+        push("strict_state_committed_ids", self.committed_ids.len());
+        push(
+            "strict_state_committed_ts_final",
+            self.committed_ts_final.len(),
+        );
+        push(
+            "strict_state_applied_operations",
+            self.applied_operations.len(),
+        );
+        push(
+            "strict_state_terminal_decision_identities",
+            self.terminal_decision_identities.len(),
+        );
+        push("strict_state_proposals", self.proposals.len());
+        push("strict_state_commit_buffer", self.commit_buffer.len());
+        push("strict_state_pending_proposes", self.pending_proposes.len());
+    }
+
     pub fn new() -> Self {
         Self {
             clock: 0,
@@ -5967,7 +5995,42 @@ impl<R: StrictReplicable> StrictRuntime<R> {
         arc.restore_terminal_journal();
         super::recovery_v8_runtime::pin_generation_zero_image_at_construction(&arc);
         *arc.weak_self.lock() = Some(Arc::downgrade(&arc));
+        memory::register_owner(&arc, |rt, out| rt.memory_report(out));
         arc
+    }
+
+    /// Memory probe. Runs on the metrics scrape path: every lock is a
+    /// `try_lock` and contention silently skips that component.
+    pub(crate) fn memory_report(&self, out: &mut Vec<ComponentMemory>) {
+        if let Some(state) = self.state.try_lock() {
+            state.memory_report(&self.topic, out);
+        }
+        if let Ok(journal) = self.terminal_journal.try_lock() {
+            journal.memory_report(&self.topic, out);
+        }
+        if let Some(snapshots) = self.terminal_catchup_snapshots.try_lock() {
+            let entries: usize = snapshots.values().map(|s| s.records.len()).sum();
+            out.push(
+                ComponentMemory::new("strict_terminal_catchup_snapshots", entries)
+                    .with_scope(self.topic.clone()),
+            );
+        }
+        if let Some(transfers) = self.snapshot_transfers.try_lock() {
+            let bytes: usize = transfers.values().map(|t| t.snapshot_msgpack.len()).sum();
+            out.push(
+                ComponentMemory::new("strict_snapshot_transfers", transfers.len())
+                    .with_bytes(bytes)
+                    .with_scope(self.topic.clone()),
+            );
+        }
+        if let Some(receivers) = self.snapshot_receivers.try_lock() {
+            let bytes: usize = receivers.values().map(|r| r.snapshot_msgpack.len()).sum();
+            out.push(
+                ComponentMemory::new("strict_snapshot_receivers", receivers.len())
+                    .with_bytes(bytes)
+                    .with_scope(self.topic.clone()),
+            );
+        }
     }
 
     /// Spawn the delivery and clock-tick loops. Optionally kick off
@@ -22470,6 +22533,54 @@ mod tests {
         let state = rt.state.lock();
         assert!(!state.peer_clocks.contains_key(&2));
         assert!(!state.terminal_decisions.contains_key(&op_id));
+    }
+
+    #[tokio::test]
+    async fn memory_report_counts_state_maps_and_snapshot_caches() {
+        let (rt, _net, _repo) = v1_runtime(ReplicationConfig::default());
+        {
+            let mut state = rt.state.lock();
+            for i in 0..3u64 {
+                state.committed_ids.insert(make_op_id(2, 1, i));
+                state.committed_ts_final.insert(make_op_id(2, 1, i), i);
+            }
+        }
+        rt.snapshot_receivers.lock().insert(
+            2,
+            SnapshotReceiveTransfer {
+                id: 1,
+                format: SnapshotFormat::Repository,
+                version: 0,
+                total_bytes: 5,
+                snapshot_sha256: Bytes::new(),
+                rank: HistoryRank {
+                    version: 0,
+                    freshness: 0,
+                    runtime_started_at: 0,
+                    node_id: 2,
+                    terminal_repository_base_version: 0,
+                },
+                terminal_decision_generation: 0,
+                next_cursor: 5,
+                snapshot_msgpack: vec![0; 5],
+                last_used_at: Instant::now(),
+            },
+        );
+        let mut out = Vec::new();
+        rt.memory_report(&mut out);
+        let find = |name: &str| out.iter().find(|c| c.component() == name).unwrap();
+        assert_eq!(find("strict_state_committed_ids").items(), 3);
+        assert_eq!(find("strict_state_committed_ts_final").items(), 3);
+        assert_eq!(find("strict_state_proposals").items(), 0);
+        assert_eq!(
+            find("strict_state_committed_ids").scope(),
+            Some(rt.topic.as_str())
+        );
+        assert_eq!(find("strict_snapshot_receivers").items(), 1);
+        assert_eq!(find("strict_snapshot_receivers").bytes(), Some(5));
+        assert_eq!(find("strict_snapshot_transfers").items(), 0);
+        assert_eq!(find("strict_terminal_catchup_snapshots").items(), 0);
+        assert_eq!(find("strict_terminal_journal_records").items(), 0);
     }
 
     #[tokio::test]

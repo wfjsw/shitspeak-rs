@@ -36,11 +36,14 @@ use shitspeak_s2s_transport::{AdaptiveInboundReceiver, Inbound};
 use super::distribution::DistributionPlane;
 use super::duplicate::DuplicateDetector;
 use super::identity_guard::{FenceTrigger, IdentityGuard};
+use super::link_metrics::{SyncDirection, SyncKind, record_sync_bytes, record_sync_lsas};
 use super::lsdb::{
     LinkStateDb, LsaEmitter, LsaFloodPacer, handle_flood, handle_sync_request, handle_sync_response,
 };
 use super::messaging::forward as messaging_forward;
-use super::neighbor::hello::{HelloContext, handle_hello_ack, respond_to_hello};
+use super::neighbor::hello::{
+    HelloContext, handle_hello_ack, handle_hello_confirm, respond_to_hello,
+};
 use super::neighbor::monitor::NeighborMonitor;
 use super::proto::{OverlayBody, decode_message};
 use super::routing::RoutingHandle;
@@ -136,12 +139,18 @@ async fn handle(
         ctx.duplicate_detector.record_drop(from, body_kind);
         return;
     }
+    // Passive proof of life: any overlay frame from a session-authenticated
+    // peer keeps an already-up link alive (IdentityProbe is answered above).
+    if !matches!(body, OverlayBody::IdentityProbeResp(_)) {
+        ctx.monitor.note_overlay_frame(from);
+    }
     let packet_kind = crate::debug_io::classify_overlay_body(&body);
     crate::debug_io::record_received(from, ctx.self_id, packet_kind, raw.len());
     let started = Instant::now();
     match body {
         OverlayBody::Hello(h) => respond_to_hello(&ctx.hello, from, h).await,
-        OverlayBody::HelloAck(a) => handle_hello_ack(&ctx.hello, from, a, kind),
+        OverlayBody::HelloAck(a) => handle_hello_ack(&ctx.hello, from, a, kind).await,
+        OverlayBody::HelloConfirm(c) => handle_hello_confirm(&ctx.hello, from, c).await,
         OverlayBody::LsaFlood(f) => {
             handle_flood(
                 &ctx.lsdb,
@@ -155,6 +164,7 @@ async fn handle(
             .await
         }
         OverlayBody::LsdbSync(req) => {
+            record_sync_bytes(SyncDirection::Rx, SyncKind::Request, raw.len());
             handle_sync_request(
                 &ctx.lsdb,
                 &ctx.transport,
@@ -166,6 +176,8 @@ async fn handle(
             .await
         }
         OverlayBody::LsdbSyncResp(resp) => {
+            record_sync_bytes(SyncDirection::Rx, SyncKind::Response, raw.len());
+            record_sync_lsas(SyncDirection::Rx, resp.delta.len());
             handle_sync_response(
                 &ctx.lsdb,
                 &ctx.monitor,
@@ -242,6 +254,7 @@ fn body_kind(body: &OverlayBody) -> &'static str {
     match body {
         OverlayBody::Hello(_) => "Hello",
         OverlayBody::HelloAck(_) => "HelloAck",
+        OverlayBody::HelloConfirm(_) => "HelloConfirm",
         OverlayBody::LsaFlood(_) => "LsaFlood",
         OverlayBody::LsdbSync(_) => "LsdbSync",
         OverlayBody::LsdbSyncResp(_) => "LsdbSyncResp",

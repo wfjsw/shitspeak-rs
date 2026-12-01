@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use shitspeak_core::memory::ComponentMemory;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::trace;
@@ -515,7 +516,7 @@ impl Reorderer {
         let histogram_bucket_count =
             ((cfg.adaptive_jitter_max_delay_ms / histogram_bucket_ms) as usize + 1)
                 .clamp(MIN_HISTOGRAM_BUCKETS, MAX_HISTOGRAM_BUCKETS);
-        Arc::new(Self {
+        let reorderer = Arc::new(Self {
             cfg,
             max_users,
             state: Mutex::new(ReorderInner {
@@ -529,7 +530,28 @@ impl Reorderer {
             deadline_wake_ack: Notify::new(),
             histogram_bucket_ms,
             histogram_bucket_count,
-        })
+        });
+        shitspeak_core::memory::register_owner(&reorderer, |reorderer, out| {
+            reorderer.memory_report(out);
+        });
+        reorderer
+    }
+
+    /// Cheap memory probe for the scrape path: two O(1) reads of maintained
+    /// counters. The reorder lock is taken with `try_lock` because the push
+    /// path holds it on every voice frame; a contended scrape is skipped.
+    pub(crate) fn memory_report(&self, out: &mut Vec<ComponentMemory>) {
+        let Some(state) = self.state.try_lock() else {
+            return;
+        };
+        out.push(ComponentMemory::new(
+            "voice_reorder_senders",
+            state.per_sender.len(),
+        ));
+        out.push(ComponentMemory::new(
+            "voice_reorder_pending_frames",
+            state.total_pending,
+        ));
     }
 
     pub fn deadline_notify(&self) -> Arc<Notify> {
@@ -3527,5 +3549,20 @@ mod tests {
         assert_eq!(emits.len(), 1);
         assert_eq!(emits[0].1.s2s_seq, 5);
         assert_eq!(r.pending_total(), 0);
+    }
+
+    #[test]
+    fn memory_report_counts_senders_and_pending_frames() {
+        let reorderer = Reorderer::new(cfg());
+        for session in [1, 2] {
+            reorderer.push(5, frame(session, 1, 0, false));
+            // A gap at seq 1 buffers seq 2.
+            reorderer.push(5, frame(session, 1, 2, false));
+        }
+        let mut out = Vec::new();
+        reorderer.memory_report(&mut out);
+        let get = |name: &str| out.iter().find(|c| c.component() == name).unwrap();
+        assert_eq!(get("voice_reorder_senders").items(), 2);
+        assert_eq!(get("voice_reorder_pending_frames").items(), 2);
     }
 }

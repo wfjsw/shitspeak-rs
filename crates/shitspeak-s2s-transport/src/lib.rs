@@ -74,7 +74,9 @@ mod manager;
 mod metrics;
 mod native_stats;
 mod public_ip;
+mod route_loss;
 mod service_level;
+mod session_metrics;
 mod stream_io;
 mod tls;
 
@@ -129,7 +131,13 @@ pub use metrics::{
     transport_io_snapshots, transport_pipeline_stage_snapshots,
 };
 pub use public_ip::discover_public_geo;
+pub use route_loss::ROUTE_LOSS_CONFIDENT_SAMPLES;
 pub use service_level::{
     DeliveryPath, MessageClass, PeerAddress, RoutingMetric, SeedAddress, ServiceLevel,
     ServiceShape, TransportKind,
+};
+pub use session_metrics::{
+    DialAttemptPeerRow, DialResultRow, HandshakeDirection, HandshakeElapsedRow,
+    HandshakeFailureReason, HandshakeFailureRow, KeepaliveResult, KeepaliveRow, MtuProbeResult,
+    MtuProbeRow, SessionMetricsSnapshot, TransportCountRow, session_metrics_snapshot,
 };

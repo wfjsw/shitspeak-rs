@@ -764,6 +764,23 @@ impl ClientRepository {
             });
             deferred_tx
         });
+        {
+            use shitspeak_core::memory::{self, ProbeState};
+            let register = Arc::downgrade(&register);
+            let remote_registers = Arc::downgrade(&remote_registers);
+            let pending = Arc::downgrade(&deferred_commit_pending);
+            memory::register_probe(move |out| {
+                let (Some(register), Some(remote_registers), Some(pending)) = (
+                    register.upgrade(),
+                    remote_registers.upgrade(),
+                    pending.upgrade(),
+                ) else {
+                    return ProbeState::Gone;
+                };
+                Self::memory_report(&register, &remote_registers, &pending, out);
+                ProbeState::Alive
+            });
+        }
         ClientRepository {
             local_node_id,
             channels: std::sync::OnceLock::new(),
@@ -781,6 +798,42 @@ impl ClientRepository {
             authenticated_client_counts: AuthenticatedClientCounts::default(),
             promiscuous_local_clients,
         }
+    }
+
+    /// Cheap size report for the memory exporter. Async locks are only
+    /// try-locked: a contended structure is skipped for this scrape. The
+    /// client-state broadcast ring is deliberately not reported:
+    /// `broadcast::Sender::len` takes the same lock the send path holds.
+    fn memory_report(
+        register: &AsyncRwLock<ClientRegister>,
+        remote_registers: &AsyncRwLock<HashMap<u16, Arc<AsyncRwLock<RemoteClientRegister>>>>,
+        deferred_commit_pending: &AtomicUsize,
+        out: &mut Vec<shitspeak_core::memory::ComponentMemory>,
+    ) {
+        use shitspeak_core::memory::ComponentMemory;
+        if let Ok(register) = register.try_read() {
+            out.push(ComponentMemory::new(
+                "client_local_log_entries",
+                register.local_log.len(),
+            ));
+        }
+        if let Ok(remotes) = remote_registers.try_read() {
+            let mut skipped = false;
+            let mut total = 0usize;
+            for remote in remotes.values() {
+                match remote.try_read() {
+                    Ok(remote) => total += remote.log.len(),
+                    Err(_) => skipped = true,
+                }
+            }
+            if !skipped {
+                out.push(ComponentMemory::new("client_remote_log_entries", total));
+            }
+        }
+        out.push(ComponentMemory::new(
+            "client_deferred_commit_queue",
+            deferred_commit_pending.load(Ordering::Relaxed),
+        ));
     }
 
     pub(crate) fn bind_channels(&self, channels: &Arc<shitspeak_state::ChannelRepository>) {
@@ -3803,6 +3856,62 @@ mod tests {
     use shitspeak_messages::messages::{Message, encoder::TextMessage};
 
     use super::*;
+
+    fn memory_probe_entry(version: u64) -> Arc<ClientStateLogEntry> {
+        Arc::new(ClientStateLogEntry {
+            version,
+            node_id: 1,
+            timestamp: 0,
+            channel_version_dep: None,
+            op: ClientStateOperation::RemoveClient {
+                server_id: "default".to_owned(),
+                session_id: ClientSessionIdentifier::new(1, 7).unwrap(),
+                client_instance_id: Default::default(),
+                actor: None,
+                reason: None,
+                ban: false,
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn memory_report_counts_logs_and_queues() {
+        let repo = ClientRepository::new(1, 128);
+        {
+            let mut register = repo.register.write().await;
+            for v in 0..3 {
+                register.local_log.push_back(memory_probe_entry(v));
+            }
+        }
+        {
+            let mut remotes = repo.remote_registers.write().await;
+            for node in [2u16, 3] {
+                let mut remote = RemoteClientRegister::new();
+                for v in 0..2 {
+                    remote.log.push_back(memory_probe_entry(v));
+                }
+                remotes.insert(node, Arc::new(AsyncRwLock::new(remote)));
+            }
+        }
+        repo.deferred_commit_pending.store(4, Ordering::Relaxed);
+
+        let mut out = Vec::new();
+        ClientRepository::memory_report(
+            &repo.register,
+            &repo.remote_registers,
+            &repo.deferred_commit_pending,
+            &mut out,
+        );
+        let items = |name: &str| {
+            out.iter()
+                .find(|c| c.component() == name)
+                .map(|c| c.items())
+        };
+        assert_eq!(items("client_local_log_entries"), Some(3));
+        assert_eq!(items("client_remote_log_entries"), Some(4));
+        assert_eq!(items("client_deferred_commit_queue"), Some(4));
+        repo.deferred_commit_pending.store(0, Ordering::Relaxed);
+    }
 
     #[test]
     fn replicated_delta_applies_and_clears_fqdn() {

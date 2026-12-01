@@ -1236,7 +1236,7 @@ impl ChannelRepository {
         let ordered_channels = rebuild_all_ordered_channel_views(&channels);
         let mut versions = HashMap::new();
         versions.insert(DEFAULT_SERVER_ID.to_owned(), 0);
-        Arc::new(Self {
+        let repo = Arc::new(Self {
             node_id,
             root_config: ParkingRwLock::new(root_config),
             channels: ParkingRwLock::new(channels),
@@ -1269,7 +1269,32 @@ impl ChannelRepository {
             last_snapshot_at: AtomicI64::new(chrono::Utc::now().timestamp()),
             history_freshness: ParkingRwLock::new(HashMap::new()),
             effective_acl_cache_dirty: AtomicBool::new(false),
-        })
+        });
+        Self::register_memory_probe(&repo);
+        repo
+    }
+
+    fn register_memory_probe(repo: &Arc<Self>) {
+        shitspeak_core::memory::register_owner(repo, |owner, out| owner.memory_report(out));
+    }
+
+    /// Cheap size report for the memory exporter. Skips a component silently
+    /// when its lock is contended instead of waiting on a hot path.
+    pub(crate) fn memory_report(&self, out: &mut Vec<shitspeak_core::memory::ComponentMemory>) {
+        use shitspeak_core::memory::ComponentMemory;
+        if let Some(log) = self.log.try_read() {
+            out.push(ComponentMemory::new("channel_log_entries", log.len()));
+        }
+        if let Some(channels) = self.channels.try_read() {
+            let count: usize = channels.values().map(HashMap::len).sum();
+            out.push(ComponentMemory::new("channel_count", count));
+        }
+        if let Some(ops) = self.strict_applied_ops.try_read() {
+            out.push(ComponentMemory::new(
+                "channel_strict_applied_ops",
+                ops.len(),
+            ));
+        }
     }
 
     /// Open (or create) a persisted repository in `storage_dir`.
@@ -1429,7 +1454,7 @@ impl ChannelRepository {
 
         let (tx, _) = broadcast::channel(256);
 
-        Ok(Arc::new(Self {
+        let repo = Arc::new(Self {
             node_id,
             root_config: ParkingRwLock::new(root_config),
             channels: ParkingRwLock::new(channels),
@@ -1462,7 +1487,9 @@ impl ChannelRepository {
             last_snapshot_at: AtomicI64::new(chrono::Utc::now().timestamp()),
             history_freshness: ParkingRwLock::new(history_freshness),
             effective_acl_cache_dirty: AtomicBool::new(effective_acl_cache_dirty),
-        }))
+        });
+        Self::register_memory_probe(&repo);
+        Ok(repo)
     }
 
     // ── Version ───────────────────────────────────────────────────────────
@@ -5484,6 +5511,38 @@ mod tests {
 
     fn repo() -> Arc<ChannelRepository> {
         ChannelRepository::new_in_memory(1, root_config(), tuning())
+    }
+
+    #[test]
+    fn memory_report_counts_log_channels_and_strict_ops() {
+        let repo = repo();
+        for nonce in 0..3 {
+            let op = repo.make_op_in_server(
+                DEFAULT_SERVER_ID,
+                ChannelOp::CancelPendingDelete { id: 1, nonce },
+            );
+            repo.log
+                .write()
+                .push_back(ChannelLogEntry::new(Arc::new(op), None));
+        }
+        for hi in 0..2 {
+            repo.strict_applied_ops
+                .write()
+                .insert(StrictOperationKey::with_operation_id(
+                    DEFAULT_SERVER_ID,
+                    StrictOperationId::new(hi, 1),
+                ));
+        }
+        let mut out = Vec::new();
+        repo.memory_report(&mut out);
+        let items = |name: &str| {
+            out.iter()
+                .find(|c| c.component() == name)
+                .map(|c| c.items())
+        };
+        assert_eq!(items("channel_log_entries"), Some(3));
+        assert_eq!(items("channel_count"), Some(1));
+        assert_eq!(items("channel_strict_applied_ops"), Some(2));
     }
 
     fn repo_with_log_max_entries(log_max_entries: usize) -> Arc<ChannelRepository> {

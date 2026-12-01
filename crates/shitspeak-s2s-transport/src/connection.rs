@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -723,6 +723,12 @@ pub(crate) struct ActiveStream {
     closed: CancellationToken,
     is_dialer: bool,
     installed_at: Instant,
+    /// Close code slot read by the QUIC v2 session closer; set before a
+    /// redundant-session close so the remote sees a deliberate close.
+    redundant_close_code: Option<Arc<AtomicU32>>,
+    /// Per-session keepalive record shared with the stream pump; `None` for
+    /// sessions without a stream pump (UDP) and test streams.
+    activity: Option<Arc<super::stream_io::SessionActivity>>,
 }
 
 impl ActiveStream {
@@ -740,6 +746,8 @@ impl ActiveStream {
             closed,
             is_dialer,
             installed_at: Instant::now(),
+            redundant_close_code: None,
+            activity: None,
         }
     }
 
@@ -756,6 +764,8 @@ impl ActiveStream {
             closed,
             is_dialer,
             installed_at: Instant::now(),
+            redundant_close_code: None,
+            activity: None,
         }
     }
 
@@ -774,6 +784,8 @@ impl ActiveStream {
             closed,
             is_dialer,
             installed_at: Instant::now(),
+            redundant_close_code: None,
+            activity: None,
         }
     }
 
@@ -799,6 +811,42 @@ impl ActiveStream {
 
     pub fn cancel(&self) {
         self.closed.cancel();
+    }
+
+    /// Attach the shared QUIC close-code slot used by [`Self::cancel_redundant`].
+    pub(crate) fn with_close_code(mut self, code: Arc<AtomicU32>) -> Self {
+        self.redundant_close_code = Some(code);
+        self
+    }
+
+    /// Close because another session to the same peer on the same transport
+    /// survives. QUIC v2 sessions announce it with a dedicated close code.
+    pub(crate) fn cancel_redundant(&self) {
+        if let Some(code) = &self.redundant_close_code {
+            code.store(
+                super::endpoint::quic::QUIC_CLOSE_REDUNDANT_SESSION,
+                Ordering::Release,
+            );
+        }
+        self.closed.cancel();
+    }
+
+    /// Attach the session's keepalive record kept by its stream pump.
+    pub(crate) fn with_activity(
+        mut self,
+        activity: Arc<super::stream_io::SessionActivity>,
+    ) -> Self {
+        self.activity = Some(activity);
+        self
+    }
+
+    /// Whether this session's own keepalives are being answered: fewer than
+    /// [`SESSION_HEALTHY_MAX_PROBE_LOSSES`] lost in a row. Sessions without a
+    /// keepalive record count as healthy.
+    pub(crate) fn keepalive_healthy(&self) -> bool {
+        self.activity.as_ref().is_none_or(|activity| {
+            activity.consecutive_probe_losses() < SESSION_HEALTHY_MAX_PROBE_LOSSES
+        })
     }
 
     fn quic_status(
@@ -1267,6 +1315,11 @@ impl SessionSender {
 /// carry one re-dials every couple of minutes.
 const ADDRESS_FLAP_WINDOW: Duration = Duration::from_secs(300);
 
+/// Keepalives lost in a row at which a session stops counting as healthy: an
+/// accepted session no longer covers our own dial, and a session no longer
+/// wins the redundant-session election.
+const SESSION_HEALTHY_MAX_PROBE_LOSSES: u32 = 2;
+
 #[derive(Debug)]
 pub(crate) struct BackoffState {
     initial: Duration,
@@ -1582,6 +1635,11 @@ pub(crate) struct PeerState {
     /// Largest UDP datagram budget we will try after an authenticated probe.
     udp_datagram_mtu_ceiling: AtomicUsize,
     udp_datagram_mtu_last_probe: Mutex<Option<Instant>>,
+    /// Consecutive lost MTU probes; probing stops at `udp_mtu_probe_loss_limit`
+    /// (0 = never stop) until a probe is confirmed or the session restarts.
+    udp_mtu_probe_losses: AtomicU32,
+    udp_mtu_probe_loss_limit: AtomicU32,
+    udp_mtu_probe_stop_noted: AtomicBool,
     expired_outbound_drops: ExpiredOutboundDropCounters,
     /// Recent timestamps of best-effort datagram frames shed at the write path
     /// (expired before the wire). Sustained shedding means offered > drain on
@@ -1651,6 +1709,9 @@ impl PeerState {
             udp_datagram_mtu: AtomicUsize::new(1200),
             udp_datagram_mtu_ceiling: AtomicUsize::new(1200),
             udp_datagram_mtu_last_probe: Mutex::new(None),
+            udp_mtu_probe_losses: AtomicU32::new(0),
+            udp_mtu_probe_loss_limit: AtomicU32::new(0),
+            udp_mtu_probe_stop_noted: AtomicBool::new(false),
             expired_outbound_drops: ExpiredOutboundDropCounters::default(),
             datagram_lane_sheds: Mutex::new(VecDeque::new()),
             address_failures_forgotten_at: Mutex::new(None),
@@ -1716,6 +1777,25 @@ impl PeerState {
         self.udp_datagram_mtu_ceiling
             .store(ceiling.max(mtu), Ordering::Relaxed);
         *self.udp_datagram_mtu_last_probe.lock() = None;
+        self.reset_udp_mtu_probe_losses();
+    }
+
+    pub(crate) fn set_udp_mtu_probe_loss_limit(&self, limit: u32) {
+        self.udp_mtu_probe_loss_limit
+            .store(limit, Ordering::Relaxed);
+    }
+
+    /// Record one lost MTU probe. These are deliberately kept apart from the
+    /// link probe-loss estimate: an oversized probe dying says the path MTU is
+    /// smaller, not that the link is lossy.
+    pub(crate) fn note_udp_mtu_probe_lost(&self) {
+        self.udp_mtu_probe_losses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reset_udp_mtu_probe_losses(&self) {
+        self.udp_mtu_probe_losses.store(0, Ordering::Relaxed);
+        self.udp_mtu_probe_stop_noted
+            .store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn reduce_udp_datagram_mtu(&self, rejected_datagram_bytes: usize) -> usize {
@@ -1750,6 +1830,15 @@ impl PeerState {
         if interval.is_zero() || step == 0 || current >= ceiling {
             return None;
         }
+        let limit = self.udp_mtu_probe_loss_limit.load(Ordering::Relaxed);
+        if limit != 0 && self.udp_mtu_probe_losses.load(Ordering::Relaxed) >= limit {
+            if !self.udp_mtu_probe_stop_noted.swap(true, Ordering::Relaxed) {
+                super::session_metrics::record_mtu_probe(
+                    super::session_metrics::MtuProbeResult::Stopped,
+                );
+            }
+            return None;
+        }
         let mut last_probe = self.udp_datagram_mtu_last_probe.lock();
         if last_probe.is_some_and(|last| now.saturating_duration_since(last) < interval) {
             return None;
@@ -1759,6 +1848,7 @@ impl PeerState {
     }
 
     pub(crate) fn confirm_udp_datagram_mtu(&self, confirmed_mtu: usize) -> usize {
+        self.reset_udp_mtu_probe_losses();
         let ceiling = self.udp_datagram_mtu_ceiling.load(Ordering::Relaxed);
         let mut current = self.udp_datagram_mtu();
         loop {
@@ -2068,6 +2158,12 @@ impl PeerState {
             || self.udp_addr.lock().is_some_and(|addr| known(addr.ip()))
     }
 
+    /// Whether `ip` belongs to an endpoint this peer is known by (configured,
+    /// advertised, observed or UDP-session address).
+    pub(crate) fn remote_ip_is_known(&self, ip: IpAddr) -> bool {
+        self.endpoint_ip_is_known(ip)
+    }
+
     pub fn address_is_currently_confirmed(&self, addr: PeerAddress) -> bool {
         self.address_is_actively_advertised(addr) || self.address_matches_live_remote_ip(addr)
     }
@@ -2266,6 +2362,89 @@ impl PeerState {
                 .any(|stream| stream.transport == TransportKind::Udp && stream.is_alive());
         }
         g.get(&key).is_some_and(ActiveStream::is_alive)
+    }
+
+    /// A live accepted (`!is_dialer`) session on `transport` that is not
+    /// accumulating probe losses already covers our dial: it is bidirectional,
+    /// so it reaches the peer both ways. A one-way-broken inbound session keeps
+    /// losing probes, which lifts the skip so we dial ourselves.
+    pub(crate) fn has_healthy_inbound_session_on(&self, transport: TransportKind) -> bool {
+        if !transport.is_stream() {
+            return false;
+        }
+        let live_inbound = {
+            let mut streams = self.stream_entries();
+            prune_dead_streams(&mut streams);
+            streams.values().any(|stream| {
+                stream.is_alive() && !stream.is_dialer() && stream.transport() == transport
+            })
+        };
+        live_inbound
+            && self
+                .metrics()
+                .snapshot_per_transport()
+                .get(&transport)
+                .map_or(0, super::metrics::LinkMetrics::consecutive_probe_losses)
+                < SESSION_HEALTHY_MAX_PROBE_LOSSES
+    }
+
+    /// Election between opposite-direction sessions of one stream transport.
+    ///
+    /// The lower node id keeps the session it dialled and the higher id keeps
+    /// the session it accepted, so both ends pick the same physical session.
+    /// Losers are closed only while the keeper is alive and its own keepalives
+    /// are answered; otherwise both stay up and the failing keeper dies on its
+    /// own. Same-direction
+    /// sessions (different remote addresses) are not redundant and UDP is
+    /// already one session per peer. Returns the number of sessions closed.
+    pub(crate) fn close_redundant_sessions(
+        &self,
+        local: NodeIdentifier,
+        transport: TransportKind,
+    ) -> usize {
+        if !transport.is_stream() {
+            return 0;
+        }
+        let keep_dialed = local < self.node_id();
+        let closed = {
+            let mut streams = self.stream_entries();
+            prune_dead_streams(&mut streams);
+            // A keeper whose own keepalives go unanswered (half-dead) must not
+            // win: closing a fresh replacement in its favour would repeat
+            // every time the replacement is dialled.
+            let keeper_healthy = streams.values().any(|stream| {
+                stream.is_alive()
+                    && stream.transport() == transport
+                    && stream.is_dialer() == keep_dialed
+                    && stream.keepalive_healthy()
+            });
+            if keeper_healthy {
+                let mut closed = 0;
+                for stream in streams.values().filter(|stream| {
+                    stream.is_alive()
+                        && stream.transport() == transport
+                        && stream.is_dialer() != keep_dialed
+                }) {
+                    stream.cancel_redundant();
+                    closed += 1;
+                }
+                closed
+            } else {
+                0
+            }
+        };
+        if closed > 0 {
+            self.notify_outbound_dispatch();
+            super::session_metrics::record_redundant_session_closed(transport, closed);
+            tracing::debug!(
+                peer = self.node_id(),
+                ?transport,
+                keep_dialed,
+                closed,
+                "closed redundant session"
+            );
+        }
+        closed
     }
 
     pub fn live_kinds(&self) -> Vec<TransportKind> {
@@ -3432,23 +3611,73 @@ impl PeerState {
             .any(|stream| stream.is_alive() && stream.transport() == transport)
     }
 
-    /// Forget dial failures recorded against a transport that has been holding a
-    /// session for longer than [`ADDRESS_FLAP_WINDOW`].
+    /// Number of live sessions on `transport`, whichever side dialled them.
+    pub(crate) fn live_stream_count_on(&self, transport: TransportKind) -> usize {
+        let mut streams = self.stream_entries();
+        prune_dead_streams(&mut streams);
+        streams
+            .values()
+            .filter(|stream| stream.is_alive() && stream.transport() == transport)
+            .count()
+    }
+
+    /// Forget dial failures recorded against UDP once a UDP session has been
+    /// held for longer than [`ADDRESS_FLAP_WINDOW`].
     ///
     /// `install_stream` credits one address, and only the one a stream's remote
     /// end matches exactly. A datagram peer commonly dials us from an ephemeral
     /// port, so the session it opens matches no address in our book and credits
-    /// nothing — while `has_live_outgoing_to` treats any live UDP stream as
+    /// nothing, while `has_live_outgoing_to` treats any live UDP stream as
     /// covering every UDP address, which stops us re-dialling the advertised one.
     /// Failures recorded before that session came up therefore freeze: nothing
     /// clears them and nothing retries them, and the transport reads as
     /// unreachable for as long as it keeps working.
     ///
-    /// A session that has held past the flap window is proof enough that the
-    /// transport reaches the peer, whichever address or port carried it. Below
-    /// that window it proves nothing yet — that is the connect/die loop
+    /// This applies to UDP only. TCP, KCP and QUIC sessions are keyed per
+    /// address and dialler side, so every address a session does not cover is
+    /// still dialled on its own backoff and nothing freezes; a session that
+    /// does match an advertised address is credited by
+    /// `record_stream_address_success`. Clearing those transports' failures
+    /// would reset the backoff of unrelated failing addresses on every tick.
+    /// The exception is an accepted session covering a transport's dials under
+    /// `dedupe_redundant_sessions`; see [`Self::clear_failures_for_durable_inbound`].
+    ///
+    /// A session that has held past the flap window is proof enough that UDP
+    /// reaches the peer, whichever address or port carried it. Below that
+    /// window it proves nothing yet: that is the connect/die loop
     /// [`BackoffState::record_success`] guards against.
-    pub fn clear_failures_for_durable_transports(&self, now: Instant) {
+    pub fn clear_failures_for_durable_udp(&self, now: Instant) {
+        let durable = {
+            let mut streams = self.stream_entries();
+            prune_dead_streams(&mut streams);
+            streams.values().any(|stream| {
+                stream.is_alive()
+                    && stream.transport() == TransportKind::Udp
+                    && now.saturating_duration_since(stream.installed_at) >= ADDRESS_FLAP_WINDOW
+            })
+        };
+        if !durable {
+            return;
+        }
+        let mut backoffs = self.address_backoffs.lock();
+        for (addr, backoff) in backoffs.iter_mut() {
+            if addr.transport() == TransportKind::Udp {
+                backoff.clear_failures();
+            }
+        }
+    }
+
+    /// Forget dial failures of a stream transport once an accepted session on
+    /// it has held past [`ADDRESS_FLAP_WINDOW`] with its keepalives answered.
+    ///
+    /// Only meaningful with `dedupe_redundant_sessions`: there such a session
+    /// covers every dial of its transport (`dial_covered`), so those addresses
+    /// are never retried and their failure counts would freeze. When the
+    /// session later dies, the first redial would then wait out a backoff
+    /// earned before it came up. The flap window keeps the connect/die guard
+    /// of [`BackoffState::record_success`]; a dialled session does not count,
+    /// since it does not suppress dials of other addresses.
+    pub fn clear_failures_for_durable_inbound(&self, now: Instant) {
         let durable: Vec<TransportKind> = {
             let mut streams = self.stream_entries();
             prune_dead_streams(&mut streams);
@@ -3456,17 +3685,26 @@ impl PeerState {
                 .values()
                 .filter(|stream| {
                     stream.is_alive()
+                        && !stream.is_dialer()
+                        && stream.transport().is_stream()
+                        && stream.keepalive_healthy()
                         && now.saturating_duration_since(stream.installed_at) >= ADDRESS_FLAP_WINDOW
                 })
                 .map(ActiveStream::transport)
                 .collect()
         };
-        if durable.is_empty() {
+        // Thaw only what the dial skip really covers: an uncovered transport
+        // is dialled and must keep its backoff, or it would redial every tick.
+        let covered: Vec<TransportKind> = durable
+            .into_iter()
+            .filter(|transport| self.has_healthy_inbound_session_on(*transport))
+            .collect();
+        if covered.is_empty() {
             return;
         }
         let mut backoffs = self.address_backoffs.lock();
         for (addr, backoff) in backoffs.iter_mut() {
-            if durable.contains(&addr.transport()) {
+            if covered.contains(&addr.transport()) {
                 backoff.clear_failures();
             }
         }
@@ -4549,12 +4787,12 @@ mod tests {
         );
 
         // Inside the flap window the session proves nothing yet.
-        peer.clear_failures_for_durable_transports(installed + ADDRESS_FLAP_WINDOW / 2);
+        peer.clear_failures_for_durable_udp(installed + ADDRESS_FLAP_WINDOW / 2);
         assert!(peer.transports_unreachable(&[TransportKind::Udp], 4));
 
         // Once it has held past the window, the transport is demonstrably
         // reaching the peer and the stale failures go.
-        peer.clear_failures_for_durable_transports(installed + ADDRESS_FLAP_WINDOW);
+        peer.clear_failures_for_durable_udp(installed + ADDRESS_FLAP_WINDOW);
         assert!(
             !peer.transports_unreachable(&[TransportKind::Udp], 4),
             "a session held past the flap window thaws the count"
@@ -4566,8 +4804,114 @@ mod tests {
         for _ in 0..5 {
             peer.record_address_failure(quic, Duration::from_secs(30));
         }
-        peer.clear_failures_for_durable_transports(installed + ADDRESS_FLAP_WINDOW);
+        peer.clear_failures_for_durable_udp(installed + ADDRESS_FLAP_WINDOW);
         assert!(peer.transports_unreachable(&[TransportKind::Quic], 4));
+    }
+
+    #[test]
+    fn a_durable_tcp_session_does_not_thaw_another_tcp_addresses_backoff() {
+        let peer = peer_for_address_tests();
+        let live = PeerAddress::new("10.1.2.3:64739".parse().unwrap(), TransportKind::Tcp);
+        let failing = PeerAddress::new("10.1.2.4:64739".parse().unwrap(), TransportKind::Tcp);
+        let retry_cap = Duration::from_secs(30);
+        peer.add_address(live);
+        peer.add_address(failing);
+        let (stream, _rx) = active_stream_for_test(TransportKind::Tcp, live.addr(), true);
+        peer.install_stream(stream);
+        let installed = Instant::now();
+        let durable_now = installed + ADDRESS_FLAP_WINDOW;
+        let mut expected_next = Duration::from_millis(250);
+        for n in 1..=4u32 {
+            peer.record_address_failure(failing, retry_cap);
+            // The supervisor runs this every second for every peer.
+            peer.clear_failures_for_durable_udp(durable_now);
+            expected_next = (expected_next * 2).min(retry_cap);
+            let backoffs = peer.address_backoffs.lock();
+            let state = backoffs.get(&failing).unwrap();
+            assert_eq!(state.consecutive_failures, n);
+            assert_eq!(state.next_delay, expected_next);
+        }
+        assert!(!peer.address_retry_ready(failing, Instant::now(), retry_cap));
+    }
+
+    #[test]
+    fn a_durable_healthy_inbound_session_thaws_its_transports_dial_failures() {
+        let tcp = PeerAddress::new("10.1.2.3:64739".parse().unwrap(), TransportKind::Tcp);
+        let kcp = PeerAddress::new("10.1.2.3:64740".parse().unwrap(), TransportKind::Kcp);
+        let inbound_addr: SocketAddr = "10.1.2.3:51000".parse().unwrap();
+        let failing_peer = || {
+            let peer = peer_for_address_tests();
+            peer.add_address(tcp);
+            peer.add_address(kcp);
+            for _ in 0..5 {
+                peer.record_address_failure(tcp, Duration::from_secs(30));
+                peer.record_address_failure(kcp, Duration::from_secs(30));
+            }
+            assert!(peer.transports_unreachable(&[TransportKind::Tcp], 4));
+            peer
+        };
+
+        // With dedupe the accepted session covers every TCP dial, so nothing
+        // retries those addresses; once it has held, their failures go.
+        let peer = failing_peer();
+        let (inbound, _inbound_rx) =
+            active_stream_for_test(TransportKind::Tcp, inbound_addr, false);
+        assert!(
+            peer.try_install_stream(
+                inbound.with_activity(crate::stream_io::SessionActivity::new())
+            )
+            .is_ok()
+        );
+        let installed = Instant::now();
+        peer.clear_failures_for_durable_inbound(installed + ADDRESS_FLAP_WINDOW / 2);
+        assert!(peer.transports_unreachable(&[TransportKind::Tcp], 4));
+        peer.clear_failures_for_durable_inbound(installed + ADDRESS_FLAP_WINDOW);
+        assert!(!peer.transports_unreachable(&[TransportKind::Tcp], 4));
+        assert!(peer.transports_unreachable(&[TransportKind::Kcp], 4));
+
+        // A dialled session or a failing accepted one proves nothing.
+        for (is_dialer, losses) in [(true, 0), (false, 2)] {
+            let peer = failing_peer();
+            let activity = crate::stream_io::SessionActivity::new();
+            for _ in 0..losses {
+                activity.note_probe_lost();
+            }
+            let (stream, _rx) = active_stream_for_test(TransportKind::Tcp, inbound_addr, is_dialer);
+            assert!(
+                peer.try_install_stream(stream.with_activity(activity))
+                    .is_ok()
+            );
+            peer.clear_failures_for_durable_inbound(Instant::now() + ADDRESS_FLAP_WINDOW);
+            assert!(
+                peer.transports_unreachable(&[TransportKind::Tcp], 4),
+                "is_dialer={is_dialer} losses={losses}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_durable_udp_session_still_thaws_udp_only() {
+        let peer = peer_for_address_tests();
+        let udp = PeerAddress::new("47.77.196.120:64801".parse().unwrap(), TransportKind::Udp);
+        let tcp = PeerAddress::new("47.77.196.120:64801".parse().unwrap(), TransportKind::Tcp);
+        peer.add_address(udp);
+        peer.add_address(tcp);
+        for _ in 0..5 {
+            peer.record_address_failure(udp, Duration::from_secs(30));
+            peer.record_address_failure(tcp, Duration::from_secs(30));
+        }
+        assert!(peer.transports_unreachable(&[TransportKind::Udp], 4));
+        assert!(peer.transports_unreachable(&[TransportKind::Tcp], 4));
+        let (inbound, _rx) = active_stream_for_test(
+            TransportKind::Udp,
+            "47.77.196.120:42675".parse().unwrap(),
+            false,
+        );
+        peer.install_stream(inbound);
+        let installed = Instant::now();
+        peer.clear_failures_for_durable_udp(installed + ADDRESS_FLAP_WINDOW);
+        assert!(!peer.transports_unreachable(&[TransportKind::Udp], 4));
+        assert!(peer.transports_unreachable(&[TransportKind::Tcp], 4));
     }
 
     #[test]
@@ -4732,6 +5076,197 @@ mod tests {
             peer.live_incumbent_for_new_endpoint("203.0.113.9:41000".parse().unwrap()),
             None
         );
+    }
+
+    fn session_alive(
+        peer: &PeerState,
+        transport: TransportKind,
+        addr: SocketAddr,
+        is_dialer: bool,
+    ) -> bool {
+        peer.stream_entries()
+            .get(&StreamKey::new(transport, Some(addr), is_dialer))
+            .is_some_and(ActiveStream::is_alive)
+    }
+
+    /// Installs one dialled and one accepted TCP session to peer 2.
+    fn peer_with_opposite_tcp_sessions() -> (Arc<PeerState>, SocketAddr, SocketAddr) {
+        let peer = peer_for_address_tests();
+        let dialed_addr: SocketAddr = "10.1.2.3:64739".parse().unwrap();
+        let accepted_addr: SocketAddr = "10.1.2.3:51000".parse().unwrap();
+        let (dialed, dialed_rx) = active_stream_for_test(TransportKind::Tcp, dialed_addr, true);
+        let (accepted, accepted_rx) =
+            active_stream_for_test(TransportKind::Tcp, accepted_addr, false);
+        // Keep the receivers alive for the duration of the test.
+        std::mem::forget(dialed_rx);
+        std::mem::forget(accepted_rx);
+        assert!(peer.try_install_stream(dialed).is_ok());
+        assert!(peer.try_install_stream(accepted).is_ok());
+        (peer, dialed_addr, accepted_addr)
+    }
+
+    #[test]
+    fn lower_local_id_keeps_its_dialed_session() {
+        let (peer, dialed_addr, accepted_addr) = peer_with_opposite_tcp_sessions();
+        assert_eq!(peer.close_redundant_sessions(1, TransportKind::Tcp), 1);
+        assert!(session_alive(&peer, TransportKind::Tcp, dialed_addr, true));
+        assert!(!session_alive(
+            &peer,
+            TransportKind::Tcp,
+            accepted_addr,
+            false
+        ));
+    }
+
+    #[test]
+    fn higher_local_id_keeps_its_accepted_session() {
+        let (peer, dialed_addr, accepted_addr) = peer_with_opposite_tcp_sessions();
+        assert_eq!(peer.close_redundant_sessions(3, TransportKind::Tcp), 1);
+        assert!(!session_alive(&peer, TransportKind::Tcp, dialed_addr, true));
+        assert!(session_alive(
+            &peer,
+            TransportKind::Tcp,
+            accepted_addr,
+            false
+        ));
+    }
+
+    #[test]
+    fn same_direction_sessions_are_not_redundant() {
+        let peer = peer_for_address_tests();
+        let first_addr: SocketAddr = "10.1.2.3:64739".parse().unwrap();
+        let second_addr: SocketAddr = "10.1.2.4:64739".parse().unwrap();
+        let (first, _first_rx) = active_stream_for_test(TransportKind::Tcp, first_addr, true);
+        let (second, _second_rx) = active_stream_for_test(TransportKind::Tcp, second_addr, true);
+        assert!(peer.try_install_stream(first).is_ok());
+        assert!(peer.try_install_stream(second).is_ok());
+        assert_eq!(peer.close_redundant_sessions(1, TransportKind::Tcp), 0);
+        assert!(session_alive(&peer, TransportKind::Tcp, first_addr, true));
+        assert!(session_alive(&peer, TransportKind::Tcp, second_addr, true));
+    }
+
+    #[test]
+    fn dead_keeper_closes_nothing() {
+        let peer = peer_for_address_tests();
+        let dialed_addr: SocketAddr = "10.1.2.3:64739".parse().unwrap();
+        let accepted_addr: SocketAddr = "10.1.2.3:51000".parse().unwrap();
+        let (dialed, _dialed_rx) = active_stream_for_test(TransportKind::Tcp, dialed_addr, true);
+        let (accepted, _accepted_rx) =
+            active_stream_for_test(TransportKind::Tcp, accepted_addr, false);
+        assert!(peer.try_install_stream(dialed).is_ok());
+        assert!(peer.try_install_stream(accepted).is_ok());
+        // Local id 1 keeps the dialled session; kill that keeper first.
+        peer.stream_entries()
+            .get(&StreamKey::new(TransportKind::Tcp, Some(dialed_addr), true))
+            .unwrap()
+            .cancel();
+        assert_eq!(peer.close_redundant_sessions(1, TransportKind::Tcp), 0);
+        assert!(session_alive(
+            &peer,
+            TransportKind::Tcp,
+            accepted_addr,
+            false
+        ));
+    }
+
+    #[test]
+    fn half_dead_keeper_does_not_close_a_healthy_replacement() {
+        let peer = peer_for_address_tests();
+        let dialed_addr: SocketAddr = "10.1.2.3:64739".parse().unwrap();
+        let accepted_addr: SocketAddr = "10.1.2.3:51000".parse().unwrap();
+        let keeper_activity = crate::stream_io::SessionActivity::new();
+        let (dialed, _dialed_rx) = active_stream_for_test(TransportKind::Tcp, dialed_addr, true);
+        let (accepted, _accepted_rx) =
+            active_stream_for_test(TransportKind::Tcp, accepted_addr, false);
+        assert!(
+            peer.try_install_stream(dialed.with_activity(keeper_activity.clone()))
+                .is_ok()
+        );
+        assert!(
+            peer.try_install_stream(
+                accepted.with_activity(crate::stream_io::SessionActivity::new())
+            )
+            .is_ok()
+        );
+        // The keeper for local id 1 (its dialled session) is still open but
+        // its own keepalives go unanswered; the replacement is fresh.
+        keeper_activity.note_probe_lost();
+        keeper_activity.note_probe_lost();
+        assert_eq!(peer.close_redundant_sessions(1, TransportKind::Tcp), 0);
+        assert!(session_alive(&peer, TransportKind::Tcp, dialed_addr, true));
+        assert!(session_alive(
+            &peer,
+            TransportKind::Tcp,
+            accepted_addr,
+            false
+        ));
+        // A keeper that answers again wins the election as before.
+        keeper_activity.note_probe_answered();
+        assert_eq!(peer.close_redundant_sessions(1, TransportKind::Tcp), 1);
+        assert!(session_alive(&peer, TransportKind::Tcp, dialed_addr, true));
+        assert!(!session_alive(
+            &peer,
+            TransportKind::Tcp,
+            accepted_addr,
+            false
+        ));
+    }
+
+    #[test]
+    fn udp_is_never_redundant() {
+        let peer = peer_for_address_tests();
+        let (dialed, _dialed_rx) =
+            active_stream_for_test(TransportKind::Udp, "10.1.2.3:64801".parse().unwrap(), true);
+        peer.install_stream(dialed);
+        let (accepted, _accepted_rx) =
+            active_stream_for_test(TransportKind::Udp, "10.1.2.3:51000".parse().unwrap(), false);
+        peer.install_stream(accepted);
+        assert_eq!(peer.close_redundant_sessions(1, TransportKind::Udp), 0);
+        assert_eq!(peer.close_redundant_sessions(3, TransportKind::Udp), 0);
+        assert_eq!(peer.live_stream_count_on(TransportKind::Udp), 1);
+    }
+
+    #[test]
+    fn healthy_inbound_session_covers_dial() {
+        let peer = peer_for_address_tests();
+        let dialed_addr: SocketAddr = "10.1.2.3:64739".parse().unwrap();
+        let accepted_addr: SocketAddr = "10.1.2.3:51000".parse().unwrap();
+
+        // A dialler-only session does not cover a dial.
+        let (dialed, _dialed_rx) = active_stream_for_test(TransportKind::Tcp, dialed_addr, true);
+        assert!(peer.try_install_stream(dialed).is_ok());
+        assert!(!peer.has_healthy_inbound_session_on(TransportKind::Tcp));
+
+        let (accepted, _accepted_rx) =
+            active_stream_for_test(TransportKind::Tcp, accepted_addr, false);
+        assert!(peer.try_install_stream(accepted).is_ok());
+        assert!(peer.has_healthy_inbound_session_on(TransportKind::Tcp));
+        assert!(!peer.has_healthy_inbound_session_on(TransportKind::Udp));
+
+        // A one-way-broken inbound session accumulates probe losses and lifts the skip.
+        peer.metrics().record_probe_lost(TransportKind::Tcp);
+        assert!(peer.has_healthy_inbound_session_on(TransportKind::Tcp));
+        peer.metrics().record_probe_lost(TransportKind::Tcp);
+        assert!(!peer.has_healthy_inbound_session_on(TransportKind::Tcp));
+    }
+
+    #[test]
+    fn healthy_inbound_session_stops_covering_when_the_keeper_dies() {
+        let peer = peer_for_address_tests();
+        let accepted_addr: SocketAddr = "10.1.2.3:51000".parse().unwrap();
+        let (accepted, _accepted_rx) =
+            active_stream_for_test(TransportKind::Tcp, accepted_addr, false);
+        assert!(peer.try_install_stream(accepted).is_ok());
+        assert!(peer.has_healthy_inbound_session_on(TransportKind::Tcp));
+        peer.stream_entries()
+            .get(&StreamKey::new(
+                TransportKind::Tcp,
+                Some(accepted_addr),
+                false,
+            ))
+            .unwrap()
+            .cancel();
+        assert!(!peer.has_healthy_inbound_session_on(TransportKind::Tcp));
     }
 
     #[test]

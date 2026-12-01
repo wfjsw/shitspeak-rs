@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 use prost::Message as _;
+use shitspeak_core::memory::ComponentMemory;
 use tracing::debug;
 
 use bytes::{Bytes, BytesMut};
@@ -137,6 +138,10 @@ pub(crate) struct TreeEdgeCandidate {
     /// queueing above baseline can sit there for hours, and treating that as
     /// urgent re-decides the route on every frame of a talk spurt.
     losing_frames: bool,
+    /// Whether the route table dropped this first hop (unreachable): the edge
+    /// is excluded for this service level by loss evidence or the origin's
+    /// quarantine latch. A hard failure like `lane_blocked`.
+    route_excluded: bool,
 }
 
 impl TreeEdgeCandidate {
@@ -156,6 +161,7 @@ impl TreeEdgeCandidate {
             sink_gap: false,
             congested: false,
             losing_frames: false,
+            route_excluded: false,
         }
     }
 
@@ -170,6 +176,7 @@ impl TreeEdgeCandidate {
             sink_gap: false,
             congested: false,
             losing_frames: false,
+            route_excluded: false,
         }
     }
 
@@ -189,6 +196,7 @@ impl TreeEdgeCandidate {
             sink_gap: false,
             congested: false,
             losing_frames: false,
+            route_excluded: false,
         }
     }
 
@@ -206,6 +214,17 @@ impl TreeEdgeCandidate {
 
     pub(crate) fn hard_loss(self) -> bool {
         self.hard_loss
+    }
+
+    pub(crate) fn route_excluded(self) -> bool {
+        self.route_excluded
+    }
+
+    /// Mark this first hop as dropped by the route table (loss exclusion or
+    /// origin quarantine). Only the direct candidate sets it.
+    pub(crate) fn with_route_excluded(mut self, route_excluded: bool) -> Self {
+        self.route_excluded = route_excluded;
+        self
     }
 
     pub(crate) fn sink_gap(self) -> bool {
@@ -1532,6 +1551,57 @@ pub(crate) struct DistributionPlane {
 }
 
 impl DistributionPlane {
+    /// Register this plane's memory probe. The probe holds only a weak
+    /// reference, so it never extends the plane's lifetime.
+    pub(crate) fn register_memory_probe(owner: &Arc<Self>) {
+        shitspeak_core::memory::register_owner(owner, |plane, out| plane.memory_report(out));
+    }
+
+    /// Cheap memory probe for the scrape path. Uses `try_lock` so a contended
+    /// map is skipped for this scrape. The maps counted here have no idle
+    /// expiry; the unknown-tree queue is hard-capped by
+    /// `UNKNOWN_TREE_FRAMES_TOTAL`, so summing its payload lengths is a small
+    /// bounded walk. Bytes are payload lengths; a `Bytes` slice may pin a
+    /// larger backing buffer.
+    pub(crate) fn memory_report(&self, out: &mut Vec<ComponentMemory>) {
+        if let Some(trees) = self.trees.try_lock() {
+            out.push(ComponentMemory::new(
+                "overlay_distribution_trees",
+                trees.len(),
+            ));
+        }
+        if let Some(versions) = self.versions.try_lock() {
+            out.push(ComponentMemory::new(
+                "overlay_distribution_versions",
+                versions.len(),
+            ));
+        }
+        if let Some(candidates) = self.candidates.try_lock() {
+            out.push(ComponentMemory::new(
+                "overlay_distribution_candidates",
+                candidates.len(),
+            ));
+        }
+        if let Some(activity) = self.scope_activity.try_lock() {
+            out.push(ComponentMemory::new(
+                "overlay_distribution_scope_activity",
+                activity.len(),
+            ));
+        }
+        if let Some(unknown) = self.unknown.try_lock() {
+            let bytes = unknown
+                .by_key
+                .values()
+                .flatten()
+                .map(|pending| pending.frame.data.payload.len())
+                .sum::<usize>();
+            out.push(
+                ComponentMemory::new("overlay_distribution_unknown_tree_frames", unknown.total)
+                    .with_bytes(bytes),
+            );
+        }
+    }
+
     pub(crate) fn record_voice_original_bytes(
         &self,
         first_hop: NodeIdentifier,
@@ -2007,14 +2077,22 @@ impl DistributionPlane {
         // alternate. The escape target must itself have a usable lane; a
         // Blocked replacement would just transfer the failure.
         let incumbent_lane_blocked = incumbent.is_some_and(|candidate| candidate.lane_blocked);
-        if incumbent.is_none_or(|candidate| candidate.pressure >= 3 || candidate.lane_blocked) {
+        let incumbent_route_excluded = incumbent.is_some_and(|candidate| candidate.route_excluded);
+        if incumbent.is_none_or(|candidate| {
+            candidate.pressure >= 3 || candidate.lane_blocked || candidate.route_excluded
+        }) {
             let reason = if incumbent_lane_blocked {
                 "lane_blocked"
+            } else if incumbent_route_excluded {
+                "route_excluded"
             } else {
                 "transport_unavailable"
             };
             let replacement = candidates.iter().copied().find(|candidate| {
-                candidate.path != binding.path && candidate.pressure < 3 && !candidate.lane_blocked
+                candidate.path != binding.path
+                    && candidate.pressure < 3
+                    && !candidate.lane_blocked
+                    && !candidate.route_excluded
             });
             if let Some(replacement) = replacement {
                 if incumbent.is_some_and(|candidate| candidate.congested) {
@@ -2093,6 +2171,7 @@ impl DistributionPlane {
                 candidate.hard_loss
                     || (candidate.sink_gap && sink_gap_settled)
                     || candidate.losing_frames
+                    || candidate.route_excluded
             });
             let confirm_window_met = incumbent_hard_signal
                 || binding.challenger_since.is_some_and(|since| {
@@ -4746,6 +4825,234 @@ mod tests {
     }
 
     #[test]
+    fn route_excluded_incumbent_escapes_immediately_with_distinct_reason() {
+        let plane = DistributionPlane::default();
+        let tree_key = key(108, 1);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let _ = committed_direct_binding(&plane, tree_key, start);
+        // The route table dropped the direct first hop (unreachable cost) while
+        // its transport pressure still looks clean: no min_hold or confirm wait.
+        let attempt = plane.choose_tree_edge(
+            tree_key,
+            1,
+            2,
+            vec![
+                TreeEdgeCandidate::direct_with_cost(1, u64::MAX).with_route_excluded(true),
+                TreeEdgeCandidate::legacy(4097, 1, 3),
+            ],
+            sticky_policy(),
+            at(10),
+        );
+        assert_eq!(attempt.reason, "route_excluded");
+        assert_eq!(attempt.path(), TreeEdgePath::LegacyVia(4097));
+        assert_eq!(
+            plane.current_tree_edge_path(tree_key, 1, 2),
+            Some(TreeEdgePath::DirectChild),
+            "pending escape has not committed yet"
+        );
+    }
+
+    #[test]
+    fn route_excluded_candidate_is_not_an_escape_target() {
+        let plane = DistributionPlane::default();
+        let tree_key = key(109, 1);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let _ = committed_direct_binding(&plane, tree_key, start);
+        // The incumbent is lane-Blocked and the only alternate is route-excluded:
+        // the escape has no target.
+        let attempt = plane.choose_tree_edge(
+            tree_key,
+            1,
+            2,
+            vec![
+                TreeEdgeCandidate::direct_with_cost(1, 40).with_datagram_lane(true, false),
+                TreeEdgeCandidate::legacy(4097, 1, 3).with_route_excluded(true),
+            ],
+            sticky_policy(),
+            at(30),
+        );
+        assert_eq!(attempt.reason, "no_alternate");
+        assert_eq!(attempt.path(), TreeEdgePath::DirectChild);
+    }
+
+    /// A link usable by every transport with clean, confident evidence.
+    fn route_excluded_test_link(
+        neighbor: NodeIdentifier,
+        rtt_us: u64,
+    ) -> crate::overlay::lsdb::LinkAdvertised {
+        use crate::overlay::config::transport_bit;
+        use crate::overlay::lsdb::{LinkAdvertised, LinkTransportAdvertised};
+        use shitspeak_s2s_transport::TransportKind;
+        LinkAdvertised {
+            neighbor,
+            rtt_us,
+            jitter_us: 0,
+            throughput_bps: 1_000_000,
+            observed_recv_bps: 1_000_000,
+            observed_sent_bps: 1_000_000,
+            throughput_confidence_ppm: 1_000_000,
+            transports_mask: transport_bit(TransportKind::Tcp)
+                | transport_bit(TransportKind::Quic)
+                | transport_bit(TransportKind::Udp),
+            loss_ppm: 0,
+            probe_loss_ppm: 0,
+            native_loss_ppm: 0,
+            data_health_ppm: 0,
+            loss_sample_count: 32,
+            datagram_loss_ppm: 0,
+            datagram_loss_sample_count: 0,
+            datagram_rtt_us: 0,
+            datagram_jitter_us: 0,
+            excluded_levels: 0,
+            transport_metrics: vec![LinkTransportAdvertised::new(
+                TransportKind::Tcp,
+                rtt_us,
+                0,
+                0,
+                32,
+            )],
+        }
+    }
+
+    fn route_excluded_test_tables(
+        links: Vec<(NodeIdentifier, Vec<crate::overlay::lsdb::LinkAdvertised>)>,
+    ) -> crate::overlay::routing::RoutingTables {
+        use crate::overlay::config::OverlayConfig;
+        use crate::overlay::lsdb::{ApplicationServices, LsaEntry, ReplicationServices};
+        use crate::overlay::routing::dijkstra::RoutingGraph;
+        let entries: Vec<LsaEntry> = links
+            .into_iter()
+            .map(|(origin, links)| LsaEntry {
+                origin,
+                boot_epoch: 100,
+                seq: 1,
+                ts_local_received: Instant::now(),
+                tombstone: false,
+                addresses: vec![],
+                links,
+                max_users: 0,
+                transit_disabled: false,
+                replication_services: ReplicationServices::ALL,
+                application_services: ApplicationServices::ALL,
+                strict_replication_protocol_version: 0,
+                strict_replication_transit_protocol_version: 0,
+                upper_layer_capabilities: None,
+            })
+            .collect();
+        let graph = RoutingGraph::from_entries_filtered(entries.iter(), |_| true);
+        crate::overlay::routing::RoutingTables::from_graph(&graph, 1, &OverlayConfig::new(vec![]))
+    }
+
+    #[test]
+    fn route_excluded_uses_best_effort_table_not_reliable_fallback() {
+        use crate::overlay::messaging::forward::direct_route_excluded;
+        // The direct 1->2 edge loses 12% of its datagrams (over the 10%
+        // best-effort enter threshold) while TCP is clean, so the
+        // best-effort table drops it but the Reliable table keeps it.
+        let mut lossy = route_excluded_test_link(2, 10_000);
+        lossy.datagram_loss_ppm = 120_000;
+        lossy.datagram_loss_sample_count = 40;
+        let tables = route_excluded_test_tables(vec![
+            (1, vec![lossy, route_excluded_test_link(3, 30_000)]),
+            (
+                2,
+                vec![
+                    route_excluded_test_link(1, 10_000),
+                    route_excluded_test_link(3, 30_000),
+                ],
+            ),
+            (
+                3,
+                vec![
+                    route_excluded_test_link(1, 30_000),
+                    route_excluded_test_link(2, 30_000),
+                ],
+            ),
+        ]);
+        let level = ServiceLevel::BestEffort;
+        let metric = RoutingMetric::ConversationalQuality;
+        let visited = HashSet::new();
+        let recipients = [2];
+        let route_cost = recipients
+            .iter()
+            .try_fold(0u64, |acc, recipient| {
+                tables
+                    .lookup_via_first_hop_with_metric(1, *recipient, level, metric, &visited, 2)
+                    .map(|route| acc.saturating_add(route.cost))
+            })
+            .unwrap_or(u64::MAX);
+        let excluded = direct_route_excluded(
+            &tables,
+            1,
+            2,
+            &recipients,
+            level,
+            metric,
+            &visited,
+            route_cost,
+        );
+        assert!(
+            excluded,
+            "a best-effort-excluded direct edge must be route_excluded even \
+             though the Reliable fallback table still reaches it (cost {route_cost})"
+        );
+
+        // The best-effort table has the clean relay through node 3: the tree
+        // edge repairs onto it at once.
+        let alternates =
+            tables.first_hops_reaching_all_with_metric(1, &recipients, level, metric, &visited);
+        let relay = alternates
+            .iter()
+            .find(|route| route.next_hop == 3)
+            .expect("relay via 3 reaches the child");
+        let plane = DistributionPlane::default();
+        let tree_key = key(110, 1);
+        let start = Instant::now();
+        let _ = committed_direct_binding(&plane, tree_key, start);
+        let attempt = plane.choose_tree_edge(
+            tree_key,
+            1,
+            2,
+            vec![
+                TreeEdgeCandidate::direct_with_cost(1, route_cost).with_route_excluded(excluded),
+                TreeEdgeCandidate::legacy(3, 1, relay.cost),
+            ],
+            sticky_policy(),
+            start + Duration::from_millis(10),
+        );
+        assert_eq!(attempt.reason, "route_excluded");
+        assert_eq!(attempt.path(), TreeEdgePath::LegacyVia(3));
+    }
+
+    #[test]
+    fn route_excluded_stays_false_on_clean_direct_edge() {
+        use crate::overlay::messaging::forward::direct_route_excluded;
+        let tables = route_excluded_test_tables(vec![
+            (1, vec![route_excluded_test_link(2, 10_000)]),
+            (2, vec![route_excluded_test_link(1, 10_000)]),
+        ]);
+        let level = ServiceLevel::BestEffort;
+        let metric = RoutingMetric::ConversationalQuality;
+        let visited = HashSet::new();
+        let cost = tables
+            .lookup_via_first_hop_with_metric(1, 2, level, metric, &visited, 2)
+            .expect("clean direct edge")
+            .cost;
+        assert!(!direct_route_excluded(
+            &tables,
+            1,
+            2,
+            &[2],
+            level,
+            metric,
+            &visited,
+            cost
+        ));
+    }
+
+    #[test]
     fn c2a_blocked_lane_is_not_an_escape_target() {
         let plane = DistributionPlane::default();
         let tree_key = key(107, 1);
@@ -5836,5 +6143,61 @@ mod tests {
             plane.queue_unknown(key(999, 1), frame(999), Duration::from_secs(1)),
             UnknownTreeEnqueue::Full
         ));
+    }
+
+    #[test]
+    fn memory_report_counts_distribution_maps_and_unknown_frames() {
+        let plane = DistributionPlane::default();
+        let a = key(1, 1);
+        let b = key(2, 1);
+        plane.trees.lock().insert(a, Arc::new(state()));
+        plane.trees.lock().insert(b, Arc::new(state()));
+        plane
+            .versions
+            .lock()
+            .insert(TreeScope::from(a), VersionHistory::default());
+        plane.candidates.lock().insert(
+            TreeScope::from(a),
+            CandidateTree {
+                key: a,
+                state: state(),
+                path_cost: 0,
+                routing_generation: 0,
+                recheck_at: None,
+                legacy_members: HashSet::new(),
+            },
+        );
+        plane
+            .scope_activity
+            .lock()
+            .insert(TreeScope::from(a), Instant::now());
+        {
+            let mut unknown = plane.unknown.lock();
+            for id in 0..3u64 {
+                let data = pb::OverlayData {
+                    payload: Bytes::from_static(b"abcd"),
+                    ..Default::default()
+                };
+                unknown
+                    .by_key
+                    .entry(a)
+                    .or_default()
+                    .push(PendingUnknownFrame {
+                        id,
+                        frame: PendingDistributionFrame::new(2, data, true),
+                    });
+                unknown.total += 1;
+            }
+        }
+
+        let mut out = Vec::new();
+        plane.memory_report(&mut out);
+        let get = |name: &str| out.iter().find(|c| c.component() == name).unwrap();
+        assert_eq!(get("overlay_distribution_trees").items(), 2);
+        assert_eq!(get("overlay_distribution_versions").items(), 1);
+        assert_eq!(get("overlay_distribution_candidates").items(), 1);
+        assert_eq!(get("overlay_distribution_scope_activity").items(), 1);
+        let unknown = get("overlay_distribution_unknown_tree_frames");
+        assert_eq!((unknown.items(), unknown.bytes()), (3, Some(12)));
     }
 }

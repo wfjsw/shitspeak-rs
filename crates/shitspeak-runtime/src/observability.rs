@@ -19,6 +19,7 @@ use crate::client::client_udp_loss;
 use crate::client_repository::ClientRepository;
 use crate::constants;
 use crate::http_client;
+use crate::memory_metrics;
 use crate::s2s::S2SManager;
 use crate::types::DEFAULT_SERVER_ID;
 use shitspeak_runtime_config::{MetricsConfig, RemoteWriteConfig};
@@ -231,6 +232,10 @@ impl S2sTopologyMetricsSource {
         process_samples(self.transport.local_node_id())
     }
 
+    fn memory_samples(&self) -> Vec<PrometheusSample> {
+        memory_metrics::memory_samples(self.transport.local_node_id())
+    }
+
     async fn channel_consensus_samples(&self) -> Vec<PrometheusSample> {
         let Some(channels) = &self.channels else {
             return Vec::new();
@@ -248,6 +253,7 @@ impl S2sMetricsSource for S2sTopologyMetricsSource {
         append_prometheus_metrics_separator(&mut body);
         render_app_build_info_metrics_into(&mut body, &self.build_info_samples());
         render_process_metrics_into(&mut body, &self.process_samples());
+        render_memory_metrics_into(&mut body, &self.memory_samples());
         let channel_samples = self.channel_consensus_samples().await;
         if !channel_samples.is_empty() {
             render_channel_consensus_metrics_into(&mut body, &channel_samples);
@@ -264,6 +270,7 @@ impl S2sMetricsSource for S2sTopologyMetricsSource {
             status::prometheus_samples(&self.overlay, &self.transport, self.local_geo.get());
         samples.extend(self.build_info_samples());
         samples.extend(self.process_samples());
+        samples.extend(self.memory_samples());
         samples.extend(self.channel_consensus_samples().await);
         let timestamp_ms = now_unix_ms();
         Some(remote_write_bodies(
@@ -448,6 +455,10 @@ impl ServerMetricsSource {
     fn process_samples(&self) -> Vec<PrometheusSample> {
         process_samples(self.clients.local_node_id())
     }
+
+    fn memory_samples(&self) -> Vec<PrometheusSample> {
+        memory_metrics::memory_samples(self.clients.local_node_id())
+    }
 }
 
 #[async_trait]
@@ -457,6 +468,7 @@ impl S2sMetricsSource for ServerMetricsSource {
         append_prometheus_metrics_separator(&mut body);
         render_app_build_info_metrics_into(&mut body, &self.build_info_samples());
         render_process_metrics_into(&mut body, &self.process_samples());
+        render_memory_metrics_into(&mut body, &self.memory_samples());
         render_consensus_metrics_into(&mut body, &self.consensus_samples().await);
         render_voice_metrics_into(&mut body, &self.voice_samples());
         render_client_projection_metrics_into(&mut body, &self.client_projection_samples());
@@ -477,6 +489,7 @@ impl S2sMetricsSource for ServerMetricsSource {
         let mut samples = self.s2s.prometheus_samples().unwrap_or_default();
         samples.extend(self.build_info_samples());
         samples.extend(self.process_samples());
+        samples.extend(self.memory_samples());
         samples.extend(self.consensus_samples().await);
         samples.extend(self.voice_samples());
         samples.extend(self.client_projection_samples());
@@ -1219,6 +1232,27 @@ fn escape_prometheus_label_value(out: &mut String, value: &str) {
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             _ => out.push(ch),
+        }
+    }
+}
+
+/// Render the memory families, each under one HELP/TYPE header, skipping
+/// families that produced no samples on this platform or build.
+fn render_memory_metrics_into(out: &mut String, samples: &[PrometheusSample]) {
+    let headers = memory_metrics::MEMORY_METRIC_HEADERS
+        .iter()
+        .chain(std::iter::once(&memory_metrics::MEMORY_SCRAPE_SECONDS));
+    for (name, help, kind) in headers {
+        let mut family = samples
+            .iter()
+            .filter(|sample| sample.name() == *name)
+            .peekable();
+        if family.peek().is_none() {
+            continue;
+        }
+        render_prometheus_header(out, name, help, kind);
+        for sample in family {
+            render_prometheus_sample(out, sample);
         }
     }
 }

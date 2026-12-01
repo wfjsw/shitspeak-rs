@@ -176,6 +176,9 @@ mod tests {
             src_boot_epoch: 12345,
             nonce: 99,
             ts_send_us: 0,
+            caps: 0,
+            next_hello_hint_ms: 0,
+            sender_has_fresh_peer_clock_offset: false,
         }));
         let bytes = encode_message(&msg).unwrap();
         let decoded = decode_message(&bytes).unwrap();
@@ -186,6 +189,158 @@ mod tests {
                 assert_eq!(h.nonce, 99);
             }
             other => panic!("unexpected body: {other:?}"),
+        }
+    }
+
+    /// Test-only mirror of the pre-v2 `OverlayMessage` schema: the oneof
+    /// carries tags 1-10 only, exactly like an old node. Tags 3-10 are opaque
+    /// byte blobs because this test never sends them.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct LegacyOverlayMessage {
+        #[prost(oneof = "LegacyBody", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+        body: Option<LegacyBody>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    enum LegacyBody {
+        #[prost(message, tag = "1")]
+        Hello(LegacyHello),
+        #[prost(message, tag = "2")]
+        HelloAck(LegacyHelloAck),
+        #[prost(bytes = "vec", tag = "3")]
+        Opaque3(Vec<u8>),
+        #[prost(bytes = "vec", tag = "4")]
+        Opaque4(Vec<u8>),
+        #[prost(bytes = "vec", tag = "5")]
+        Opaque5(Vec<u8>),
+        #[prost(bytes = "vec", tag = "6")]
+        Opaque6(Vec<u8>),
+        #[prost(bytes = "vec", tag = "7")]
+        Opaque7(Vec<u8>),
+        #[prost(bytes = "vec", tag = "8")]
+        Opaque8(Vec<u8>),
+        #[prost(bytes = "vec", tag = "9")]
+        Opaque9(Vec<u8>),
+        #[prost(bytes = "vec", tag = "10")]
+        Opaque10(Vec<u8>),
+    }
+
+    /// Pre-v2 `Hello`: four fields only.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct LegacyHello {
+        #[prost(uint32, tag = "1")]
+        src_node: u32,
+        #[prost(uint64, tag = "2")]
+        src_boot_epoch: u64,
+        #[prost(uint64, tag = "3")]
+        nonce: u64,
+        #[prost(uint64, tag = "4")]
+        ts_send_us: u64,
+    }
+
+    /// Pre-v2 `HelloAck`: seven fields only (no `caps`).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct LegacyHelloAck {
+        #[prost(uint32, tag = "1")]
+        src_node: u32,
+        #[prost(uint64, tag = "2")]
+        src_boot_epoch: u64,
+        #[prost(uint64, tag = "3")]
+        nonce: u64,
+        #[prost(uint64, tag = "4")]
+        ts_send_us: u64,
+        #[prost(uint64, tag = "5")]
+        receive_ts_unix_us: u64,
+        #[prost(uint64, tag = "6")]
+        send_ts_unix_us: u64,
+        #[prost(bool, tag = "7")]
+        responder_has_fresh_peer_clock_offset: bool,
+    }
+
+    #[test]
+    fn hello_confirm_roundtrip() {
+        let msg = wrap(OverlayBody::HelloConfirm(pb::HelloConfirm {
+            src_node: 3,
+            src_boot_epoch: 77,
+            nonce: 5,
+            ack_send_ts_unix_us: 100,
+            ack_receive_ts_unix_us: 200,
+            send_ts_unix_us: 300,
+            initiator_has_fresh_peer_clock_offset: true,
+        }));
+        let bytes = encode_message(&msg).unwrap();
+        let decoded = decode_message(&bytes).unwrap();
+        match decoded.body {
+            Some(OverlayBody::HelloConfirm(c)) => {
+                assert_eq!(c.src_node, 3);
+                assert_eq!(c.src_boot_epoch, 77);
+                assert_eq!(c.nonce, 5);
+                assert_eq!(c.ack_send_ts_unix_us, 100);
+                assert_eq!(c.ack_receive_ts_unix_us, 200);
+                assert_eq!(c.send_ts_unix_us, 300);
+                assert!(c.initiator_has_fresh_peer_clock_offset);
+            }
+            other => panic!("unexpected body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_decoder_sees_hello_confirm_as_no_body() {
+        let msg = wrap(OverlayBody::HelloConfirm(pb::HelloConfirm {
+            src_node: 3,
+            nonce: 5,
+            ..Default::default()
+        }));
+        let bytes = encode_message(&msg).unwrap();
+        let legacy = LegacyOverlayMessage::decode(bytes.as_ref()).unwrap();
+        assert!(
+            legacy.body.is_none(),
+            "unknown oneof tag must decode to None"
+        );
+    }
+
+    #[test]
+    fn new_hello_decodes_into_legacy_four_field_hello() {
+        let msg = wrap(OverlayBody::Hello(pb::Hello {
+            src_node: 7,
+            src_boot_epoch: 12345,
+            nonce: 99,
+            ts_send_us: 4242,
+            caps: 1,
+            next_hello_hint_ms: 1000,
+            sender_has_fresh_peer_clock_offset: true,
+        }));
+        let bytes = encode_message(&msg).unwrap();
+        let legacy = LegacyOverlayMessage::decode(bytes.as_ref()).unwrap();
+        match legacy.body {
+            Some(LegacyBody::Hello(h)) => {
+                assert_eq!(h.src_node, 7);
+                assert_eq!(h.src_boot_epoch, 12345);
+                assert_eq!(h.nonce, 99);
+                assert_eq!(h.ts_send_us, 4242);
+            }
+            other => panic!("unexpected legacy body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn new_hello_ack_decodes_into_legacy_seven_field_ack() {
+        let msg = wrap(OverlayBody::HelloAck(pb::HelloAck {
+            src_node: 9,
+            nonce: 8,
+            responder_has_fresh_peer_clock_offset: true,
+            caps: 1,
+            ..Default::default()
+        }));
+        let bytes = encode_message(&msg).unwrap();
+        let legacy = LegacyOverlayMessage::decode(bytes.as_ref()).unwrap();
+        match legacy.body {
+            Some(LegacyBody::HelloAck(a)) => {
+                assert_eq!(a.src_node, 9);
+                assert_eq!(a.nonce, 8);
+                assert!(a.responder_has_fresh_peer_clock_offset);
+            }
+            other => panic!("unexpected legacy body: {other:?}"),
         }
     }
 

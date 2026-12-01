@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use shitspeak_core::NodeIdentifier;
-use shitspeak_s2s_transport::{PeerAddress, TransportKind, TransportRoutingPolicy};
+use shitspeak_s2s_transport::{PeerAddress, ServiceLevel, TransportKind, TransportRoutingPolicy};
 
 /// Bitmask over `TransportKind` values (1 << TransportKind::Tcp etc).
 /// Used as an admission filter on routing edges per service-level.
@@ -55,6 +55,8 @@ pub struct OverlayConfig {
     // ── Direct-link Hello (replaces SWIM probes) ──
     hello_interval: Duration,
     hello_dead_interval: Duration,
+    /// Hello v2 (adaptive cadence, Confirm, passive proof). Off = legacy wire and timers.
+    hello_v2_enabled: bool,
 
     // ── LSA lifecycle ──
     lsa_refresh_interval: Duration,
@@ -69,6 +71,8 @@ pub struct OverlayConfig {
 
     // ── Anti-entropy ──
     anti_entropy_interval: Duration,
+    /// Base damping window for link-up LSDB syncs. Doubles per flap, capped at 30 s.
+    lsdb_link_up_sync_damp_ms: u64,
 
     // ── Persistence (unchanged from Phase 1) ──
     peer_persistence_interval: Duration,
@@ -85,6 +89,17 @@ pub struct OverlayConfig {
     best_effort_transports_mask: TransportMask,
     max_route_packet_loss_ppm: u32,
     transport_routing_policy: TransportRoutingPolicy,
+
+    // ── Per-level route exclusion, origin quarantine latch, urgent LSA ──
+    route_exclusion_loss_ppm_best_effort: u32,
+    route_exclusion_loss_ppm_rll: u32,
+    route_exclusion_loss_ppm_reliable: u32,
+    route_exclusion_exit_ratio_pct: u32,
+    route_exclusion_confirm: Duration,
+    route_quarantine_hold: Duration,
+    route_quarantine_hold_max: Duration,
+    route_quarantine_flap_window: Duration,
+    lsa_urgent_min_interval: Duration,
 
     // ── Cost-change re-emit thresholds ──
     cost_rerun_rtt_pct: f64, // re-emit when RTT shifts >= this fraction
@@ -145,11 +160,12 @@ impl OverlayConfig {
 
             hello_interval: Duration::from_secs(1),
             hello_dead_interval: Duration::from_secs(4),
+            hello_v2_enabled: true,
 
             lsa_refresh_interval: Duration::from_secs(30),
             lsa_max_age: Duration::from_secs(120),
             tombstone_in_memory_age: Duration::from_secs(300),
-            lsa_flood_pacing_interval: Duration::from_millis(1000),
+            lsa_flood_pacing_interval: Duration::from_millis(200),
             lsa_flood_max_batch_lsas: 4096,
             lsa_refresh_reduction_enabled: true,
             lsa_unchanged_refresh_interval: Duration::from_secs(90),
@@ -157,6 +173,7 @@ impl OverlayConfig {
             lsa_metric_min_emit_interval: Duration::from_secs(5),
 
             anti_entropy_interval: Duration::from_secs(60),
+            lsdb_link_up_sync_damp_ms: 5_000,
 
             peer_persistence_interval: Duration::from_secs(30),
             routing_recompute_debounce: Duration::from_millis(25),
@@ -169,6 +186,16 @@ impl OverlayConfig {
             best_effort_transports_mask: ALL_TRANSPORTS_DEFAULT,
             max_route_packet_loss_ppm: 500_000,
             transport_routing_policy: TransportRoutingPolicy::default(),
+
+            route_exclusion_loss_ppm_best_effort: 100_000,
+            route_exclusion_loss_ppm_rll: 150_000,
+            route_exclusion_loss_ppm_reliable: 250_000,
+            route_exclusion_exit_ratio_pct: 50,
+            route_exclusion_confirm: Duration::from_millis(1_000),
+            route_quarantine_hold: Duration::from_millis(5_000),
+            route_quarantine_hold_max: Duration::from_millis(120_000),
+            route_quarantine_flap_window: Duration::from_millis(60_000),
+            lsa_urgent_min_interval: Duration::from_millis(1_000),
 
             cost_rerun_rtt_pct: 0.25,
             cost_rerun_throughput_pct: 0.50,
@@ -207,6 +234,9 @@ impl OverlayConfig {
     }
     pub fn hello_dead_interval(&self) -> Duration {
         self.hello_dead_interval
+    }
+    pub fn hello_v2_enabled(&self) -> bool {
+        self.hello_v2_enabled
     }
     pub fn lsa_refresh_interval(&self) -> Duration {
         self.lsa_refresh_interval
@@ -268,6 +298,36 @@ impl OverlayConfig {
     pub fn transport_routing_policy(&self) -> TransportRoutingPolicy {
         self.transport_routing_policy
     }
+    /// Loss (ppm) at or above which a confidently measured link is excluded
+    /// at `level`: the per-level knob, never above `max_route_packet_loss_ppm`.
+    pub fn route_exclusion_loss_ppm(&self, level: ServiceLevel) -> u32 {
+        let knob = match level {
+            ServiceLevel::Reliable => self.route_exclusion_loss_ppm_reliable,
+            ServiceLevel::ReliableLowLatency => self.route_exclusion_loss_ppm_rll,
+            ServiceLevel::BestEffort => self.route_exclusion_loss_ppm_best_effort,
+        };
+        knob.min(self.max_route_packet_loss_ppm)
+    }
+    /// Exit threshold of the quarantine latch as a percentage of the enter
+    /// threshold (1..=100).
+    pub fn route_exclusion_exit_ratio_pct(&self) -> u32 {
+        self.route_exclusion_exit_ratio_pct
+    }
+    pub fn route_exclusion_confirm(&self) -> Duration {
+        self.route_exclusion_confirm
+    }
+    pub fn route_quarantine_hold(&self) -> Duration {
+        self.route_quarantine_hold
+    }
+    pub fn route_quarantine_hold_max(&self) -> Duration {
+        self.route_quarantine_hold_max
+    }
+    pub fn route_quarantine_flap_window(&self) -> Duration {
+        self.route_quarantine_flap_window
+    }
+    pub fn lsa_urgent_min_interval(&self) -> Duration {
+        self.lsa_urgent_min_interval
+    }
     pub fn cost_rerun_rtt_pct(&self) -> f64 {
         self.cost_rerun_rtt_pct
     }
@@ -287,6 +347,10 @@ impl OverlayConfig {
 
     pub fn lsdb_sync_max_response_lsas(&self) -> usize {
         self.lsdb_sync_max_response_lsas
+    }
+
+    pub fn lsdb_link_up_sync_damp_ms(&self) -> u64 {
+        self.lsdb_link_up_sync_damp_ms
     }
 
     pub fn ordered_lane_cap(&self) -> NonZeroUsize {
@@ -350,6 +414,10 @@ impl OverlayConfig {
     }
     pub fn with_hello_dead_interval(mut self, d: Duration) -> Self {
         self.hello_dead_interval = d;
+        self
+    }
+    pub fn with_hello_v2_enabled(mut self, enabled: bool) -> Self {
+        self.hello_v2_enabled = enabled;
         self
     }
     pub fn with_lsa_refresh_interval(mut self, d: Duration) -> Self {
@@ -432,6 +500,42 @@ impl OverlayConfig {
         self.transport_routing_policy = policy;
         self
     }
+    pub fn with_route_exclusion_loss_ppm_best_effort(mut self, ppm: u32) -> Self {
+        self.route_exclusion_loss_ppm_best_effort = ppm.min(1_000_000);
+        self
+    }
+    pub fn with_route_exclusion_loss_ppm_rll(mut self, ppm: u32) -> Self {
+        self.route_exclusion_loss_ppm_rll = ppm.min(1_000_000);
+        self
+    }
+    pub fn with_route_exclusion_loss_ppm_reliable(mut self, ppm: u32) -> Self {
+        self.route_exclusion_loss_ppm_reliable = ppm.min(1_000_000);
+        self
+    }
+    pub fn with_route_exclusion_exit_ratio_pct(mut self, pct: u32) -> Self {
+        self.route_exclusion_exit_ratio_pct = pct.clamp(1, 100);
+        self
+    }
+    pub fn with_route_exclusion_confirm(mut self, d: Duration) -> Self {
+        self.route_exclusion_confirm = d;
+        self
+    }
+    pub fn with_route_quarantine_hold(mut self, d: Duration) -> Self {
+        self.route_quarantine_hold = d;
+        self
+    }
+    pub fn with_route_quarantine_hold_max(mut self, d: Duration) -> Self {
+        self.route_quarantine_hold_max = d;
+        self
+    }
+    pub fn with_route_quarantine_flap_window(mut self, d: Duration) -> Self {
+        self.route_quarantine_flap_window = d;
+        self
+    }
+    pub fn with_lsa_urgent_min_interval(mut self, d: Duration) -> Self {
+        self.lsa_urgent_min_interval = d;
+        self
+    }
     pub fn with_cost_rerun_min_interval(mut self, d: Duration) -> Self {
         self.cost_rerun_min_interval = d;
         self
@@ -448,6 +552,11 @@ impl OverlayConfig {
 
     pub fn with_lsdb_sync_max_response_lsas(mut self, n: usize) -> Self {
         self.lsdb_sync_max_response_lsas = n;
+        self
+    }
+
+    pub fn with_lsdb_link_up_sync_damp_ms(mut self, ms: u64) -> Self {
+        self.lsdb_link_up_sync_damp_ms = ms;
         self
     }
 
@@ -549,6 +658,10 @@ pub struct OverlayTuning {
     #[serde(default = "default_hello_dead_interval_ms")]
     pub hello_dead_interval_ms: u64,
 
+    /// Hello v2 switch. `false` is the rollback: wire-identical to legacy Hello.
+    #[serde(default = "default_hello_v2_enabled")]
+    hello_v2_enabled: bool,
+
     #[serde(default = "default_lsa_max_age_ms")]
     pub lsa_max_age_ms: u64,
 
@@ -560,6 +673,10 @@ pub struct OverlayTuning {
     /// Max LSAs per `LsdbSyncResp` frame.
     #[serde(default = "default_lsdb_sync_max_response_lsas")]
     pub lsdb_sync_max_response_lsas: usize,
+
+    /// Base damping window (ms) for link-up LSDB syncs; doubles per flap, capped at 30 s.
+    #[serde(default = "default_lsdb_link_up_sync_damp_ms")]
+    lsdb_link_up_sync_damp_ms: u64,
 
     /// Milliseconds to coalesce LSA floods before sending.
     #[serde(default = "default_lsa_flood_pacing_interval_ms")]
@@ -577,6 +694,34 @@ pub struct OverlayTuning {
 
     #[serde(default = "default_routing_dynamic_spf_enabled")]
     pub routing_dynamic_spf_enabled: bool,
+
+    /// Loss (ppm) at which a confidently measured link is excluded from
+    /// best-effort (voice datagram) routes. Capped by `max_route_packet_loss_ppm`.
+    #[serde(default = "default_route_exclusion_loss_ppm_best_effort")]
+    pub route_exclusion_loss_ppm_best_effort: u32,
+    /// Same for reliable-low-latency routes.
+    #[serde(default = "default_route_exclusion_loss_ppm_rll")]
+    pub route_exclusion_loss_ppm_rll: u32,
+    /// Same for reliable (control) routes.
+    #[serde(default = "default_route_exclusion_loss_ppm_reliable")]
+    pub route_exclusion_loss_ppm_reliable: u32,
+    /// Exit threshold of the origin latch, percent of the enter threshold.
+    #[serde(default = "default_route_exclusion_exit_ratio_pct")]
+    pub route_exclusion_exit_ratio_pct: u32,
+    /// Loss must stay over the enter threshold this long before latching.
+    #[serde(default = "default_route_exclusion_confirm_ms")]
+    pub route_exclusion_confirm_ms: u64,
+    /// Base minimum quarantine hold; doubles per flap up to the max.
+    #[serde(default = "default_route_quarantine_hold_ms")]
+    pub route_quarantine_hold_ms: u64,
+    #[serde(default = "default_route_quarantine_hold_max_ms")]
+    pub route_quarantine_hold_max_ms: u64,
+    /// Re-entering within this window of the last exit counts as a flap.
+    #[serde(default = "default_route_quarantine_flap_window_ms")]
+    pub route_quarantine_flap_window_ms: u64,
+    /// Minimum spacing of urgent (exclusion/recovery/full-dup) LSA emits.
+    #[serde(default = "default_lsa_urgent_min_interval_ms")]
+    pub lsa_urgent_min_interval_ms: u64,
 
     #[serde(default = "default_cost_rerun_min_interval_ms")]
     pub cost_rerun_min_interval_ms: u64,
@@ -631,14 +776,25 @@ impl Default for OverlayTuning {
         Self {
             hello_interval_ms: default_hello_interval_ms(),
             hello_dead_interval_ms: default_hello_dead_interval_ms(),
+            hello_v2_enabled: default_hello_v2_enabled(),
             lsa_max_age_ms: default_lsa_max_age_ms(),
             route_transit_messages: default_route_transit_messages(),
             lsdb_sync_max_response_lsas: default_lsdb_sync_max_response_lsas(),
+            lsdb_link_up_sync_damp_ms: default_lsdb_link_up_sync_damp_ms(),
             lsa_flood_pacing_interval_ms: default_lsa_flood_pacing_interval_ms(),
             lsa_flood_max_batch_lsas: default_lsa_flood_max_batch_lsas(),
             lsa_refresh_reduction_enabled: default_lsa_refresh_reduction_enabled(),
             lsa_unchanged_refresh_interval_secs: default_lsa_unchanged_refresh_interval_secs(),
             routing_dynamic_spf_enabled: default_routing_dynamic_spf_enabled(),
+            route_exclusion_loss_ppm_best_effort: default_route_exclusion_loss_ppm_best_effort(),
+            route_exclusion_loss_ppm_rll: default_route_exclusion_loss_ppm_rll(),
+            route_exclusion_loss_ppm_reliable: default_route_exclusion_loss_ppm_reliable(),
+            route_exclusion_exit_ratio_pct: default_route_exclusion_exit_ratio_pct(),
+            route_exclusion_confirm_ms: default_route_exclusion_confirm_ms(),
+            route_quarantine_hold_ms: default_route_quarantine_hold_ms(),
+            route_quarantine_hold_max_ms: default_route_quarantine_hold_max_ms(),
+            route_quarantine_flap_window_ms: default_route_quarantine_flap_window_ms(),
+            lsa_urgent_min_interval_ms: default_lsa_urgent_min_interval_ms(),
             cost_rerun_min_interval_ms: default_cost_rerun_min_interval_ms(),
             cost_rerun_loss_ppm: default_cost_rerun_loss_ppm(),
             ordered_lane_cap: default_ordered_lane_cap(),
@@ -660,14 +816,24 @@ impl Default for OverlayTuning {
 }
 
 impl OverlayTuning {
+    pub fn hello_v2_enabled(&self) -> bool {
+        self.hello_v2_enabled
+    }
+
+    pub fn lsdb_link_up_sync_damp_ms(&self) -> u64 {
+        self.lsdb_link_up_sync_damp_ms
+    }
+
     /// Apply the tunables on top of an `OverlayConfig` built from the
     /// existing seed-peer / persistence-dir machinery.
     pub fn apply(&self, cfg: OverlayConfig) -> OverlayConfig {
         cfg.with_hello_interval(Duration::from_millis(self.hello_interval_ms))
             .with_hello_dead_interval(Duration::from_millis(self.hello_dead_interval_ms))
+            .with_hello_v2_enabled(self.hello_v2_enabled)
             .with_lsa_max_age(Duration::from_millis(self.lsa_max_age_ms))
             .with_route_transit_messages(self.route_transit_messages)
             .with_lsdb_sync_max_response_lsas(self.lsdb_sync_max_response_lsas)
+            .with_lsdb_link_up_sync_damp_ms(self.lsdb_link_up_sync_damp_ms)
             .with_lsa_flood_pacing_interval(Duration::from_millis(
                 self.lsa_flood_pacing_interval_ms,
             ))
@@ -679,6 +845,19 @@ impl OverlayTuning {
             .with_routing_dynamic_spf_enabled(self.routing_dynamic_spf_enabled)
             .with_cost_rerun_min_interval(Duration::from_millis(self.cost_rerun_min_interval_ms))
             .with_cost_rerun_loss_ppm(self.cost_rerun_loss_ppm)
+            .with_route_exclusion_loss_ppm_best_effort(self.route_exclusion_loss_ppm_best_effort)
+            .with_route_exclusion_loss_ppm_rll(self.route_exclusion_loss_ppm_rll)
+            .with_route_exclusion_loss_ppm_reliable(self.route_exclusion_loss_ppm_reliable)
+            .with_route_exclusion_exit_ratio_pct(self.route_exclusion_exit_ratio_pct)
+            .with_route_exclusion_confirm(Duration::from_millis(self.route_exclusion_confirm_ms))
+            .with_route_quarantine_hold(Duration::from_millis(self.route_quarantine_hold_ms))
+            .with_route_quarantine_hold_max(Duration::from_millis(
+                self.route_quarantine_hold_max_ms,
+            ))
+            .with_route_quarantine_flap_window(Duration::from_millis(
+                self.route_quarantine_flap_window_ms,
+            ))
+            .with_lsa_urgent_min_interval(Duration::from_millis(self.lsa_urgent_min_interval_ms))
             .with_ordered_lane_cap(
                 NonZeroUsize::new(self.ordered_lane_cap)
                     .unwrap_or_else(|| NonZeroUsize::new(default_ordered_lane_cap()).unwrap()),
@@ -713,6 +892,10 @@ fn default_hello_dead_interval_ms() -> u64 {
     4_000
 }
 
+fn default_hello_v2_enabled() -> bool {
+    true
+}
+
 fn default_lsa_max_age_ms() -> u64 {
     120_000
 }
@@ -725,8 +908,12 @@ fn default_lsdb_sync_max_response_lsas() -> usize {
     2048
 }
 
+fn default_lsdb_link_up_sync_damp_ms() -> u64 {
+    5_000
+}
+
 fn default_lsa_flood_pacing_interval_ms() -> u64 {
-    1000
+    200
 }
 
 fn default_lsa_flood_max_batch_lsas() -> usize {
@@ -750,6 +937,34 @@ fn default_cost_rerun_min_interval_ms() -> u64 {
 }
 fn default_cost_rerun_loss_ppm() -> u32 {
     100_000
+}
+
+fn default_route_exclusion_loss_ppm_best_effort() -> u32 {
+    100_000
+}
+fn default_route_exclusion_loss_ppm_rll() -> u32 {
+    150_000
+}
+fn default_route_exclusion_loss_ppm_reliable() -> u32 {
+    250_000
+}
+fn default_route_exclusion_exit_ratio_pct() -> u32 {
+    50
+}
+fn default_route_exclusion_confirm_ms() -> u64 {
+    1_000
+}
+fn default_route_quarantine_hold_ms() -> u64 {
+    5_000
+}
+fn default_route_quarantine_hold_max_ms() -> u64 {
+    120_000
+}
+fn default_route_quarantine_flap_window_ms() -> u64 {
+    60_000
+}
+fn default_lsa_urgent_min_interval_ms() -> u64 {
+    1_000
 }
 
 fn default_ordered_lane_cap() -> usize {
@@ -793,4 +1008,82 @@ fn default_route_next_hop_backoff_failures() -> u32 {
 }
 fn default_ordered_retry_max_attempts() -> u32 {
     16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_tuning_route_exclusion_defaults_and_overrides() {
+        let tuning = OverlayTuning::default();
+        assert_eq!(tuning.lsa_flood_pacing_interval_ms, 200);
+        let cfg = tuning.apply(OverlayConfig::new(vec![]));
+        assert_eq!(cfg.lsa_flood_pacing_interval(), Duration::from_millis(200));
+        assert_eq!(
+            OverlayConfig::new(vec![]).lsa_flood_pacing_interval(),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            cfg.route_exclusion_loss_ppm(ServiceLevel::BestEffort),
+            100_000
+        );
+        assert_eq!(
+            cfg.route_exclusion_loss_ppm(ServiceLevel::ReliableLowLatency),
+            150_000
+        );
+        assert_eq!(
+            cfg.route_exclusion_loss_ppm(ServiceLevel::Reliable),
+            250_000
+        );
+        assert_eq!(cfg.route_exclusion_exit_ratio_pct(), 50);
+        assert_eq!(cfg.route_exclusion_confirm(), Duration::from_secs(1));
+        assert_eq!(cfg.route_quarantine_hold(), Duration::from_secs(5));
+        assert_eq!(cfg.route_quarantine_hold_max(), Duration::from_secs(120));
+        assert_eq!(cfg.route_quarantine_flap_window(), Duration::from_secs(60));
+        assert_eq!(cfg.lsa_urgent_min_interval(), Duration::from_secs(1));
+
+        let tuning = OverlayTuning {
+            route_exclusion_loss_ppm_best_effort: 80_000,
+            route_exclusion_loss_ppm_rll: 2_000_000,
+            route_exclusion_loss_ppm_reliable: 900_000,
+            route_exclusion_exit_ratio_pct: 0,
+            route_exclusion_confirm_ms: 250,
+            route_quarantine_hold_ms: 2_000,
+            route_quarantine_hold_max_ms: 30_000,
+            route_quarantine_flap_window_ms: 10_000,
+            lsa_urgent_min_interval_ms: 500,
+            ..OverlayTuning::default()
+        };
+        let cfg = tuning.apply(OverlayConfig::new(vec![]));
+        assert_eq!(
+            cfg.route_exclusion_loss_ppm(ServiceLevel::BestEffort),
+            80_000
+        );
+        // Level knobs are clamped to 1_000_000 and capped by the legacy ceiling.
+        assert_eq!(
+            cfg.route_exclusion_loss_ppm(ServiceLevel::ReliableLowLatency),
+            cfg.max_route_packet_loss_ppm()
+        );
+        assert_eq!(
+            cfg.route_exclusion_loss_ppm(ServiceLevel::Reliable),
+            cfg.max_route_packet_loss_ppm()
+        );
+        // Exit ratio is clamped into 1..=100.
+        assert_eq!(cfg.route_exclusion_exit_ratio_pct(), 1);
+        assert_eq!(cfg.route_exclusion_confirm(), Duration::from_millis(250));
+        assert_eq!(cfg.route_quarantine_hold(), Duration::from_secs(2));
+        assert_eq!(cfg.route_quarantine_hold_max(), Duration::from_secs(30));
+        assert_eq!(cfg.route_quarantine_flap_window(), Duration::from_secs(10));
+        assert_eq!(cfg.lsa_urgent_min_interval(), Duration::from_millis(500));
+
+        let ceiling = OverlayConfig::new(vec![])
+            .with_max_route_packet_loss_ppm(120_000)
+            .with_route_exclusion_exit_ratio_pct(500);
+        assert_eq!(
+            ceiling.route_exclusion_loss_ppm(ServiceLevel::Reliable),
+            120_000
+        );
+        assert_eq!(ceiling.route_exclusion_exit_ratio_pct(), 100);
+    }
 }

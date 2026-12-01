@@ -13,6 +13,7 @@ pub mod geoip;
 pub mod http_client;
 pub mod localization;
 pub mod logging;
+pub mod memory_metrics;
 pub mod messages {
     pub use shitspeak_messages::messages::*;
 }

@@ -126,7 +126,8 @@ tracing = { workspace = true }
 mimalloc = "0.1.52"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tikv-jemallocator = "0.7"
+# `stats` compiles jemalloc's accounting in; the memory metrics read it.
+tikv-jemallocator = { version = "0.7", features = ["stats"] }
 shitspeak-memory-profile = { path = "crates/shitspeak-memory-profile", optional = true }
 
 [dev-dependencies]

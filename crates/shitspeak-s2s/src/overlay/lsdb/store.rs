@@ -282,7 +282,8 @@ pub struct LinkAdvertised {
     pub observed_sent_bps: u64,
     pub throughput_confidence_ppm: u32,
     pub transports_mask: u32,
-    /// Legacy route-cost value: the conservative effective loss.
+    /// Route loss, uncapped (up to 1_000_000). Older advertisers publish the
+    /// capped effective loss here.
     pub loss_ppm: u32,
     pub probe_loss_ppm: u32,
     pub native_loss_ppm: u32,
@@ -294,6 +295,14 @@ pub struct LinkAdvertised {
     /// to the UDP transport metric.
     pub datagram_loss_ppm: u32,
     pub datagram_loss_sample_count: u64,
+    /// RTT of the transport carrying the active datagram lane; 0 = unknown
+    /// (older advertiser), consumers fall back to `rtt_us`.
+    pub datagram_rtt_us: u64,
+    /// Jitter of the transport carrying the active datagram lane; 0 = unknown.
+    pub datagram_jitter_us: u64,
+    /// Origin-latched route exclusion per service level: bit0 Reliable,
+    /// bit1 ReliableLowLatency, bit2 BestEffort. 0 = none or unknown.
+    pub excluded_levels: u32,
     pub transport_metrics: Vec<LinkTransportAdvertised>,
 }
 
@@ -704,6 +713,9 @@ impl LsaEntry {
                     loss_sample_count: l.loss_sample_count,
                     datagram_loss_ppm: l.datagram_loss_ppm,
                     datagram_loss_sample_count: l.datagram_loss_sample_count,
+                    datagram_rtt_us: l.datagram_rtt_us,
+                    datagram_jitter_us: l.datagram_jitter_us,
+                    excluded_levels: l.excluded_levels,
                     transport_metrics: l
                         .transport_metrics
                         .iter()
@@ -777,6 +789,9 @@ impl LsaEntry {
                     loss_sample_count: l.loss_sample_count,
                     datagram_loss_ppm: l.datagram_loss_ppm,
                     datagram_loss_sample_count: l.datagram_loss_sample_count,
+                    datagram_rtt_us: l.datagram_rtt_us,
+                    datagram_jitter_us: l.datagram_jitter_us,
+                    excluded_levels: l.excluded_levels,
                     transport_metrics: l
                         .transport_metrics
                         .iter()
@@ -1497,6 +1512,9 @@ mod tests {
             loss_sample_count: 0,
             datagram_loss_ppm: 0,
             datagram_loss_sample_count: 0,
+            datagram_rtt_us: 0,
+            datagram_jitter_us: 0,
+            excluded_levels: 0,
             transport_metrics: Vec::new(),
         }
     }
@@ -1666,6 +1684,9 @@ mod tests {
             loss_sample_count: 123,
             datagram_loss_ppm: 8_000,
             datagram_loss_sample_count: 77,
+            datagram_rtt_us: 0,
+            datagram_jitter_us: 0,
+            excluded_levels: 0,
             transport_metrics: vec![LinkTransportAdvertised::new(
                 TransportKind::Udp,
                 1_250,
@@ -1979,6 +2000,69 @@ mod tests {
         assert_eq!(link.observed_recv_bps, 0);
         assert_eq!(link.observed_sent_bps, 0);
         assert_eq!(link.throughput_confidence_ppm, 0);
+    }
+
+    #[test]
+    fn link_advert_new_fields_roundtrip() {
+        let mut lsa = entry(1, 100, 1, false);
+        let mut link = test_link(2, 1_000);
+        link.datagram_rtt_us = 777_000;
+        link.datagram_jitter_us = 55_000;
+        link.excluded_levels = 0b101;
+        lsa.links = vec![link];
+
+        let pb = lsa.to_pb();
+        let wire_link = pb.links.first().unwrap();
+        assert_eq!(wire_link.datagram_rtt_us, 777_000);
+        assert_eq!(wire_link.datagram_jitter_us, 55_000);
+        assert_eq!(wire_link.excluded_levels, 0b101);
+
+        let roundtrip = LsaEntry::from_pb(&pb).unwrap();
+        let link = roundtrip.links.first().unwrap();
+        assert_eq!(link.datagram_rtt_us, 777_000);
+        assert_eq!(link.datagram_jitter_us, 55_000);
+        assert_eq!(link.excluded_levels, 0b101);
+    }
+
+    #[test]
+    fn link_advert_without_new_fields_decodes_to_zero_and_reencodes_identically() {
+        use prost::Message as _;
+
+        // proto3 omits zero-valued scalars on the wire, so a message with the
+        // three new fields at 0 is byte-identical to one from an old peer.
+        let wire = pb::LinkStateAdvert {
+            origin: 1,
+            boot_epoch: 100,
+            seq: 1,
+            links: vec![pb::LinkAdvert {
+                neighbor: 2,
+                rtt_us: 1_000,
+                loss_ppm: 25_000,
+                datagram_rtt_us: 0,
+                datagram_jitter_us: 0,
+                excluded_levels: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let original_bytes = wire.encode_to_vec();
+
+        let lsa = LsaEntry::from_pb(&wire).unwrap();
+        let link = lsa.links.first().unwrap();
+        assert_eq!(link.datagram_rtt_us, 0);
+        assert_eq!(link.datagram_jitter_us, 0);
+        assert_eq!(link.excluded_levels, 0);
+
+        let reencoded = lsa.to_pb();
+        let reencoded_link = reencoded.links.first().unwrap();
+        assert_eq!(reencoded_link.datagram_rtt_us, 0);
+        assert_eq!(reencoded_link.datagram_jitter_us, 0);
+        assert_eq!(reencoded_link.excluded_levels, 0);
+        assert_eq!(
+            reencoded.links.first().unwrap().encode_to_vec(),
+            wire.links.first().unwrap().encode_to_vec()
+        );
+        assert_eq!(wire.encode_to_vec(), original_bytes);
     }
 
     #[test]

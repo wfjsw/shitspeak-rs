@@ -31,6 +31,7 @@ use super::super::topic::ErasedOwnerRuntime;
 use super::OwnerReplicable;
 use crate::overlay::{LaneId, MembershipEvent, OverlayNetwork, OverlaySendOptions};
 use shitspeak_core::NodeIdentifier;
+use shitspeak_core::memory::{self, ComponentMemory};
 use shitspeak_s2s_transport::{MessageClass, ServiceLevel};
 
 /// End-to-end ACKed overlay lane reserved for owner replication. This keeps
@@ -346,6 +347,12 @@ pub(crate) struct OwnerState {
 }
 
 impl OwnerState {
+    /// Total out-of-order ops buffered across origins. Walks the per-origin
+    /// map only (origins are few), never the buffered ops themselves.
+    pub(crate) fn pending_buffered_ops(&self) -> usize {
+        self.pending_buffers.values().map(BTreeMap::len).sum()
+    }
+
     pub fn new() -> Self {
         Self::with_known(HashMap::new())
     }
@@ -650,6 +657,15 @@ impl<R: OwnerReplicable> OwnerRuntime<R> {
             origin_locks: Mutex::new(HashMap::new()),
         });
         *arc.weak_self.lock() = Some(Arc::downgrade(&arc));
+        memory::register_owner(&arc, |rt, out| {
+            // Skip silently if a hot path holds the state lock.
+            if let Some(state) = rt.state.try_lock() {
+                out.push(
+                    ComponentMemory::new("owner_pending_buffers", state.pending_buffered_ops())
+                        .with_scope(rt.topic.clone()),
+                );
+            }
+        });
         arc
     }
 
@@ -1994,6 +2010,16 @@ mod tests {
             s.classify_op(7, &op(7, 100, 4)),
             Classification::Drop(_)
         ));
+    }
+
+    #[test]
+    fn pending_buffered_ops_sums_across_origins() {
+        let mut s = OwnerState::new();
+        assert_eq!(s.pending_buffered_ops(), 0);
+        s.buffer_op(7, 6, Bytes::from_static(b"a"));
+        s.buffer_op(7, 8, Bytes::from_static(b"b"));
+        s.buffer_op(9, 3, Bytes::from_static(b"c"));
+        assert_eq!(s.pending_buffered_ops(), 3);
     }
 
     #[test]

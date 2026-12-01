@@ -1168,6 +1168,9 @@ mod tests {
                             datagram_loss_ppm: 0,
                             datagram_loss_sample_count: 0,
                             transport_metrics: Vec::new(),
+                            datagram_rtt_us: 0,
+                            datagram_jitter_us: 0,
+                            excluded_levels: 0,
                         })
                         .collect(),
                     max_users: 100,

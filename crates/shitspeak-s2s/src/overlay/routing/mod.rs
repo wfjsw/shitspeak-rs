@@ -41,6 +41,10 @@ pub struct RoutingTables {
     generation: u64,
     tables: HashMap<RoutingTableKey, HashMap<NodeIdentifier, RouteEntry>>,
     adjacency: HashMap<RoutingTableKey, HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>>,
+    /// Last-resort Reliable/RLL routes to destinations the filtered tables
+    /// cannot reach (`dijkstra::degraded_fallback_on_graph`). Only consulted
+    /// by Reliable/RLL lookups, never by BestEffort.
+    degraded: HashMap<RoutingTableKey, HashMap<NodeIdentifier, RouteEntry>>,
     voice_alternates: Arc<Mutex<HashMap<(NodeIdentifier, NodeIdentifier), Option<RouteEntry>>>>,
     #[cfg(test)]
     voice_alternate_searches: Arc<AtomicU64>,
@@ -63,6 +67,7 @@ impl Default for RoutingTables {
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             tables,
             adjacency,
+            degraded: HashMap::new(),
             voice_alternates: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             voice_alternate_searches: Arc::new(AtomicU64::new(0)),
@@ -91,7 +96,11 @@ impl RoutingTables {
             for level in ServiceLevel::ALL {
                 let table = dijkstra::compute_on_graph(graph, self_id, level, metric, cfg);
                 let adjacency = dijkstra::adjacency_for(graph, level, metric, cfg);
+                let degraded = dijkstra::degraded_fallback_on_graph(
+                    graph, self_id, level, metric, cfg, &table,
+                );
                 out.insert_table_with_adjacency(metric, level, table, adjacency);
+                out.insert_degraded(metric, level, degraded);
             }
         }
         out
@@ -118,6 +127,33 @@ impl RoutingTables {
         let key = RoutingTableKey::new(metric, level);
         self.tables.insert(key, table);
         self.adjacency.insert(key, adjacency);
+    }
+
+    /// Install the last-resort routes of a Reliable/RLL table. Empty maps and
+    /// BestEffort are not stored.
+    pub(crate) fn insert_degraded(
+        &mut self,
+        metric: RoutingMetric,
+        level: ServiceLevel,
+        degraded: HashMap<NodeIdentifier, RouteEntry>,
+    ) {
+        let key = RoutingTableKey::new(metric, level);
+        if degraded.is_empty() || level == ServiceLevel::BestEffort {
+            self.degraded.remove(&key);
+        } else {
+            self.degraded.insert(key, degraded);
+        }
+    }
+
+    /// Last-resort route of a Reliable/RLL lookup, from the degraded tables of
+    /// `keys` in order.
+    fn lookup_degraded(
+        &self,
+        dst: NodeIdentifier,
+        keys: [RoutingTableKey; 2],
+    ) -> Option<RouteEntry> {
+        keys.iter()
+            .find_map(|key| self.degraded.get(key)?.get(&dst).copied())
     }
 
     pub(crate) fn set_transit_disabled_from_graph(&mut self, graph: &RoutingGraph) {
@@ -272,14 +308,32 @@ impl RoutingTables {
                     ServiceLevel::ReliableLowLatency,
                 )
                 .get(&dst)
-                .copied(),
+                .copied()
+                .or_else(|| self.lookup_degraded(dst, Self::default_reliable_keys(level))),
             ServiceLevel::ReliableLowLatency => self
                 .for_metric_level(
                     RoutingMetric::default_for_level(ServiceLevel::Reliable),
                     ServiceLevel::Reliable,
                 )
                 .get(&dst)
-                .copied(),
+                .copied()
+                .or_else(|| self.lookup_degraded(dst, Self::default_reliable_keys(level))),
+        }
+    }
+
+    /// Default-metric Reliable and RLL keys, `level`'s own first.
+    fn default_reliable_keys(level: ServiceLevel) -> [RoutingTableKey; 2] {
+        let key = |level| RoutingTableKey::new(RoutingMetric::default_for_level(level), level);
+        if level == ServiceLevel::ReliableLowLatency {
+            [
+                key(ServiceLevel::ReliableLowLatency),
+                key(ServiceLevel::Reliable),
+            ]
+        } else {
+            [
+                key(ServiceLevel::Reliable),
+                key(ServiceLevel::ReliableLowLatency),
+            ]
         }
     }
 
@@ -305,11 +359,29 @@ impl RoutingTables {
             ServiceLevel::Reliable => self
                 .for_metric_level(metric, ServiceLevel::ReliableLowLatency)
                 .get(&dst)
-                .copied(),
+                .copied()
+                .or_else(|| {
+                    self.lookup_degraded(
+                        dst,
+                        [
+                            RoutingTableKey::new(metric, ServiceLevel::Reliable),
+                            RoutingTableKey::new(metric, ServiceLevel::ReliableLowLatency),
+                        ],
+                    )
+                }),
             ServiceLevel::ReliableLowLatency => self
                 .for_metric_level(metric, ServiceLevel::Reliable)
                 .get(&dst)
-                .copied(),
+                .copied()
+                .or_else(|| {
+                    self.lookup_degraded(
+                        dst,
+                        [
+                            RoutingTableKey::new(metric, ServiceLevel::ReliableLowLatency),
+                            RoutingTableKey::new(metric, ServiceLevel::Reliable),
+                        ],
+                    )
+                }),
         }
     }
 
@@ -382,6 +454,33 @@ impl RoutingTables {
             }
         }
         None
+    }
+
+    /// Like `lookup_via_first_hop_with_metric`, but only in the table of
+    /// `level` itself, without the cross-level fallback.
+    pub(crate) fn lookup_via_first_hop_at_level(
+        &self,
+        self_id: NodeIdentifier,
+        dst: NodeIdentifier,
+        level: ServiceLevel,
+        metric: RoutingMetric,
+        path_trace: &HashSet<NodeIdentifier>,
+        first_hop: NodeIdentifier,
+    ) -> Option<RouteEntry> {
+        if dst == self_id
+            || first_hop == self_id
+            || path_trace.contains(&dst)
+            || path_trace.contains(&first_hop)
+        {
+            return None;
+        }
+        self.lookup_via_first_hop_for_key(
+            self_id,
+            dst,
+            &RoutingTableKey::new(metric, level),
+            path_trace,
+            first_hop,
+        )
     }
 
     pub(crate) fn first_hops_reaching_all_with_metric(

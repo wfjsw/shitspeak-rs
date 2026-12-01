@@ -5,7 +5,8 @@ use std::io;
 use std::io::Write;
 use std::panic;
 use std::str::FromStr;
-use std::sync::{Mutex, OnceLock, mpsc as std_mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use config::{Config as ConfigCrate, Environment, File};
@@ -478,6 +479,19 @@ impl LokiEventFormatter {
         let client = http_client::build_with_webpki_fallback(request_timeout, "loki logging")?;
         let (tx, rx) = mpsc::channel(queue_capacity);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let stats = Arc::new(LokiStats::default());
+        {
+            use shitspeak_core::memory::ProbeState;
+            let stats = Arc::downgrade(&stats);
+            let queue = tx.downgrade();
+            shitspeak_core::memory::register_probe(move |out| {
+                let Some(stats) = stats.upgrade() else {
+                    return ProbeState::Gone;
+                };
+                stats.memory_report(queue.upgrade().as_ref(), out);
+                ProbeState::Alive
+            });
+        }
 
         tokio::spawn(run_loki_sender(
             rx,
@@ -495,6 +509,7 @@ impl LokiEventFormatter {
                 retry_cache_capacity,
                 retry_initial_interval,
                 retry_max_interval,
+                stats,
             },
         ));
 
@@ -816,6 +831,52 @@ struct LokiSender {
     retry_cache_capacity: usize,
     retry_initial_interval: Duration,
     retry_max_interval: Duration,
+    stats: Arc<LokiStats>,
+}
+
+/// Sizes of the sender task's private buffers, published for the memory
+/// exporter. The task owns the buffers; it only stores counts here.
+#[derive(Default)]
+struct LokiStats {
+    pending: AtomicUsize,
+    retry_entries: AtomicUsize,
+}
+
+impl LokiStats {
+    fn set_pending(&self, entries: usize) {
+        self.pending.store(entries, Ordering::Relaxed);
+    }
+
+    fn set_retry_entries(&self, entries: usize) {
+        self.retry_entries.store(entries, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn retry_entries(&self) -> usize {
+        self.retry_entries.load(Ordering::Relaxed)
+    }
+
+    fn memory_report(
+        &self,
+        queue: Option<&mpsc::Sender<LokiEntry>>,
+        out: &mut Vec<shitspeak_core::memory::ComponentMemory>,
+    ) {
+        use shitspeak_core::memory::ComponentMemory;
+        if let Some(queue) = queue {
+            out.push(ComponentMemory::new(
+                "loki_logger_queue",
+                queue.max_capacity().saturating_sub(queue.capacity()),
+            ));
+        }
+        out.push(ComponentMemory::new(
+            "loki_logger_pending",
+            self.pending.load(Ordering::Relaxed),
+        ));
+        out.push(ComponentMemory::new(
+            "loki_logger_retry_cache",
+            self.retry_entries.load(Ordering::Relaxed),
+        ));
+    }
 }
 
 async fn run_loki_sender(
@@ -870,6 +931,7 @@ async fn run_loki_sender(
                 flush_loki_batch(&sender, &mut pending, &mut retry_cache).await;
             }
         }
+        sender.stats.set_pending(pending.len());
     }
 }
 
@@ -1041,6 +1103,7 @@ fn trim_loki_retry_cache(sender: &LokiSender, retry_cache: &mut VecDeque<LokiBat
         eprintln!("loki logging: dropping {overflow} cached entries after retry cache overflow");
         retry_cache.push_front(batch);
     }
+    sender.stats.set_retry_entries(cached_entries);
 }
 
 enum LokiPushResult {
@@ -2437,7 +2500,47 @@ node_id = 1
             retry_cache_capacity,
             retry_initial_interval: Duration::from_millis(1),
             retry_max_interval: Duration::from_millis(10),
+            stats: Arc::new(LokiStats::default()),
         }
+    }
+
+    #[test]
+    fn loki_memory_report_reflects_queue_pending_and_retry_cache() {
+        let (tx, _rx) = mpsc::channel::<LokiEntry>(8);
+        for i in 0..3 {
+            tx.try_send(test_loki_entry(&i.to_string())).unwrap();
+        }
+        let stats = LokiStats::default();
+        stats.set_pending(5);
+        stats.set_retry_entries(7);
+
+        let mut out = Vec::new();
+        stats.memory_report(Some(&tx), &mut out);
+        let items = |name: &str| {
+            out.iter()
+                .find(|c| c.component() == name)
+                .map(|c| c.items())
+        };
+        assert_eq!(items("loki_logger_queue"), Some(3));
+        assert_eq!(items("loki_logger_pending"), Some(5));
+        assert_eq!(items("loki_logger_retry_cache"), Some(7));
+    }
+
+    #[test]
+    fn loki_retry_cache_trim_publishes_entry_count() {
+        let sender = test_loki_sender(2);
+        let mut cache = VecDeque::new();
+        cache_loki_retry_batch(
+            &sender,
+            &mut cache,
+            vec![
+                test_loki_entry("1"),
+                test_loki_entry("2"),
+                test_loki_entry("3"),
+            ],
+            Duration::from_millis(1),
+        );
+        assert_eq!(sender.stats.retry_entries(), 2);
     }
 
     fn test_loki_entry(timestamp_ns: &str) -> LokiEntry {

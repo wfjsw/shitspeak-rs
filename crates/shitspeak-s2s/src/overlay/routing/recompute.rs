@@ -324,6 +324,9 @@ mod tests {
                     loss_sample_count: 0,
                     datagram_loss_ppm: 0,
                     datagram_loss_sample_count: 0,
+                    datagram_rtt_us: 0,
+                    datagram_jitter_us: 0,
+                    excluded_levels: 0,
                     transport_metrics: Vec::new(),
                 })
                 .collect(),

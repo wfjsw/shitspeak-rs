@@ -509,6 +509,7 @@ impl VoiceService {
             cfg.voice_fec_interleave_depth,
             cfg.voice_fec_sliding_window,
         )));
+        fec::ReceiverFecState::register_memory_probe(&fec_state);
         spawn_dispatch_task(
             primary_inbox_rx,
             proactive_inbox_rx,
@@ -541,6 +542,7 @@ impl VoiceService {
             )
             .with_sliding_window(cfg.voice_fec_sliding_window),
         );
+        fec::FecSenderState::register_memory_probe(&fec_sender);
         Arc::new(Self {
             transport,
             cfg,

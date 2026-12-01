@@ -44,6 +44,7 @@ const DISTRIBUTION_CONTROL_SERVICE_TAG: u32 = 250;
 pub enum MessageType {
     Hello,
     HelloAck,
+    HelloConfirm,
     LsaFlood,
     LsdbSync,
     LsdbSyncResp,
@@ -82,6 +83,7 @@ impl MessageType {
         Some(match m.body? {
             OverlayBody::Hello(_) => MessageType::Hello,
             OverlayBody::HelloAck(_) => MessageType::HelloAck,
+            OverlayBody::HelloConfirm(_) => MessageType::HelloConfirm,
             OverlayBody::LsaFlood(_) => MessageType::LsaFlood,
             OverlayBody::LsdbSync(_) => MessageType::LsdbSync,
             OverlayBody::LsdbSyncResp(_) => MessageType::LsdbSyncResp,

@@ -67,6 +67,10 @@ use super::super::metrics::{
     record_transport_io_pressure, record_transport_pipeline_stage,
 };
 use super::super::service_level::{MessageClass, ServiceLevel, TransportKind};
+use super::super::session_metrics::{
+    KeepaliveResult, MtuProbeResult, record_keepalive, record_mtu_probe,
+};
+use super::super::stream_io::{KeepalivePolicy, SessionActivity};
 use super::super::tls;
 use super::{
     Endpoint,
@@ -146,6 +150,32 @@ impl UdpEndpoint {
         }
     }
 
+    /// Cheap size report for the memory exporter, summed over every socket.
+    /// A component is omitted for a scrape when one of its maps was busy, so
+    /// a partial sum is never reported as a drop.
+    fn memory_report(&self, out: &mut Vec<shitspeak_core::memory::ComponentMemory>) {
+        use shitspeak_core::memory::ComponentMemory;
+        let Ok(sockets) = self.sockets.try_lock() else {
+            return;
+        };
+        let mut totals = UdpMemoryTotals::default();
+        for entry in &sockets.entries {
+            entry.state.add_memory_totals(&mut totals);
+        }
+        if !totals.sessions_skipped {
+            out.push(
+                ComponentMemory::new("transport_udp_fragment_cache", totals.fragment_entries)
+                    .with_bytes(totals.fragment_bytes),
+            );
+        }
+        if !totals.exchanges_skipped {
+            out.push(ComponentMemory::new(
+                "transport_udp_key_exchanges",
+                totals.key_exchanges,
+            ));
+        }
+    }
+
     async fn ensure_listen_socket(
         &self,
         addr: SocketAddr,
@@ -221,6 +251,9 @@ impl Endpoint for UdpEndpoint {
         inner: Arc<ManagerInner>,
     ) -> impl Future<Output = io::Result<()>> + Send {
         async move {
+            shitspeak_core::memory::register_owner(&self, |endpoint, out| {
+                endpoint.memory_report(out);
+            });
             for addr in self.listen_addrs.iter().copied() {
                 self.ensure_listen_socket(addr, inner.clone()).await?;
                 debug!(%addr, "udp packet-encryption listener up");
@@ -305,6 +338,15 @@ impl UdpSocketSet {
     }
 }
 
+#[derive(Default)]
+struct UdpMemoryTotals {
+    fragment_entries: usize,
+    fragment_bytes: usize,
+    key_exchanges: usize,
+    sessions_skipped: bool,
+    exchanges_skipped: bool,
+}
+
 struct UdpSocketState {
     socket: UdpIo,
     sessions: Mutex<HashMap<NodeIdentifier, Arc<UdpCryptoSession>>>,
@@ -359,6 +401,27 @@ impl UdpSocketState {
                 KEY_EXCHANGE_GLOBAL_RATE_PER_SECOND,
                 KEY_EXCHANGE_GLOBAL_BURST,
             )),
+        }
+    }
+
+    /// Add this socket's fragment-cache and pending-exchange sizes to `totals`.
+    /// Both maps are bounded by the number of peers; a map that is locked
+    /// right now is skipped rather than waited for.
+    fn add_memory_totals(&self, totals: &mut UdpMemoryTotals) {
+        if let Ok(sessions) = self.sessions.try_lock() {
+            for session in sessions.values() {
+                if let Some((entries, bytes)) = session.fragment_memory() {
+                    totals.fragment_entries += entries;
+                    totals.fragment_bytes += bytes;
+                }
+            }
+        } else {
+            totals.sessions_skipped = true;
+        }
+        if let Ok(exchanges) = self.exchanges.try_lock() {
+            totals.key_exchanges += exchanges.len();
+        } else {
+            totals.exchanges_skipped = true;
         }
     }
 
@@ -633,6 +696,7 @@ struct UdpCryptoSession {
     fragments: parking_lot::Mutex<UdpFragmentCache>,
     pending: Arc<parking_lot::Mutex<PendingPings>>,
     startup_probe_ready: Notify,
+    activity: Arc<SessionActivity>,
 }
 
 impl UdpCryptoSession {
@@ -661,6 +725,7 @@ impl UdpCryptoSession {
                 max_pending_pings,
             ))),
             startup_probe_ready: Notify::new(),
+            activity: SessionActivity::new(),
         })
     }
 
@@ -939,6 +1004,15 @@ impl UdpCryptoSession {
         datagram.extend_from_slice(&header_bytes);
         datagram.extend_from_slice(&ciphertext);
         Ok(datagram)
+    }
+
+    /// In-flight reassembly entries and the sum of their declared frame sizes
+    /// (an upper bound on buffered bytes). The cache holds at most
+    /// `UDP_FRAGMENT_MAX_IN_FLIGHT` entries. `None` when the cache is busy.
+    fn fragment_memory(&self) -> Option<(usize, usize)> {
+        let cache = self.fragments.try_lock()?;
+        let bytes = cache.entries.values().map(|entry| entry.total_bytes).sum();
+        Some((cache.entries.len(), bytes))
     }
 
     fn accept_fragment(&self, plaintext: Vec<u8>, max_frame_bytes: usize) -> UdpFragmentOutcome {
@@ -2963,6 +3037,13 @@ async fn run_write(
     let stable_ping_interval =
         stabilized_ping_interval(active_ping_interval, inner.cfg().idle_ping_interval());
     let mut stable_ping_interval_armed = false;
+    let policy = KeepalivePolicy::from_config(inner.cfg(), TransportKind::Udp);
+    let mut link_stable_seen = false;
+    let mut current_period = active_ping_interval;
+    let mut suppressed_in_a_row = 0u32;
+    // A new session starts probing afresh, and lets the operator-set limit apply.
+    peer.set_udp_mtu_probe_loss_limit(inner.cfg().udp_mtu_probe_max_consecutive_losses());
+    peer.reset_udp_mtu_probe_losses();
     let pending_timeout = active_ping_interval
         .max(stable_ping_interval)
         .saturating_mul(2)
@@ -3063,11 +3144,13 @@ async fn run_write(
             }
 
             _ = session.startup_probe_ready.notified() => {
+                link_stable_seen = true;
                 if !stable_ping_interval_armed
                     && stable_ping_interval != active_ping_interval
                 {
                     ping_tick = MaybeInterval::maybe(stable_ping_interval);
                     stable_ping_interval_armed = true;
+                    current_period = stable_ping_interval;
                 }
             }
 
@@ -3077,6 +3160,17 @@ async fn run_write(
                     remove_session_on_exit = true;
                     break;
                 }
+                if policy.should_suppress(
+                    session.activity.rx_age(Instant::now()),
+                    current_period,
+                    suppressed_in_a_row,
+                    link_stable_seen,
+                ) {
+                    suppressed_in_a_row += 1;
+                    record_keepalive(TransportKind::Udp, KeepaliveResult::SuppressedActive);
+                    continue;
+                }
+                suppressed_in_a_row = 0;
                 let ts = now_us();
                 let probe_mtu = peer.claim_udp_datagram_mtu_probe(
                     Instant::now(),
@@ -3096,8 +3190,18 @@ async fn run_write(
                 };
                 match session.send_frame(&frame, &peer, udp_mtu).await {
                     Ok(_) => {
-                        if session.pending.lock().insert(ts, probe_mtu).is_some() {
-                            peer.metrics().record_probe_lost(TransportKind::Udp);
+                        let evicted = session.pending.lock().insert(ts, probe_mtu);
+                        if let Some(evicted) = evicted {
+                            if evicted.mtu_probe.is_some() {
+                                peer.note_udp_mtu_probe_lost();
+                                record_mtu_probe(MtuProbeResult::Lost);
+                            } else {
+                                peer.metrics().record_probe_lost(TransportKind::Udp);
+                            }
+                        }
+                        record_keepalive(TransportKind::Udp, KeepaliveResult::Sent);
+                        if probe_mtu.is_some() {
+                            record_mtu_probe(MtuProbeResult::Sent);
                         }
                     }
                     Err(e) => {
@@ -3347,8 +3451,14 @@ fn record_expired_udp_pending(
     pending_timeout: Duration,
 ) -> bool {
     let expired = session.pending.lock().expire_older_than(pending_timeout);
-    for _ in 0..expired.total {
+    // A lost MTU probe says the path MTU is smaller, not that the link is
+    // lossy, so it is accounted separately from the probe-loss estimate.
+    for _ in 0..expired.total.saturating_sub(expired.mtu_probes) {
         peer.metrics().record_probe_lost(TransportKind::Udp);
+    }
+    for _ in 0..expired.mtu_probes {
+        peer.note_udp_mtu_probe_lost();
+        record_mtu_probe(MtuProbeResult::Lost);
     }
     if expired.keepalive == 0 {
         return false;
@@ -3390,6 +3500,7 @@ async fn handle_frame(
                 .unwrap_or(MessageClass::Regular);
             peer.metrics()
                 .record_payload_recv(TransportKind::Udp, frame.payload.len());
+            session.activity.note_rx();
             inbound.dispatch(InboundMessage::new(
                 peer.node_id(),
                 level,
@@ -3420,6 +3531,7 @@ async fn handle_frame(
                 if let Some(pending) = session.pending.lock().take(frame.ts_us) {
                     if let Some(mtu) = pending.mtu_probe {
                         peer.confirm_udp_datagram_mtu(mtu);
+                        record_mtu_probe(MtuProbeResult::Confirmed);
                     }
                     session
                         .consecutive_keepalive_misses
@@ -3447,6 +3559,7 @@ struct PendingPings {
 struct ExpiredPings {
     total: usize,
     keepalive: usize,
+    mtu_probes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3502,6 +3615,7 @@ impl PendingPings {
             if let Some((_, pending)) = self.inner.pop_front() {
                 expired.total += 1;
                 expired.keepalive += usize::from(pending.mtu_probe.is_none());
+                expired.mtu_probes += usize::from(pending.mtu_probe.is_some());
             }
         }
         expired
@@ -3568,11 +3682,129 @@ mod tests {
         .expect("test crypto session")
     }
 
+    #[tokio::test]
+    async fn memory_totals_count_incomplete_fragment_frames_and_exchanges() {
+        let state = test_socket_state().await;
+        let session = Arc::new(
+            UdpCryptoSession::new(
+                2,
+                SocketAddr::from(([127, 0, 0, 1], 9)),
+                state.socket.clone(),
+                [7; 32],
+                [7; 32],
+                8,
+            )
+            .expect("test crypto session"),
+        );
+        for id in 1..=3u64 {
+            let mut fragment = Vec::new();
+            fragment.extend_from_slice(&UDP_FRAGMENT_MAGIC);
+            fragment.extend_from_slice(&id.to_be_bytes());
+            fragment.extend_from_slice(&0u16.to_be_bytes());
+            fragment.extend_from_slice(&2u16.to_be_bytes());
+            fragment.extend_from_slice(&100u32.to_be_bytes());
+            fragment.extend_from_slice(&[0u8; 10]);
+            assert!(matches!(
+                session.accept_fragment(fragment, 16 * 1024),
+                UdpFragmentOutcome::Pending
+            ));
+        }
+        state.sessions.lock().await.insert(2, session);
+        state
+            .exchanges
+            .lock()
+            .await
+            .insert(5, PeerKeyExchange::default());
+
+        let mut totals = UdpMemoryTotals::default();
+        state.add_memory_totals(&mut totals);
+        assert_eq!(totals.fragment_entries, 3);
+        assert_eq!(totals.fragment_bytes, 300);
+        assert_eq!(totals.key_exchanges, 1);
+        assert!(!totals.sessions_skipped && !totals.exchanges_skipped);
+    }
+
     #[test]
     fn initial_udp_budget_reserves_a_pppoe_safe_margin() {
         assert_eq!(initial_udp_datagram_mtu(1200), 1136);
         assert_eq!(initial_udp_datagram_mtu(600), UDP_MIN_DATAGRAM_MTU);
         assert_eq!(udp_datagram_mtu_ceiling(1200), 1436);
+    }
+
+    fn peer_for_udp_tests() -> Arc<PeerState> {
+        PeerState::new(
+            2,
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+            crate::metrics::MetricsTuning::default(),
+            1024 * 1024,
+        )
+    }
+
+    fn udp_probe_losses(peer: &PeerState) -> u32 {
+        peer.metrics()
+            .snapshot_per_transport()
+            .get(&TransportKind::Udp)
+            .map_or(0, |link| link.consecutive_probe_losses())
+    }
+
+    #[tokio::test]
+    async fn lost_mtu_probe_does_not_count_as_probe_loss() {
+        let session = test_session().await;
+        let peer = peer_for_udp_tests();
+        session.pending.lock().insert(1, Some(1200));
+        let close = record_expired_udp_pending(&session, &peer, Duration::ZERO);
+        assert!(!close, "a lost MTU probe is not a missed keepalive");
+        assert_eq!(
+            udp_probe_losses(&peer),
+            0,
+            "a lost MTU probe must not feed the probe-loss estimate"
+        );
+    }
+
+    #[tokio::test]
+    async fn mtu_probing_stops_after_consecutive_losses() {
+        let peer = peer_for_udp_tests();
+        peer.set_udp_datagram_mtu_limits(1136, 1436);
+        peer.set_udp_mtu_probe_loss_limit(3);
+        let interval = Duration::from_millis(1);
+        let mut now = Instant::now();
+        for _ in 0..3 {
+            assert!(
+                peer.claim_udp_datagram_mtu_probe(now, interval, 64)
+                    .is_some()
+            );
+            peer.note_udp_mtu_probe_lost();
+            now += Duration::from_millis(10);
+        }
+        assert_eq!(peer.claim_udp_datagram_mtu_probe(now, interval, 64), None);
+        // A confirmed probe resets the streak and probing resumes.
+        peer.confirm_udp_datagram_mtu(1200);
+        now += Duration::from_millis(10);
+        assert!(
+            peer.claim_udp_datagram_mtu_probe(now, interval, 64)
+                .is_some()
+        );
+        // The legacy limit of zero never stops probing.
+        peer.set_udp_mtu_probe_loss_limit(0);
+        for _ in 0..10 {
+            peer.note_udp_mtu_probe_lost();
+        }
+        now += Duration::from_millis(10);
+        assert!(
+            peer.claim_udp_datagram_mtu_probe(now, interval, 64)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_plain_keepalive_still_counts_as_probe_loss() {
+        let session = test_session().await;
+        let peer = peer_for_udp_tests();
+        session.pending.lock().insert(1, None);
+        let close = record_expired_udp_pending(&session, &peer, Duration::ZERO);
+        assert!(!close);
+        assert_eq!(udp_probe_losses(&peer), 1);
     }
 
     #[tokio::test]
@@ -3775,6 +4007,7 @@ mod tests {
         let expired = pending.expire_older_than(Duration::ZERO);
         assert_eq!(expired.total, 2);
         assert_eq!(expired.keepalive, 1);
+        assert_eq!(expired.mtu_probes, 1);
     }
 
     #[test]

@@ -57,6 +57,23 @@ pub struct TransportConfig {
     max_dial_attempts_per_peer_tick: usize,
     ping_interval: Duration,
     idle_ping_interval: Duration,
+    /// Close the redundant one of two opposite-direction sessions of the same
+    /// stream transport to one peer. Off by default: the election is local and
+    /// unnegotiated, so it is only safe once every peer runs a build with it.
+    dedupe_redundant_sessions: bool,
+    /// Delay between an install and the redundant-session election.
+    redundant_session_close_grace: Duration,
+    /// Pings a busy TCP/KCP session may skip in a row (0 = never skip).
+    keepalive_max_consecutive_suppressed: u32,
+    /// Also apply keepalive suppression to UDP sessions.
+    keepalive_suppress_udp: bool,
+    /// Activity-free time after which a TCP/KCP session pings at the standby
+    /// interval (zero = no standby).
+    standby_after: Duration,
+    /// Ping period of an idle (standby) TCP/KCP session (zero = no standby).
+    standby_ping_interval: Duration,
+    /// Stop UDP MTU probing after this many consecutive lost probes (0 = never).
+    udp_mtu_probe_max_consecutive_losses: u32,
     bandwidth_window: Duration,
 
     /// Deprecated no-op retained so older config files and tests still parse.
@@ -156,6 +173,13 @@ impl TransportConfig {
             max_dial_attempts_per_peer_tick: 1,
             ping_interval: Duration::from_secs(2),
             idle_ping_interval: Duration::from_secs(10),
+            dedupe_redundant_sessions: false,
+            redundant_session_close_grace: Duration::from_millis(2_000),
+            keepalive_max_consecutive_suppressed: 1,
+            keepalive_suppress_udp: false,
+            standby_after: Duration::from_secs(30),
+            standby_ping_interval: Duration::from_secs(15),
+            udp_mtu_probe_max_consecutive_losses: 3,
             bandwidth_window: Duration::from_secs(5),
             bandwidth_probe_interval: Duration::ZERO,
             bandwidth_probe_size: 0,
@@ -340,6 +364,27 @@ impl TransportConfig {
     }
     pub fn idle_ping_interval(&self) -> Duration {
         self.idle_ping_interval
+    }
+    pub fn dedupe_redundant_sessions(&self) -> bool {
+        self.dedupe_redundant_sessions
+    }
+    pub fn redundant_session_close_grace(&self) -> Duration {
+        self.redundant_session_close_grace
+    }
+    pub fn keepalive_max_consecutive_suppressed(&self) -> u32 {
+        self.keepalive_max_consecutive_suppressed
+    }
+    pub fn keepalive_suppress_udp(&self) -> bool {
+        self.keepalive_suppress_udp
+    }
+    pub fn standby_after(&self) -> Duration {
+        self.standby_after
+    }
+    pub fn standby_ping_interval(&self) -> Duration {
+        self.standby_ping_interval
+    }
+    pub fn udp_mtu_probe_max_consecutive_losses(&self) -> u32 {
+        self.udp_mtu_probe_max_consecutive_losses
     }
 
     pub fn bandwidth_window(&self) -> Duration {
@@ -666,6 +711,41 @@ impl TransportConfig {
 
     pub fn with_idle_ping_interval(mut self, d: Duration) -> Self {
         self.idle_ping_interval = d;
+        self
+    }
+
+    pub fn with_dedupe_redundant_sessions(mut self, enabled: bool) -> Self {
+        self.dedupe_redundant_sessions = enabled;
+        self
+    }
+
+    pub fn with_redundant_session_close_grace(mut self, d: Duration) -> Self {
+        self.redundant_session_close_grace = d;
+        self
+    }
+
+    pub fn with_keepalive_max_consecutive_suppressed(mut self, n: u32) -> Self {
+        self.keepalive_max_consecutive_suppressed = n;
+        self
+    }
+
+    pub fn with_keepalive_suppress_udp(mut self, enabled: bool) -> Self {
+        self.keepalive_suppress_udp = enabled;
+        self
+    }
+
+    pub fn with_standby_after(mut self, d: Duration) -> Self {
+        self.standby_after = d;
+        self
+    }
+
+    pub fn with_standby_ping_interval(mut self, d: Duration) -> Self {
+        self.standby_ping_interval = d;
+        self
+    }
+
+    pub fn with_udp_mtu_probe_max_consecutive_losses(mut self, n: u32) -> Self {
+        self.udp_mtu_probe_max_consecutive_losses = n;
         self
     }
 
@@ -1449,6 +1529,20 @@ pub struct TransportTuning {
     pub ping_interval_secs: u64,
     #[serde(default = "default_idle_ping_interval_secs")]
     pub idle_ping_interval_secs: u64,
+    #[serde(default = "default_dedupe_redundant_sessions")]
+    pub dedupe_redundant_sessions: bool,
+    #[serde(default = "default_redundant_session_close_grace_ms")]
+    pub redundant_session_close_grace_ms: u64,
+    #[serde(default = "default_keepalive_max_consecutive_suppressed")]
+    pub keepalive_max_consecutive_suppressed: u32,
+    #[serde(default = "default_keepalive_suppress_udp")]
+    pub keepalive_suppress_udp: bool,
+    #[serde(default = "default_standby_after_secs")]
+    pub standby_after_secs: u64,
+    #[serde(default = "default_standby_ping_interval_secs")]
+    pub standby_ping_interval_secs: u64,
+    #[serde(default = "default_udp_mtu_probe_max_consecutive_losses")]
+    pub udp_mtu_probe_max_consecutive_losses: u32,
     #[serde(default = "default_native_stats_interval_secs")]
     pub native_stats_interval_secs: u64,
     #[serde(default = "default_stream_write_timeout_ms")]
@@ -1525,6 +1619,13 @@ impl Default for TransportTuning {
             packet_loss_ewma_alpha: default_packet_loss_ewma_alpha(),
             ping_interval_secs: default_ping_interval_secs(),
             idle_ping_interval_secs: default_idle_ping_interval_secs(),
+            dedupe_redundant_sessions: default_dedupe_redundant_sessions(),
+            redundant_session_close_grace_ms: default_redundant_session_close_grace_ms(),
+            keepalive_max_consecutive_suppressed: default_keepalive_max_consecutive_suppressed(),
+            keepalive_suppress_udp: default_keepalive_suppress_udp(),
+            standby_after_secs: default_standby_after_secs(),
+            standby_ping_interval_secs: default_standby_ping_interval_secs(),
+            udp_mtu_probe_max_consecutive_losses: default_udp_mtu_probe_max_consecutive_losses(),
             native_stats_interval_secs: default_native_stats_interval_secs(),
             stream_write_timeout_ms: default_stream_write_timeout_ms(),
             quic_session_setup_timeout_ms: default_quic_session_setup_timeout_ms(),
@@ -1576,6 +1677,15 @@ impl TransportTuning {
             .with_packet_loss_ewma_alpha(self.packet_loss_ewma_alpha)
             .with_ping_interval(Duration::from_secs(self.ping_interval_secs))
             .with_idle_ping_interval(Duration::from_secs(self.idle_ping_interval_secs))
+            .with_dedupe_redundant_sessions(self.dedupe_redundant_sessions)
+            .with_redundant_session_close_grace(Duration::from_millis(
+                self.redundant_session_close_grace_ms,
+            ))
+            .with_keepalive_max_consecutive_suppressed(self.keepalive_max_consecutive_suppressed)
+            .with_keepalive_suppress_udp(self.keepalive_suppress_udp)
+            .with_standby_after(Duration::from_secs(self.standby_after_secs))
+            .with_standby_ping_interval(Duration::from_secs(self.standby_ping_interval_secs))
+            .with_udp_mtu_probe_max_consecutive_losses(self.udp_mtu_probe_max_consecutive_losses)
             .with_native_stats_interval(Duration::from_secs(self.native_stats_interval_secs))
             .with_stream_write_timeout(Duration::from_millis(self.stream_write_timeout_ms))
             .with_quic_session_setup_timeout(Duration::from_millis(
@@ -1619,6 +1729,22 @@ impl TransportTuning {
     /// Apply tunables and load the optional compression dictionary from disk.
     pub fn try_apply(&self, cfg: TransportConfig) -> Result<TransportConfig, String> {
         self.routing_policy.validate()?;
+        // Standby applies to TCP and KCP only (QUIC is exempt). An idle KCP
+        // session expires after `session_expire` (90 s, not overridden in
+        // `kcp_config`) without input, so a standby ping must land at least
+        // three times per expiry window to survive two lost keepalives.
+        let standby_cap_secs = tokio_kcp::KcpConfig::default().session_expire.as_secs() / 3;
+        if self.standby_ping_interval_secs > standby_cap_secs {
+            return Err(format!(
+                "s2s.transport.standby_ping_interval_secs must not exceed {standby_cap_secs} (KCP session expiry / 3)"
+            ));
+        }
+        if self.standby_after_secs != 0 && self.standby_after_secs < self.idle_ping_interval_secs {
+            return Err(format!(
+                "s2s.transport.standby_after_secs ({}) must not be below s2s.transport.idle_ping_interval_secs ({})",
+                self.standby_after_secs, self.idle_ping_interval_secs
+            ));
+        }
         validate_quic_datagram_buffer(
             "quic_datagram_send_buffer_bytes",
             self.quic_datagram_send_buffer_bytes,
@@ -1662,6 +1788,27 @@ fn default_ping_interval_secs() -> u64 {
 }
 fn default_idle_ping_interval_secs() -> u64 {
     10
+}
+fn default_dedupe_redundant_sessions() -> bool {
+    false
+}
+fn default_redundant_session_close_grace_ms() -> u64 {
+    2_000
+}
+fn default_keepalive_max_consecutive_suppressed() -> u32 {
+    1
+}
+fn default_keepalive_suppress_udp() -> bool {
+    false
+}
+fn default_standby_after_secs() -> u64 {
+    30
+}
+fn default_standby_ping_interval_secs() -> u64 {
+    15
+}
+fn default_udp_mtu_probe_max_consecutive_losses() -> u32 {
+    3
 }
 fn default_native_stats_interval_secs() -> u64 {
     1
@@ -1853,6 +2000,78 @@ mod tests {
 
     fn base_config() -> TransportConfig {
         TransportConfig::new("ca.pem".into(), "cert.pem".into(), "key.pem".into())
+    }
+
+    fn parse_tuning(toml: &str) -> TransportTuning {
+        ::config::Config::builder()
+            .add_source(::config::File::from_str(toml, ::config::FileFormat::Toml))
+            .build()
+            .expect("config builder")
+            .try_deserialize()
+            .expect("transport tuning parses")
+    }
+
+    #[test]
+    fn new_transport_tuning_keys_default_and_parse() {
+        // Dedupe is opt-in until every peer runs a build that dedupes.
+        assert!(!base_config().dedupe_redundant_sessions());
+        let cfg = parse_tuning("").try_apply(base_config()).unwrap();
+        assert!(!cfg.dedupe_redundant_sessions());
+        assert_eq!(
+            cfg.redundant_session_close_grace(),
+            Duration::from_millis(2000)
+        );
+        assert_eq!(cfg.keepalive_max_consecutive_suppressed(), 1);
+        assert!(!cfg.keepalive_suppress_udp());
+        assert_eq!(cfg.standby_after(), Duration::from_secs(30));
+        assert_eq!(cfg.standby_ping_interval(), Duration::from_secs(15));
+        assert_eq!(cfg.udp_mtu_probe_max_consecutive_losses(), 3);
+
+        let cfg = parse_tuning(
+            r#"
+                dedupe_redundant_sessions = true
+                redundant_session_close_grace_ms = 0
+                keepalive_max_consecutive_suppressed = 0
+                keepalive_suppress_udp = true
+                standby_after_secs = 0
+                standby_ping_interval_secs = 0
+                udp_mtu_probe_max_consecutive_losses = 0
+            "#,
+        )
+        .try_apply(base_config())
+        .unwrap();
+        assert!(cfg.dedupe_redundant_sessions());
+        assert_eq!(cfg.redundant_session_close_grace(), Duration::ZERO);
+        assert_eq!(cfg.keepalive_max_consecutive_suppressed(), 0);
+        assert!(cfg.keepalive_suppress_udp());
+        assert_eq!(cfg.standby_after(), Duration::ZERO);
+        assert_eq!(cfg.standby_ping_interval(), Duration::ZERO);
+        assert_eq!(cfg.udp_mtu_probe_max_consecutive_losses(), 0);
+    }
+
+    #[test]
+    fn standby_ping_interval_above_cap_is_rejected() {
+        // The cap is a third of the KCP session expiry (90 s): an idle KCP
+        // session must see a keepalive well inside that window.
+        let err = parse_tuning("standby_ping_interval_secs = 31")
+            .try_apply(base_config())
+            .unwrap_err();
+        assert!(err.contains("standby_ping_interval_secs"), "{err}");
+        for accepted in [15, 30] {
+            parse_tuning(&format!("standby_ping_interval_secs = {accepted}"))
+                .try_apply(base_config())
+                .unwrap();
+        }
+        let err = parse_tuning(
+            "standby_after_secs = 5
+idle_ping_interval_secs = 10",
+        )
+        .try_apply(base_config())
+        .unwrap_err();
+        assert!(
+            err.contains("standby_after_secs") && err.contains("idle_ping_interval_secs"),
+            "{err}"
+        );
     }
 
     #[test]

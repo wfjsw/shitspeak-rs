@@ -62,6 +62,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use shitspeak_core::NodeIdentifier;
+use shitspeak_core::memory::ComponentMemory;
 
 use crate::application::proto::{self, VoiceFrame};
 use crate::overlay::VoiceRouteQuality;
@@ -706,6 +707,23 @@ struct FecStreamKey {
 }
 
 impl FecSenderState {
+    /// Register a memory probe for this sender state; it holds only a weak
+    /// reference to `owner`.
+    pub(crate) fn register_memory_probe(owner: &Arc<Self>) {
+        shitspeak_core::memory::register_owner(owner, |state, out| state.memory_report(out));
+    }
+
+    /// Cheap memory probe: one `len()`. `try_lock` so the send path is never
+    /// waited on; a contended or poisoned lock skips this scrape.
+    pub(crate) fn memory_report(&self, out: &mut Vec<ComponentMemory>) {
+        if let Ok(inner) = self.inner.try_lock() {
+            out.push(ComponentMemory::new(
+                "voice_fec_sender_streams",
+                inner.streams.len(),
+            ));
+        }
+    }
+
     pub(crate) fn new(block_size: usize, parity_frames: usize, depth: usize) -> Self {
         Self {
             block_size: block_size.clamp(1, MAX_BLOCK_MEMBERS),
@@ -1387,6 +1405,23 @@ struct MirrorKey {
 }
 
 impl ReceiverFecState {
+    /// Register a memory probe for this receiver state; it holds only a weak
+    /// reference to `owner`.
+    pub(crate) fn register_memory_probe(owner: &Arc<Self>) {
+        shitspeak_core::memory::register_owner(owner, |state, out| state.memory_report(out));
+    }
+
+    /// Cheap memory probe: one `len()`, bounded by `max_mirrors`. `try_lock`
+    /// so the receive path is never waited on.
+    pub(crate) fn memory_report(&self, out: &mut Vec<ComponentMemory>) {
+        if let Ok(inner) = self.inner.try_lock() {
+            out.push(ComponentMemory::new(
+                "voice_fec_receiver_mirrors",
+                inner.mirrors.len(),
+            ));
+        }
+    }
+
     pub(crate) fn new(window: usize) -> Self {
         Self {
             inner: std::sync::Mutex::new(ReceiverFecStateInner {
@@ -2585,5 +2620,44 @@ pub(crate) mod tests {
             .expect("test stream mirror");
         assert!(mirror.blocks.is_empty());
         assert!(mirror.equations.is_empty());
+    }
+
+    #[test]
+    fn memory_report_counts_receiver_mirrors() {
+        let state = ReceiverFecState::new(8);
+        for session in 1..=3 {
+            state.record_frame(VoiceFrame {
+                sender_session: session,
+                ..frame(0, b"abc", false)
+            });
+        }
+        let mut out = Vec::new();
+        state.memory_report(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].component(), "voice_fec_receiver_mirrors");
+        assert_eq!(out[0].items(), 3);
+    }
+
+    #[test]
+    fn memory_report_counts_sender_streams() {
+        let state = FecSenderState::new(3, 1, 1);
+        state.inner.lock().unwrap().streams.insert(
+            FecStreamKey {
+                sender_session: 1,
+                sender_epoch: 1,
+                first_hop: 2,
+                destinations: vec![2],
+                sliding: true,
+            },
+            (
+                SenderStream::Sliding(SenderSlidingStream::new()),
+                Instant::now(),
+            ),
+        );
+        let mut out = Vec::new();
+        state.memory_report(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].component(), "voice_fec_sender_streams");
+        assert_eq!(out[0].items(), 1);
     }
 }

@@ -63,6 +63,11 @@ webpki-roots = { workspace = true }
 x509-parser = { workspace = true }
 zstd = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `stats` turns on jemalloc's own accounting (`--enable-stats`) for the whole
+# build; the binary's allocator is tikv-jemallocator (see src/lib.rs).
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 

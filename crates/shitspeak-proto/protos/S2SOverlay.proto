@@ -23,6 +23,9 @@ message OverlayMessage {
     // (boot_epoch, seq) for that origin is strictly higher, so the origin
     // learns it is fenced and cannot reach the overlay under this epoch.
     OriginFenced      origin_fenced       = 10;
+    // Initiator's third leg of a Hello exchange (v2 only). Never sent to a
+    // peer that has not advertised caps bit0 in a Hello or HelloAck.
+    HelloConfirm      hello_confirm       = 11;
   }
 }
 
@@ -73,6 +76,12 @@ message Hello {
   uint64 src_boot_epoch = 2;
   uint64 nonce          = 3;
   uint64 ts_send_us     = 4;  // sender's Unix wall clock at send
+  // Capability bits. bit0 = v2 Hello exchange. Absent (0) from legacy peers.
+  uint32 caps           = 5;
+  // Sender's preferred gap until its next Hello, in ms. Receivers cap it.
+  uint32 next_hello_hint_ms = 6;
+  // True when the sender has a fresh clock offset for the receiver.
+  bool sender_has_fresh_peer_clock_offset = 7;
 }
 
 message HelloAck {
@@ -91,6 +100,25 @@ message HelloAck {
   // this Hello sender. Sources require this reciprocal acknowledgement before
   // emitting a version-2 tree frame to avoid bootstrap-time deadline drops.
   bool responder_has_fresh_peer_clock_offset = 7;
+  // Capability bits of the responder. bit0 = v2 Hello exchange.
+  uint32 caps = 8;
+}
+
+// Third leg of a v2 Hello exchange, sent by the initiator after a matched
+// HelloAck whose caps has bit0 set. Lets the responder compute its own
+// offset from t3..t5 and record RTT.
+message HelloConfirm {
+  uint32 src_node       = 1;
+  uint64 src_boot_epoch = 2;
+  uint64 nonce          = 3;
+  // t3: echo of the HelloAck send_ts_unix_us (responder clock).
+  uint64 ack_send_ts_unix_us = 4;
+  // t4: initiator wall clock when the HelloAck was received.
+  uint64 ack_receive_ts_unix_us = 5;
+  // t5: initiator wall clock when this Confirm was sent.
+  uint64 send_ts_unix_us = 6;
+  // True when the initiator has a fresh clock offset for the responder.
+  bool initiator_has_fresh_peer_clock_offset = 7;
 }
 
 // One link-state advertisement. (origin, boot_epoch, seq) identifies the
@@ -139,7 +167,10 @@ message LinkAdvert {
   uint64 jitter_us       = 3;
   uint64 throughput_bps  = 4;
   uint32 transports_mask = 5;  // bitmap of TransportKind values; 1<<Tcp etc.
-  uint32 loss_ppm        = 6;  // Conservative effective loss, parts per million.
+  // Conservative ROUTE loss, parts per million: uncapped (up to 1_000_000),
+  // a Wilson lower bound over recent per-source windows. Older advertisers
+  // send a capped effective loss here; consumers treat both the same way.
+  uint32 loss_ppm        = 6;
   uint32 probe_loss_ppm  = 7;  // Probe/keepalive loss, parts per million.
   uint32 native_loss_ppm = 8;  // Native transport declared-loss rate, parts per million.
   uint32 data_health_ppm = 9;  // Stream data-health failure rate, parts per million.
@@ -157,6 +188,17 @@ message LinkAdvert {
   // to the UDP transport metric.
   uint32 datagram_loss_ppm = 15;
   uint64 datagram_loss_sample_count = 16;
+  // Optional; 0 = the advertiser predates the field. RTT / jitter of the
+  // transport that carries the active best-effort datagram lane
+  // (UdpDatagram -> Udp, QuicDatagram -> Quic). The link-level `rtt_us` is a
+  // minimum across transports and hides a collapsed stream transport.
+  uint64 datagram_rtt_us = 17;
+  uint64 datagram_jitter_us = 18;
+  // Optional; 0 = none or unknown. Route exclusion latched by the origin, one
+  // bit per service level: bit0 Reliable, bit1 ReliableLowLatency, bit2
+  // BestEffort. Receivers agree on the latch because it is decided once, at
+  // the origin, with hysteresis.
+  uint32 excluded_levels = 19;
 }
 
 message LinkTransportMetric {

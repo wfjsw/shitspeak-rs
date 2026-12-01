@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
@@ -39,6 +39,7 @@ use super::compression::{
     DICTIONARY_FINGERPRINT_BYTES, maybe_compress_frame_payload_with_dictionary,
     train_adaptive_dictionary, validate_and_decode_payload_with_dictionary,
 };
+use super::config::TransportConfig;
 use super::connection::{ActiveStream, OutboundFrame, PeerState};
 use super::duplicate_identity::DuplicateIdentityEvidence;
 use super::frame::{FrameType, build_frame, stream_codec};
@@ -51,6 +52,7 @@ use super::metrics::{
 };
 use super::native_stats::BoxedNativeLossSampler;
 use super::service_level::{MessageClass, ServiceLevel, TransportKind};
+use super::session_metrics::{KeepaliveResult, record_keepalive};
 
 const DICTIONARY_COMPRESSION_HELLO_CAPABILITY: &[u8] = b"shitspeak-s2s-l1-zstd-dict-v1";
 #[cfg(test)]
@@ -120,6 +122,168 @@ impl AdaptiveDictionaryStore {
 
 type AdaptiveTrainingResult = io::Result<Arc<CompressionDictionary>>;
 
+/// Data-frame activity of one session, shared by every lane pump of that
+/// session. Times are stored as milliseconds since `epoch` plus one, so zero
+/// means "never".
+pub(crate) struct SessionActivity {
+    epoch: Instant,
+    last_rx_data_ms: AtomicU64,
+    last_tx_data_ms: AtomicU64,
+    /// Keepalives of this session lost in a row; a matched pong resets it.
+    /// Unlike the per-transport link metric, it is not reset by another
+    /// session's pongs, so it tells which of two sessions is failing.
+    consecutive_probe_losses: AtomicU32,
+}
+
+impl SessionActivity {
+    pub(crate) fn new() -> Arc<Self> {
+        Self::new_at(Instant::now())
+    }
+
+    pub(crate) fn new_at(epoch: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            epoch,
+            last_rx_data_ms: AtomicU64::new(0),
+            last_tx_data_ms: AtomicU64::new(0),
+            consecutive_probe_losses: AtomicU32::new(0),
+        })
+    }
+
+    pub(crate) fn note_probe_lost(&self) {
+        self.consecutive_probe_losses
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_probe_answered(&self) {
+        self.consecutive_probe_losses.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn consecutive_probe_losses(&self) -> u32 {
+        self.consecutive_probe_losses.load(Ordering::Relaxed)
+    }
+
+    fn stamp(&self, slot: &AtomicU64, at: Instant) {
+        let ms = u64::try_from(at.saturating_duration_since(self.epoch).as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1);
+        slot.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    fn age(&self, slot: &AtomicU64, now: Instant) -> Option<Duration> {
+        let stamped = slot.load(Ordering::Relaxed);
+        if stamped == 0 {
+            return None;
+        }
+        let at = self.epoch + Duration::from_millis(stamped - 1);
+        Some(now.saturating_duration_since(at))
+    }
+
+    pub(crate) fn note_rx(&self) {
+        self.note_rx_at(Instant::now());
+    }
+
+    pub(crate) fn note_tx(&self) {
+        self.note_tx_at(Instant::now());
+    }
+
+    pub(crate) fn note_rx_at(&self, at: Instant) {
+        self.stamp(&self.last_rx_data_ms, at);
+    }
+
+    pub(crate) fn note_tx_at(&self, at: Instant) {
+        self.stamp(&self.last_tx_data_ms, at);
+    }
+
+    /// Age of the last data frame received, `None` if none ever arrived.
+    pub(crate) fn rx_age(&self, now: Instant) -> Option<Duration> {
+        self.age(&self.last_rx_data_ms, now)
+    }
+
+    /// Time since the most recent data frame in either direction; falls back
+    /// to the session age when no data has flowed at all.
+    pub(crate) fn idle_for(&self, now: Instant) -> Duration {
+        let rx = self.age(&self.last_rx_data_ms, now);
+        let tx = self.age(&self.last_tx_data_ms, now);
+        match (rx, tx) {
+            (Some(rx), Some(tx)) => rx.min(tx),
+            (Some(age), None) | (None, Some(age)) => age,
+            (None, None) => now.saturating_duration_since(self.epoch),
+        }
+    }
+}
+
+/// Keepalive reduction rules for one session. `disabled()` reproduces the
+/// pre-suppression cadence exactly.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeepalivePolicy {
+    max_consecutive_suppressed: u32,
+    standby_after: Duration,
+    standby_interval: Duration,
+}
+
+impl KeepalivePolicy {
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            max_consecutive_suppressed: 0,
+            standby_after: Duration::ZERO,
+            standby_interval: Duration::ZERO,
+        }
+    }
+
+    /// TCP and KCP get suppression and standby; UDP gets suppression only
+    /// when opted in; QUIC is exempt because its pings are the idle-timeout
+    /// keepalive and it carries the voice datagram lane.
+    pub(crate) fn from_config(cfg: &TransportConfig, transport: TransportKind) -> Self {
+        match transport {
+            TransportKind::Tcp | TransportKind::Kcp => Self {
+                max_consecutive_suppressed: cfg.keepalive_max_consecutive_suppressed(),
+                standby_after: cfg.standby_after(),
+                standby_interval: cfg.standby_ping_interval(),
+            },
+            TransportKind::Udp => Self {
+                max_consecutive_suppressed: if cfg.keepalive_suppress_udp() {
+                    cfg.keepalive_max_consecutive_suppressed()
+                } else {
+                    0
+                },
+                standby_after: Duration::ZERO,
+                standby_interval: Duration::ZERO,
+            },
+            TransportKind::Quic => Self::disabled(),
+        }
+    }
+
+    /// Whether this ping tick can be skipped: data received within the last
+    /// ping period already proves the path alive, the stable cadence has been
+    /// reached (`armed`), and fewer than the allowed number of ticks in a row
+    /// were skipped.
+    pub(crate) fn should_suppress(
+        &self,
+        rx_age: Option<Duration>,
+        period: Duration,
+        already: u32,
+        armed: bool,
+    ) -> bool {
+        armed
+            && self.max_consecutive_suppressed > 0
+            && already < self.max_consecutive_suppressed
+            && rx_age.is_some_and(|age| age < period)
+    }
+
+    /// Ping period of an idle session, never below the stable period.
+    pub(crate) fn standby_period(&self, stable: Duration) -> Option<Duration> {
+        if self.standby_after.is_zero() || self.standby_interval.is_zero() {
+            None
+        } else {
+            Some(self.standby_interval.max(stable))
+        }
+    }
+
+    pub(crate) fn standby_after(&self) -> Duration {
+        self.standby_after
+    }
+}
+
 /// Tunables for a single stream pump. Cloned per stream.
 #[derive(Clone)]
 pub(crate) struct StreamPumpConfig {
@@ -146,6 +310,9 @@ pub(crate) struct StreamPumpConfig {
     /// is bounded by it: the peer answered after this instant, so the
     /// observation it reports cannot be older than this minus its age.
     dial_started_at: Option<Instant>,
+    /// Data activity of the whole session, shared by clones (QUIC v2 lanes).
+    activity: Arc<SessionActivity>,
+    keepalive: KeepalivePolicy,
 }
 
 impl StreamPumpConfig {
@@ -179,7 +346,19 @@ impl StreamPumpConfig {
             quic_v2_lane: None,
             quic_v2_close_code: None,
             dial_started_at: None,
+            activity: SessionActivity::new(),
+            keepalive: KeepalivePolicy::disabled(),
         }
+    }
+
+    pub(crate) fn with_keepalive_policy(mut self, policy: KeepalivePolicy) -> Self {
+        self.keepalive = policy;
+        self
+    }
+
+    /// The session's shared activity record, for the `ActiveStream` handle.
+    pub(crate) fn activity(&self) -> Arc<SessionActivity> {
+        self.activity.clone()
     }
 
     pub(crate) fn with_dial_started_at(mut self, started: Option<Instant>) -> Self {
@@ -251,7 +430,8 @@ where
     let lane_bytes = stream_handoff_lane_bytes(budget.max_bytes(), cfg.max_frame_bytes);
     let (tx, rx) = AdaptiveQueueSender::new(budget.split(lane_bytes));
 
-    let active = ActiveStream::new(cfg.transport, remote_addr, tx, closed.clone(), is_dialer);
+    let active = ActiveStream::new(cfg.transport, remote_addr, tx, closed.clone(), is_dialer)
+        .with_activity(cfg.activity());
 
     spawn_stream_lane_pump(
         stream,
@@ -422,6 +602,22 @@ fn stabilized_ping_interval(active: Duration, idle: Duration) -> Duration {
     if idle.is_zero() { active } else { idle }
 }
 
+/// Age at which an unanswered keepalive counts as lost: two periods of the
+/// cadence the session pings at right now, never less than two stable periods
+/// (the value before standby existed) nor one second. A standby session waits
+/// two standby periods; a busy one is not slowed down by the standby setting.
+fn ping_pending_timeout(
+    cfg: &StreamPumpConfig,
+    stable_ping_interval: Duration,
+    current_period: Duration,
+) -> Duration {
+    cfg.ping_interval
+        .max(stable_ping_interval)
+        .max(current_period)
+        .saturating_mul(2)
+        .max(Duration::from_secs(1))
+}
+
 fn sample_native_transport_metrics(
     sampler: &mut BoxedNativeLossSampler,
     transport: TransportKind,
@@ -488,17 +684,17 @@ async fn run_pump<S>(
     };
     let stable_ping_interval = stabilized_ping_interval(cfg.ping_interval, cfg.idle_ping_interval);
     let mut stable_ping_interval_armed = false;
+    // The first matched pong proves the link is up; suppression and standby
+    // only apply from then on.
+    let mut link_stable_seen = false;
+    let mut current_period = cfg.ping_interval;
+    let mut suppressed_in_a_row = 0u32;
     let mut native_tick = if native_sampler.is_some() {
         MaybeInterval::maybe(cfg.native_stats_interval)
     } else {
         MaybeInterval::Disabled
     };
     let mut pending = PendingPings::new(cfg.max_pending_pings);
-    let pending_timeout = cfg
-        .ping_interval
-        .max(stable_ping_interval)
-        .saturating_mul(2)
-        .max(Duration::from_secs(1));
     let level_for_metrics = cfg.transport.service_level();
     let mut outbound_compression = AdaptiveCompressionState::new(cfg.compression.clone());
     let mut inbound_compression = AdaptiveCompressionState::new(cfg.compression.clone());
@@ -582,6 +778,15 @@ async fn run_pump<S>(
             maybe_in = framed.next() => {
                 let buf = match maybe_in {
                     Some(Ok(b)) => b,
+                    Some(Err(e))
+                        if cfg.transport == TransportKind::Quic
+                            && super::endpoint::quic::is_redundant_session_close(&e) =>
+                    {
+                        // The peer elected this session away while another one
+                        // survives: a deliberate close, not a data-path failure.
+                        debug!(peer=%peer.node_id(), transport=?cfg.transport, error=%e, "redundant session closed by peer");
+                        break;
+                    }
                     Some(Err(e)) => {
                         peer.metrics().record_data_health_failure(cfg.transport);
                         if e.kind() == io::ErrorKind::InvalidData {
@@ -678,11 +883,13 @@ async fn run_pump<S>(
                                     break;
                                 }
                                 if transport_link_stable {
+                                    link_stable_seen = true;
                                     if !stable_ping_interval_armed
                                         && stable_ping_interval != cfg.ping_interval
                                     {
                                         ping_tick = MaybeInterval::maybe(stable_ping_interval);
                                         stable_ping_interval_armed = true;
+                                        current_period = stable_ping_interval;
                                     }
                                 }
                             }
@@ -735,28 +942,70 @@ async fn run_pump<S>(
             }
 
             _ = ping_tick.tick() => {
-                record_expired_pending(&mut pending, pending_timeout, cfg.transport, &peer);
-                let ts = now_us();
-                let frame = build_frame(
-                    cfg.local_node,
-                    cfg.peer_node,
-                    level_for_metrics,
-                    FrameType::KeepAlive,
-                    MessageClass::Regular,
-                    ts,
-                    Bytes::new(),
+                record_expired_pending(
+                    &mut pending,
+                    ping_pending_timeout(&cfg, stable_ping_interval, current_period),
+                    cfg.transport,
+                    &peer,
+                    &cfg.activity,
                 );
-                match encode_and_send_returning_size(&mut framed, &frame, &cfg, &peer, None).await {
-                    Ok(_) => {
-                        record_evicted_pending(
-                            pending.insert(ts),
-                            cfg.transport,
-                            &peer,
-                        );
+                let now_i = Instant::now();
+                if cfg.keepalive.should_suppress(
+                    cfg.activity.rx_age(now_i),
+                    current_period,
+                    suppressed_in_a_row,
+                    link_stable_seen,
+                ) {
+                    // Data arrived within the last period: the path is proven
+                    // alive, so this ping carries no new information.
+                    suppressed_in_a_row += 1;
+                    record_keepalive(cfg.transport, KeepaliveResult::SuppressedActive);
+                } else {
+                    suppressed_in_a_row = 0;
+                    let ts = now_us();
+                    let frame = build_frame(
+                        cfg.local_node,
+                        cfg.peer_node,
+                        level_for_metrics,
+                        FrameType::KeepAlive,
+                        MessageClass::Regular,
+                        ts,
+                        Bytes::new(),
+                    );
+                    match encode_and_send_returning_size(&mut framed, &frame, &cfg, &peer, None).await {
+                        Ok(_) => {
+                            record_evicted_pending(
+                                pending.insert(ts),
+                                cfg.transport,
+                                &peer,
+                                &cfg.activity,
+                            );
+                            record_keepalive(
+                                cfg.transport,
+                                if current_period != stable_ping_interval {
+                                    KeepaliveResult::SentStandby
+                                } else {
+                                    KeepaliveResult::Sent
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            warn!(peer=%peer.node_id(), transport=?cfg.transport, error=%e, "keepalive write failed");
+                            break;
+                        }
                     }
-                    Err(e) => {
-                        warn!(peer=%peer.node_id(), transport=?cfg.transport, error=%e, "keepalive write failed");
-                        break;
+                }
+                if link_stable_seen
+                    && let Some(standby) = cfg.keepalive.standby_period(stable_ping_interval)
+                {
+                    let desired = if cfg.activity.idle_for(now_i) >= cfg.keepalive.standby_after() {
+                        standby
+                    } else {
+                        stable_ping_interval
+                    };
+                    if desired != current_period {
+                        ping_tick = MaybeInterval::maybe(desired);
+                        current_period = desired;
                     }
                 }
             }
@@ -823,9 +1072,11 @@ fn record_expired_pending(
     timeout: Duration,
     transport: TransportKind,
     peer: &PeerState,
+    activity: &SessionActivity,
 ) {
     for _ in 0..pending.expire_older_than(timeout) {
         peer.metrics().record_probe_lost(transport);
+        activity.note_probe_lost();
     }
 }
 
@@ -833,9 +1084,11 @@ fn record_evicted_pending(
     evicted: Option<PendingPing>,
     transport: TransportKind,
     peer: &PeerState,
+    activity: &SessionActivity,
 ) {
     if evicted.is_some() {
         peer.metrics().record_probe_lost(transport);
+        activity.note_probe_lost();
     }
 }
 
@@ -1182,6 +1435,7 @@ where
         .map(|entry| entry.write.clone())
         .collect::<Vec<_>>();
     send_encoded_stream_writes(framed, cfg, peer, &writes).await?;
+    cfg.activity.note_tx();
     for entry in batch {
         peer.metrics()
             .record_payload_sent(cfg.transport, entry.original_payload_len);
@@ -1565,6 +1819,7 @@ where
                 encoded_payload_len,
             );
             inbound_compression.record_sample(&frame.payload);
+            cfg.activity.note_rx();
             inbound.dispatch(super::manager::InboundMessage::new(
                 cfg.peer_node,
                 wire_level,
@@ -1617,6 +1872,7 @@ where
                     );
                 }
                 peer.metrics().record_probe_delivered(cfg.transport);
+                cfg.activity.note_probe_answered();
                 transport_link_stable = true;
             } else {
                 peer.metrics().record_unmatched_probe_pong(cfg.transport);
@@ -1792,6 +2048,159 @@ mod tests {
 
     use super::super::metrics::MetricsTuning;
     use super::super::native_stats::{KcpRuntimeSample, NativeLossSample, NativeLossSampler};
+
+    fn policy_test_config() -> TransportConfig {
+        TransportConfig::new("ca.pem".into(), "cert.pem".into(), "key.pem".into())
+    }
+
+    #[test]
+    fn busy_session_suppresses_once_then_pings() {
+        let policy = KeepalivePolicy::from_config(&policy_test_config(), TransportKind::Tcp);
+        let rx_age = Some(Duration::from_secs(1));
+        let period = Duration::from_secs(10);
+        assert!(policy.should_suppress(rx_age, period, 0, true));
+        assert!(!policy.should_suppress(rx_age, period, 1, true));
+    }
+
+    #[test]
+    fn no_data_means_no_suppression() {
+        let policy = KeepalivePolicy::from_config(&policy_test_config(), TransportKind::Tcp);
+        let period = Duration::from_secs(10);
+        assert!(!policy.should_suppress(None, period, 0, true));
+        // Data older than one period proves nothing about the path now.
+        assert!(!policy.should_suppress(Some(Duration::from_secs(11)), period, 0, true));
+    }
+
+    #[test]
+    fn never_suppresses_before_first_pong() {
+        let policy = KeepalivePolicy::from_config(&policy_test_config(), TransportKind::Tcp);
+        assert!(!policy.should_suppress(
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(10),
+            0,
+            false
+        ));
+    }
+
+    #[test]
+    fn disabled_policy_never_suppresses() {
+        let cfg = policy_test_config().with_keepalive_max_consecutive_suppressed(0);
+        for policy in [
+            KeepalivePolicy::disabled(),
+            KeepalivePolicy::from_config(&cfg, TransportKind::Tcp),
+            KeepalivePolicy::from_config(&cfg, TransportKind::Kcp),
+        ] {
+            assert!(!policy.should_suppress(
+                Some(Duration::from_secs(1)),
+                Duration::from_secs(10),
+                0,
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn quic_policy_is_disabled_for_quic() {
+        let policy = KeepalivePolicy::from_config(&policy_test_config(), TransportKind::Quic);
+        assert!(!policy.should_suppress(
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(10),
+            0,
+            true
+        ));
+        assert_eq!(policy.standby_period(Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn udp_policy_requires_opt_in() {
+        let rx_age = Some(Duration::from_secs(1));
+        let period = Duration::from_secs(10);
+        let off = KeepalivePolicy::from_config(&policy_test_config(), TransportKind::Udp);
+        assert!(!off.should_suppress(rx_age, period, 0, true));
+        let on_cfg = policy_test_config().with_keepalive_suppress_udp(true);
+        let on = KeepalivePolicy::from_config(&on_cfg, TransportKind::Udp);
+        assert!(on.should_suppress(rx_age, period, 0, true));
+        // UDP never gets standby.
+        assert_eq!(on.standby_period(period), None);
+    }
+
+    #[test]
+    fn standby_period_is_clamped_to_stable() {
+        let cfg = policy_test_config()
+            .with_standby_after(Duration::from_secs(30))
+            .with_standby_ping_interval(Duration::from_secs(5));
+        let policy = KeepalivePolicy::from_config(&cfg, TransportKind::Tcp);
+        assert_eq!(
+            policy.standby_period(Duration::from_secs(10)),
+            Some(Duration::from_secs(10))
+        );
+        let default = KeepalivePolicy::from_config(&policy_test_config(), TransportKind::Tcp);
+        assert_eq!(
+            default.standby_period(Duration::from_secs(10)),
+            Some(Duration::from_secs(15))
+        );
+        let off = policy_test_config().with_standby_ping_interval(Duration::ZERO);
+        assert_eq!(
+            KeepalivePolicy::from_config(&off, TransportKind::Tcp)
+                .standby_period(Duration::from_secs(10)),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_ping_timeout_follows_the_current_period() {
+        let stable = Duration::from_secs(10);
+        let cfg = StreamPumpConfig::new(
+            1,
+            2,
+            TransportKind::Tcp,
+            4096,
+            0,
+            Duration::from_secs(2),
+            stable,
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+            None,
+            CompressionConfig::default(),
+            4,
+        )
+        .with_keepalive_policy(KeepalivePolicy::from_config(
+            &policy_test_config(),
+            TransportKind::Tcp,
+        ));
+        // Before the first pong and while busy: two stable periods, as before
+        // standby existed.
+        assert_eq!(
+            ping_pending_timeout(&cfg, stable, Duration::from_secs(2)),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            ping_pending_timeout(&cfg, stable, stable),
+            Duration::from_secs(20)
+        );
+        // Only a session pinging at the standby period waits two of those.
+        assert_eq!(
+            ping_pending_timeout(&cfg, stable, Duration::from_secs(15)),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn session_activity_idle_for_reports_min_of_rx_and_tx() {
+        let t0 = Instant::now();
+        let activity = SessionActivity::new_at(t0);
+        // Nothing yet: idle for the session age.
+        assert_eq!(
+            activity.idle_for(t0 + Duration::from_secs(7)),
+            Duration::from_secs(7)
+        );
+        assert_eq!(activity.rx_age(t0 + Duration::from_secs(7)), None);
+        activity.note_rx_at(t0 + Duration::from_secs(10));
+        activity.note_tx_at(t0 + Duration::from_secs(20));
+        let now = t0 + Duration::from_secs(25);
+        assert_eq!(activity.idle_for(now), Duration::from_secs(5));
+        assert_eq!(activity.rx_age(now), Some(Duration::from_secs(15)));
+    }
 
     struct KcpRuntimeTestSampler {
         no_progress_closes: u64,

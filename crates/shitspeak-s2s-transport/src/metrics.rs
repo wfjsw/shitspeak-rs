@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
+use crate::route_loss::{LossRing, ROUTE_LOSS_CONFIDENT_SAMPLES, RouteLoss, evaluate};
 use crate::types::NodeIdentifier;
 
 use super::service_level::{
@@ -1747,9 +1748,27 @@ pub struct LossBreakdown {
     data_health_sample_count: u64,
     data_health_failure_count: u64,
     loss_sample_count: u64,
+    route_loss_ppm: u32,
+    route_has_evidence: bool,
 }
 
 impl LossBreakdown {
+    fn with_route(mut self, route: RouteLoss) -> Self {
+        self.route_loss_ppm = route.loss_ppm;
+        self.route_has_evidence = route.has_evidence;
+        self
+    }
+
+    /// Uncapped, noise-robust route loss (Wilson lower bound).
+    pub fn route_loss_ppm(&self) -> u32 {
+        self.route_loss_ppm
+    }
+
+    /// True when at least one route-loss source met its evidence floor.
+    pub fn route_has_evidence(&self) -> bool {
+        self.route_has_evidence
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn from_components(
         transport: TransportKind,
@@ -1794,6 +1813,8 @@ impl LossBreakdown {
             loss_sample_count: probe_sample_count
                 .saturating_add(native_sample_count)
                 .saturating_add(data_health_sample_count),
+            route_loss_ppm: 0,
+            route_has_evidence: false,
         }
     }
 
@@ -1925,6 +1946,22 @@ impl LinkMetrics {
 
     pub fn effective_packet_loss_ppm(&self) -> u32 {
         self.loss.effective_loss_ppm()
+    }
+
+    /// Uncapped route loss; the capped value stays in
+    /// `effective_packet_loss_ppm`.
+    pub fn route_loss_ppm(&self) -> u32 {
+        self.loss.route_loss_ppm()
+    }
+
+    /// Sample count for confidence gating of `route_loss_ppm`. Sparse
+    /// probe-only evidence that met its floor counts as confident.
+    pub fn route_loss_sample_count(&self) -> u64 {
+        if self.loss.route_has_evidence() {
+            self.loss_sample_count().max(ROUTE_LOSS_CONFIDENT_SAMPLES)
+        } else {
+            self.loss_sample_count()
+        }
     }
 
     pub fn probe_loss_ppm(&self) -> u32 {
@@ -2390,6 +2427,9 @@ struct LinkInner {
     native_loss_ewma_ppm: f64,
     native_loss_ewma_samples: u64,
     data_health: LossWindow,
+    route_native: LossRing,
+    route_probe: LossRing,
+    route_data: LossRing,
     unmatched_probe_pongs: u64,
     kcp_runtime: Option<KcpRuntimeMetricsSnapshot>,
 }
@@ -2419,12 +2459,16 @@ impl LinkInner {
             native_loss_ewma_ppm: 0.0,
             native_loss_ewma_samples: 0,
             data_health: LossWindow::new(window),
+            route_native: LossRing::new(Instant::now()),
+            route_probe: LossRing::new(Instant::now()),
+            route_data: LossRing::new(Instant::now()),
             unmatched_probe_pongs: 0,
             kcp_runtime: None,
         }
     }
 
     fn record_probe_loss_sample(&mut self, lost: bool, alpha: f64) {
+        self.route_probe.record(Instant::now(), 1, u64::from(lost));
         if lost {
             self.probe_loss.record_lost();
             self.consecutive_probe_losses = self.consecutive_probe_losses.saturating_add(1);
@@ -2446,6 +2490,8 @@ impl LinkInner {
             return;
         }
         let lost_units = lost_units.min(sent_units);
+        self.route_native
+            .record(Instant::now(), sent_units, lost_units);
         self.native_loss.record_units(sent_units, lost_units);
         update_loss_ewma(
             &mut self.native_loss_ewma_ppm,
@@ -2456,6 +2502,7 @@ impl LinkInner {
     }
 
     fn record_data_health_sample(&mut self, failed: bool) {
+        self.route_data.record(Instant::now(), 1, u64::from(failed));
         if failed {
             self.data_health.record_lost();
         } else {
@@ -2973,7 +3020,14 @@ impl PeerMetrics {
                     data_health_ppm,
                     data_health_samples,
                     data_health_failed,
-                );
+                )
+                .with_route(evaluate(
+                    *t,
+                    &inner.route_native,
+                    &inner.route_probe,
+                    &inner.route_data,
+                    now,
+                ));
                 let window = self.window.min(
                     recv_age
                         .max(sent_age)
@@ -4618,6 +4672,64 @@ mod tests {
         assert_eq!(
             above_floor.effective_loss_ppm(),
             NATIVE_LOSS_EFFECTIVE_CAP_PPM
+        );
+    }
+
+    #[test]
+    fn route_loss_stream_full_native_loss_is_not_capped() {
+        let m = PeerMetrics::new(Duration::from_secs(60), MetricsTuning::default());
+        m.record_native_loss_sample(TransportKind::Tcp, 40, 40);
+        let snap = m.snapshot_per_transport();
+        let tcp = snap.get(&TransportKind::Tcp).unwrap();
+        assert!(
+            tcp.route_loss_ppm() >= 950_000,
+            "route loss {}",
+            tcp.route_loss_ppm()
+        );
+        assert_eq!(tcp.effective_packet_loss_ppm(), 250_000);
+        assert!(tcp.route_loss_sample_count() >= 32);
+    }
+
+    #[test]
+    fn route_loss_small_sample_noise_is_ignored() {
+        let m = PeerMetrics::new(Duration::from_secs(60), MetricsTuning::default());
+        m.record_native_loss_sample(TransportKind::Tcp, 7, 2);
+        let snap = m.snapshot_per_transport();
+        assert_eq!(snap.get(&TransportKind::Tcp).unwrap().route_loss_ppm(), 0);
+
+        m.record_native_loss_sample(TransportKind::Tcp, 40, 0);
+        let snap = m.snapshot_per_transport();
+        let loss = snap.get(&TransportKind::Tcp).unwrap().route_loss_ppm();
+        assert!(loss < 50_000, "route loss {loss}");
+    }
+
+    #[test]
+    fn route_loss_stream_probe_is_half_weighted() {
+        let m = PeerMetrics::new(Duration::from_secs(60), MetricsTuning::default());
+        for _ in 0..10 {
+            m.record_probe_lost(TransportKind::Tcp);
+            m.record_probe_lost(TransportKind::Udp);
+        }
+        let snap = m.snapshot_per_transport();
+        let tcp = snap.get(&TransportKind::Tcp).unwrap().route_loss_ppm();
+        let udp = snap.get(&TransportKind::Udp).unwrap().route_loss_ppm();
+        assert!((400_000..=440_000).contains(&tcp), "tcp route loss {tcp}");
+        assert!(udp >= 850_000, "udp route loss {udp}");
+    }
+
+    #[test]
+    fn route_loss_probe_only_clean_still_counts_as_evidence() {
+        let m = PeerMetrics::new(Duration::from_secs(60), MetricsTuning::default());
+        for _ in 0..8 {
+            m.record_probe_delivered(TransportKind::Tcp);
+        }
+        let snap = m.snapshot_per_transport();
+        let tcp = snap.get(&TransportKind::Tcp).unwrap();
+        assert_eq!(tcp.route_loss_ppm(), 0);
+        assert!(
+            tcp.route_loss_sample_count() >= 32,
+            "samples {}",
+            tcp.route_loss_sample_count()
         );
     }
 

@@ -34,6 +34,7 @@ pub mod identity;
 pub mod identity_guard;
 mod inbound;
 mod lane;
+pub(crate) mod link_metrics;
 pub mod lsdb;
 pub mod membership;
 pub mod messaging;
@@ -529,7 +530,10 @@ pub async fn duplicate_startup_identity_preflight(
         // land. The extension is anchored at the first sighting, so it is a
         // bounded wait rather than an open-ended one.
         if let Some(first) = live.first_sighting_at() {
-            let proof_window = hello_interval
+            // Under Hello v2 a stable peer refreshes at I_stable, not at H, so the
+            // second sighting may need that longer gap. Settle and probing stay on H.
+            let refresh = neighbor::liveness::stable_interval(hello_interval, hello_dead_interval);
+            let proof_window = refresh
                 .saturating_mul(2)
                 .saturating_add(probe_every.saturating_mul(2));
             let needed = tokio::time::Instant::from_std(first) + proof_window;
@@ -931,6 +935,9 @@ impl OverlayNetwork {
             upper_layer_capabilities,
         )
         .await?;
+        distribution::DistributionPlane::register_memory_probe(&inner.distribution);
+        attachments::AttachmentCache::register_memory_probe(&inner.attachments);
+        messaging::ordering::OverlayOrdering::register_memory_probe(inner.ordering());
         let network = Self {
             inner,
             #[cfg(test)]
@@ -949,6 +956,12 @@ impl OverlayNetwork {
         &self,
     ) -> Vec<(NodeIdentifier, neighbor::monitor::PeerClockOffset)> {
         self.inner.neighbor.peer_clock_offsets()
+    }
+
+    /// Test-only view of the neighbor monitor (clock readiness, link mode, snapshots).
+    #[cfg(test)]
+    pub(crate) fn neighbor_monitor(&self) -> &neighbor::monitor::NeighborMonitor {
+        &self.inner.neighbor
     }
 
     /// Local node's `boot_epoch` (microseconds since UNIX epoch, captured

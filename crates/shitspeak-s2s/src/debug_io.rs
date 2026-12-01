@@ -249,6 +249,7 @@ pub fn classify_overlay_body(body: &OverlayBody) -> PacketKind {
     match body {
         OverlayBody::Hello(_) => PacketKind::from_static("overlay.hello"),
         OverlayBody::HelloAck(_) => PacketKind::from_static("overlay.hello_ack"),
+        OverlayBody::HelloConfirm(_) => PacketKind::from_static("overlay.hello_confirm"),
         OverlayBody::LsaFlood(_) => PacketKind::from_static("overlay.lsa_flood"),
         OverlayBody::LsdbSync(_) => PacketKind::from_static("overlay.lsdb_sync_req"),
         OverlayBody::LsdbSyncResp(_) => PacketKind::from_static("overlay.lsdb_sync_resp"),

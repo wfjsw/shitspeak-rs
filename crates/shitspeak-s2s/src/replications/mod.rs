@@ -57,6 +57,7 @@ use crate::overlay::{
     MemberIncarnation, MembershipEvent, OverlayInboundMessage, OverlayNetwork, ServiceInbound,
 };
 use shitspeak_core::NodeIdentifier;
+use shitspeak_core::memory::{self, ComponentMemory};
 use shitspeak_s2s_transport::OriginSignature;
 
 pub use blob::{BlobHandle, BlobReplicable};
@@ -180,7 +181,7 @@ struct ManagerInner {
     strict_capability_registry: Mutex<StrictCapabilityRegistry>,
     owner_topics: Arc<SccMap<String, Arc<dyn ErasedOwnerRuntime>>>,
     blob_topics: Arc<SccMap<String, Arc<dyn ErasedBlobRuntime>>>,
-    _inbox_tx: mpsc::UnboundedSender<InboundFrame>,
+    _inbox_tx: InboxSender,
     shutdown: CancellationToken,
     strict_net: Arc<dyn StrictNet>,
     owner_net: Arc<dyn OwnerNet>,
@@ -351,7 +352,7 @@ impl ReplicationManager {
         let owner_topics: Arc<SccMap<String, Arc<dyn ErasedOwnerRuntime>>> =
             Arc::new(SccMap::new());
         let blob_topics: Arc<SccMap<String, Arc<dyn ErasedBlobRuntime>>> = Arc::new(SccMap::new());
-        let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
+        let (inbox_tx, inbox_rx) = InboxSender::channel();
         let shutdown = CancellationToken::new();
         let cfg = Arc::new(cfg);
 
@@ -385,6 +386,13 @@ impl ReplicationManager {
             strict_topic_resolver: RwLock::new(None),
             blob_topic_resolver: RwLock::new(None),
             cfg,
+        });
+
+        memory::register_owner(&inner, |owner, out| {
+            out.push(ComponentMemory::new(
+                "replication_inbox_depth",
+                owner._inbox_tx.depth(),
+            ));
         });
 
         if legacy_services.strict() {
@@ -1232,11 +1240,65 @@ fn inbound_pipeline_kind(body: &InboundBody) -> ReplicationPipelineKind {
     }
 }
 
+/// Sender half of the unbounded inbound inbox. tokio's unbounded sender has no
+/// `len()`, so every send and receive adjusts a shared depth counter that the
+/// memory probe reads.
+#[derive(Clone)]
+struct InboxSender {
+    tx: mpsc::UnboundedSender<InboundFrame>,
+    depth: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Receiver half; decrements the shared depth for each frame taken.
+struct InboxReceiver {
+    rx: mpsc::UnboundedReceiver<InboundFrame>,
+    depth: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl InboxSender {
+    fn channel() -> (InboxSender, InboxReceiver) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            InboxSender {
+                tx,
+                depth: depth.clone(),
+            },
+            InboxReceiver { rx, depth },
+        )
+    }
+
+    fn send(&self, frame: InboundFrame) -> Result<(), mpsc::error::SendError<InboundFrame>> {
+        use std::sync::atomic::Ordering;
+        // Count before sending so the receiver's decrement cannot run first.
+        self.depth.fetch_add(1, Ordering::Relaxed);
+        let result = self.tx.send(frame);
+        if result.is_err() {
+            self.depth.fetch_sub(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn depth(&self) -> usize {
+        self.depth.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl InboxReceiver {
+    async fn recv(&mut self) -> Option<InboundFrame> {
+        let frame = self.rx.recv().await?;
+        // Every send increments before enqueueing, so this cannot wrap.
+        self.depth
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        Some(frame)
+    }
+}
+
 /// `ServiceInbound` impl that decodes the overlay payload and pushes onto
 /// the manager's central dispatch mpsc. Per the overlay's trait contract,
 /// `handle` returns immediately without awaiting.
 struct InboundHandler {
-    inbox_tx: mpsc::UnboundedSender<InboundFrame>,
+    inbox_tx: InboxSender,
     overlay: OverlayNetwork,
 }
 
@@ -1253,7 +1315,7 @@ impl ServiceInbound for InboundHandler {
 /// via [`ReplicationManager::set_inbound_filter`].
 #[cfg(any(test, feature = "test-support"))]
 struct FilteredInboundHandler {
-    inbox_tx: mpsc::UnboundedSender<InboundFrame>,
+    inbox_tx: InboxSender,
     overlay: OverlayNetwork,
     predicate: Arc<dyn Fn(&InboundFrame) -> bool + Send + Sync>,
 }
@@ -1305,7 +1367,7 @@ impl ReplicationManager {
     }
 }
 
-fn spawn_dispatch_task(mut rx: mpsc::UnboundedReceiver<InboundFrame>, inner: Arc<ManagerInner>) {
+fn spawn_dispatch_task(mut rx: InboxReceiver, inner: Arc<ManagerInner>) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -1496,5 +1558,36 @@ mod inbound_frame_tests {
             )
             .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod memory_probe_tests {
+    use super::*;
+    use crate::replications::proto::StrictBody;
+
+    fn frame() -> InboundFrame {
+        InboundFrame {
+            from: 1,
+            origin_boot_epoch: 1,
+            origin_authenticated: true,
+            topic: "t".to_owned(),
+            body: InboundBody::Strict(StrictBody::ClockTick(Default::default())),
+        }
+    }
+
+    #[tokio::test]
+    async fn inbox_depth_tracks_sends_and_receives() {
+        let (tx, mut rx) = InboxSender::channel();
+        assert_eq!(tx.depth(), 0);
+        for _ in 0..3 {
+            tx.send(frame()).unwrap();
+        }
+        assert_eq!(tx.depth(), 3);
+        rx.recv().await.unwrap();
+        assert_eq!(tx.depth(), 2);
+        let clone = tx.clone();
+        clone.send(frame()).unwrap();
+        assert_eq!(tx.depth(), 3);
     }
 }

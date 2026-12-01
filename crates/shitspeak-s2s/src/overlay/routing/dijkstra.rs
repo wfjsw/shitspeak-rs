@@ -210,11 +210,104 @@ pub(crate) fn compute_on_graph(
     route_table_from_tree(&tree, self_id)
 }
 
+/// Bit of `LinkAdvertised::excluded_levels` for `level`.
+pub(crate) const fn level_bit(level: ServiceLevel) -> u32 {
+    match level {
+        ServiceLevel::Reliable => 1,
+        ServiceLevel::ReliableLowLatency => 2,
+        ServiceLevel::BestEffort => 4,
+    }
+}
+
+/// Loss evidence `(loss_ppm, loss_sample_count)` that `link` presents to the
+/// default metric of `level`; the origin quarantine latch observes this.
+pub(crate) fn level_loss_inputs(
+    link: &LinkAdvertised,
+    level: ServiceLevel,
+    cfg: &OverlayConfig,
+) -> (u32, u64) {
+    let inputs = edge_metric_inputs(link, level, RoutingMetric::default_for_level(level), cfg);
+    (inputs.loss_ppm, inputs.loss_sample_count)
+}
+
+/// Whether the edge is dropped for `level`: the origin latched the level in
+/// `excluded_levels`, or the evidence is confident and at or over the level's
+/// enter threshold.
+fn link_excluded_with_inputs(
+    link: &LinkAdvertised,
+    level: ServiceLevel,
+    inputs: EdgeMetricInputs,
+    cfg: &OverlayConfig,
+) -> bool {
+    link.excluded_levels & level_bit(level) != 0
+        || has_confident_excessive_loss(
+            inputs.loss_ppm,
+            inputs.loss_sample_count,
+            cfg.route_exclusion_loss_ppm(level),
+        )
+}
+
+/// Last-resort edge filter of the degraded table: only the legacy single bar
+/// (`max_route_packet_loss_ppm`). A link whose origin latched any level
+/// advertises loss floored at that bar, which hides its real loss, so its
+/// loss is not checked here.
+fn link_excluded_degraded(
+    link: &LinkAdvertised,
+    inputs: EdgeMetricInputs,
+    cfg: &OverlayConfig,
+) -> bool {
+    link.excluded_levels == 0
+        && has_confident_excessive_loss(
+            inputs.loss_ppm,
+            inputs.loss_sample_count,
+            cfg.max_route_packet_loss_ppm(),
+        )
+}
+
 pub(crate) fn adjacency_for(
     graph: &RoutingGraph,
     level: ServiceLevel,
     metric: RoutingMetric,
     cfg: &OverlayConfig,
+) -> HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>> {
+    adjacency_with_filter(graph, level, metric, cfg, false)
+}
+
+/// Last-resort routes for the destinations `table` (the filtered table of
+/// `level` and `metric`) cannot reach. Only Reliable and ReliableLowLatency
+/// have them: when every path to a destination is excluded at the level, the
+/// routed reliable/replication traffic still flows at degraded cost over the
+/// legacy-cap graph. BestEffort never does, so voice does not silently ride
+/// an excluded link.
+pub(crate) fn degraded_fallback_on_graph(
+    graph: &RoutingGraph,
+    self_id: NodeIdentifier,
+    level: ServiceLevel,
+    metric: RoutingMetric,
+    cfg: &OverlayConfig,
+    table: &HashMap<NodeIdentifier, RouteEntry>,
+) -> HashMap<NodeIdentifier, RouteEntry> {
+    if level == ServiceLevel::BestEffort
+        || graph
+            .active_nodes()
+            .all(|node| node == self_id || table.contains_key(&node))
+    {
+        return HashMap::new();
+    }
+    let adj = adjacency_with_filter(graph, level, metric, cfg, true);
+    let tree = shortest_path_tree_on(graph, self_id, &adj);
+    route_table_from_tree(&tree, self_id)
+        .into_iter()
+        .filter(|(dst, _)| !table.contains_key(dst))
+        .collect()
+}
+
+fn adjacency_with_filter(
+    graph: &RoutingGraph,
+    level: ServiceLevel,
+    metric: RoutingMetric,
+    cfg: &OverlayConfig,
+    degraded: bool,
 ) -> HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>> {
     let mask = match level {
         ServiceLevel::Reliable => cfg.reliable_transports_mask(),
@@ -227,14 +320,12 @@ pub(crate) fn adjacency_for(
         let mut edges = Vec::new();
         for link in links {
             let metric_inputs = edge_metric_inputs(link, level, metric, cfg);
-            if !graph.is_active(link.neighbor)
-                || link.transports_mask & mask == 0
-                || has_confident_excessive_loss(
-                    metric_inputs.loss_ppm,
-                    metric_inputs.loss_sample_count,
-                    cfg.max_route_packet_loss_ppm(),
-                )
-            {
+            let excluded = if degraded {
+                link_excluded_degraded(link, metric_inputs, cfg)
+            } else {
+                link_excluded_with_inputs(link, level, metric_inputs, cfg)
+            };
+            if !graph.is_active(link.neighbor) || link.transports_mask & mask == 0 || excluded {
                 continue;
             }
             let cost = compute_cost(link, metric, cfg, metric_inputs);
@@ -253,7 +344,14 @@ pub(crate) fn shortest_path_tree(
     cfg: &OverlayConfig,
 ) -> ShortestPathTree {
     let adj = adjacency_for(graph, level, metric, cfg);
+    shortest_path_tree_on(graph, self_id, &adj)
+}
 
+fn shortest_path_tree_on(
+    graph: &RoutingGraph,
+    self_id: NodeIdentifier,
+    adj: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+) -> ShortestPathTree {
     // Dijkstra from self_id.
     let mut dist: HashMap<NodeIdentifier, PathCost> = HashMap::new();
     let mut prev: HashMap<NodeIdentifier, NodeIdentifier> = HashMap::new();
@@ -334,13 +432,34 @@ fn edge_metric_inputs(
 ) -> EdgeMetricInputs {
     match metric {
         RoutingMetric::ReliableCost => {
-            if let Some(tcp) = transport_metric(link, TransportKind::Tcp) {
+            // TCP first. It yields to the best viable KCP/QUIC metric only
+            // when TCP is confidently over the Reliable exclusion threshold.
+            let tcp = transport_metric(link, TransportKind::Tcp);
+            if let Some(tcp) = tcp
+                && !has_confident_excessive_loss(
+                    tcp.loss_ppm(),
+                    tcp.loss_sample_count(),
+                    cfg.route_exclusion_loss_ppm(ServiceLevel::Reliable),
+                )
+            {
+                return edge_metric_inputs_from_transport(link, tcp);
+            }
+            if let Some(candidate) = best_viable_reliable_udp_metric(link, metric, cfg) {
+                return edge_metric_inputs_from_transport(link, candidate);
+            }
+            if let Some(tcp) = tcp {
+                // Over the threshold with no viable alternative: it is excluded.
                 return edge_metric_inputs_from_transport(link, tcp);
             }
         }
         RoutingMetric::ReliableLowLatencyCost => {
             if let Some(candidate) = best_viable_reliable_udp_metric(link, metric, cfg) {
                 return edge_metric_inputs_from_transport(link, candidate);
+            }
+            if let Some(tcp) = transport_metric(link, TransportKind::Tcp)
+                && tcp.rtt_us() > 0
+            {
+                return edge_metric_inputs_from_transport(link, tcp);
             }
         }
         RoutingMetric::BestEffortCost | RoutingMetric::ConversationalQuality => {
@@ -352,9 +471,20 @@ fn edge_metric_inputs(
                 // and can hide datagram loss behind reliable streams. Fall back
                 // to the UDP transport metric for legacy advertisers.
                 if link.datagram_loss_sample_count > 0 || link.datagram_loss_ppm > 0 {
+                    // The datagram lane's own RTT/jitter win over the link
+                    // minimum across transports, which hides a collapsed
+                    // lane. Zero means the advertiser predates the field.
                     return EdgeMetricInputs {
-                        rtt_us: link.rtt_us,
-                        jitter_us: link.jitter_us,
+                        rtt_us: if link.datagram_rtt_us > 0 {
+                            link.datagram_rtt_us
+                        } else {
+                            link.rtt_us
+                        },
+                        jitter_us: if link.datagram_jitter_us > 0 {
+                            link.datagram_jitter_us
+                        } else {
+                            link.jitter_us
+                        },
                         loss_ppm: link.datagram_loss_ppm,
                         loss_sample_count: link.datagram_loss_sample_count,
                     };
@@ -613,6 +743,9 @@ mod tests {
                     loss_sample_count,
                     datagram_loss_ppm: 0,
                     datagram_loss_sample_count: 0,
+                    datagram_rtt_us: 0,
+                    datagram_jitter_us: 0,
+                    excluded_levels: 0,
                     transport_metrics: Vec::new(),
                 })
                 .collect(),
@@ -670,6 +803,9 @@ mod tests {
                         loss_sample_count,
                         datagram_loss_ppm: 0,
                         datagram_loss_sample_count: 0,
+                        datagram_rtt_us: 0,
+                        datagram_jitter_us: 0,
+                        excluded_levels: 0,
                         transport_metrics: Vec::new(),
                     },
                 )
@@ -724,6 +860,9 @@ mod tests {
                         loss_sample_count: MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
                         datagram_loss_ppm: 0,
                         datagram_loss_sample_count: 0,
+                        datagram_rtt_us: 0,
+                        datagram_jitter_us: 0,
+                        excluded_levels: 0,
                         transport_metrics: udp
                             .map(|(udp_rtt, udp_jitter, udp_loss, samples)| {
                                 vec![LinkTransportAdvertised::new(
@@ -790,6 +929,9 @@ mod tests {
                             loss_sample_count: MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
                             datagram_loss_ppm,
                             datagram_loss_sample_count: datagram_samples,
+                            datagram_rtt_us: 0,
+                            datagram_jitter_us: 0,
+                            excluded_levels: 0,
                             transport_metrics: vec![LinkTransportAdvertised::new(
                                 TransportKind::Udp,
                                 rtt_us,
@@ -842,6 +984,9 @@ mod tests {
                             loss_sample_count: MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
                             datagram_loss_ppm: 0,
                             datagram_loss_sample_count: 0,
+                            datagram_rtt_us: 0,
+                            datagram_jitter_us: 0,
+                            excluded_levels: 0,
                             transport_metrics,
                         }
                     },
@@ -905,19 +1050,17 @@ mod tests {
         assert_eq!(table[&3].next_hop, 3);
     }
 
-    #[test]
-    fn conversational_metric_avoids_lossy_low_latency_path() {
-        // Default best-effort still picks the lower per-service RTT path
-        // through node 3. Conversational routing prefers the direct path
-        // because the low-RTT transit edges advertise heavy loss.
-        let db = build_db(vec![
+    /// Node 1 reaches node 2 directly (10 ms, clean) or through node 3 over
+    /// two 2 ms edges that advertise `transit_loss_ppm` with confident samples.
+    fn lossy_low_latency_transit_db(transit_loss_ppm: u32) -> LinkStateDb {
+        build_db(vec![
             entry_with_loss_samples(
                 1,
                 100,
                 1,
                 vec![
                     (2, 10_000, 0, 1_000_000, 0),
-                    (3, 2_000, 0, 1_000_000, 250_000),
+                    (3, 2_000, 0, 1_000_000, transit_loss_ppm),
                 ],
                 MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
             ),
@@ -927,7 +1070,7 @@ mod tests {
                 1,
                 vec![
                     (1, 10_000, 0, 1_000_000, 0),
-                    (3, 2_000, 0, 1_000_000, 250_000),
+                    (3, 2_000, 0, 1_000_000, transit_loss_ppm),
                 ],
                 MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
             ),
@@ -936,15 +1079,44 @@ mod tests {
                 100,
                 1,
                 vec![
-                    (1, 2_000, 0, 1_000_000, 250_000),
-                    (2, 2_000, 0, 1_000_000, 250_000),
+                    (1, 2_000, 0, 1_000_000, transit_loss_ppm),
+                    (2, 2_000, 0, 1_000_000, transit_loss_ppm),
                 ],
                 MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
             ),
-        ]);
+        ])
+    }
+
+    #[test]
+    fn conversational_metric_avoids_lossy_low_latency_path() {
+        // 6% loss is below the 10% best-effort exclusion threshold, so the
+        // lossy transit edges stay in the graph. Default best-effort still
+        // picks the lower per-service RTT path through node 3; conversational
+        // routing prefers the direct path because of its loss penalty.
+        let db = lossy_low_latency_transit_db(60_000);
 
         let default = compute(&db, 1, ServiceLevel::BestEffort, &cfg());
         assert_eq!(default[&2].next_hop, 3);
+
+        let conversational = compute_with_metric(
+            &db,
+            1,
+            ServiceLevel::BestEffort,
+            RoutingMetric::ConversationalQuality,
+            &cfg(),
+        );
+        assert_eq!(conversational[&2].next_hop, 2);
+    }
+
+    #[test]
+    fn excluded_lossy_low_latency_path_is_dropped_for_every_metric() {
+        // 25% loss is at or over the best-effort exclusion threshold (10%):
+        // the transit edges are dropped, so every metric routes the direct
+        // path instead of merely de-preferring the lossy one.
+        let db = lossy_low_latency_transit_db(250_000);
+
+        let default = compute(&db, 1, ServiceLevel::BestEffort, &cfg());
+        assert_eq!(default[&2].next_hop, 2);
 
         let conversational = compute_with_metric(
             &db,
@@ -1543,5 +1715,266 @@ mod tests {
         let db = LinkStateDb::new(floor);
         let table = compute(&db, 1, ServiceLevel::Reliable, &cfg());
         assert!(table.is_empty());
+    }
+
+    const ALL_LEVELS: [ServiceLevel; 3] = [
+        ServiceLevel::BestEffort,
+        ServiceLevel::ReliableLowLatency,
+        ServiceLevel::Reliable,
+    ];
+
+    /// A link usable at every service level with no loss evidence.
+    fn plain_link(neighbor: NodeIdentifier, rtt_us: u64) -> LinkAdvertised {
+        LinkAdvertised {
+            neighbor,
+            rtt_us,
+            jitter_us: 0,
+            throughput_bps: 1_000_000,
+            observed_recv_bps: 1_000_000,
+            observed_sent_bps: 1_000_000,
+            throughput_confidence_ppm: 1_000_000,
+            transports_mask: transport_bit(TransportKind::Tcp)
+                | transport_bit(TransportKind::Quic)
+                | transport_bit(TransportKind::Udp),
+            loss_ppm: 0,
+            probe_loss_ppm: 0,
+            native_loss_ppm: 0,
+            data_health_ppm: 0,
+            loss_sample_count: 0,
+            datagram_loss_ppm: 0,
+            datagram_loss_sample_count: 0,
+            datagram_rtt_us: 0,
+            datagram_jitter_us: 0,
+            excluded_levels: 0,
+            transport_metrics: Vec::new(),
+        }
+    }
+
+    fn lossy_link(
+        neighbor: NodeIdentifier,
+        rtt_us: u64,
+        loss_ppm: u32,
+        samples: u64,
+    ) -> LinkAdvertised {
+        LinkAdvertised {
+            loss_ppm,
+            probe_loss_ppm: loss_ppm,
+            loss_sample_count: samples,
+            ..plain_link(neighbor, rtt_us)
+        }
+    }
+
+    fn lsa_with_links(origin: NodeIdentifier, links: Vec<LinkAdvertised>) -> LsaEntry {
+        LsaEntry {
+            links,
+            ..entry_with_loss_samples(origin, 100, 1, Vec::new(), 0)
+        }
+    }
+
+    /// Node 1 has a single (possibly degraded) edge to node 2.
+    fn direct_only_db(direct: LinkAdvertised) -> LinkStateDb {
+        build_db(vec![
+            lsa_with_links(1, vec![direct]),
+            lsa_with_links(2, vec![plain_link(1, 10_000)]),
+        ])
+    }
+
+    fn direct_only_levels_with_route(direct: LinkAdvertised) -> Vec<ServiceLevel> {
+        let db = direct_only_db(direct);
+        ALL_LEVELS
+            .into_iter()
+            .filter(|level| compute(&db, 1, *level, &cfg()).contains_key(&2))
+            .collect()
+    }
+
+    #[test]
+    fn stream_transport_at_old_cap_is_excluded_for_every_level() {
+        let db = build_db(vec![
+            lsa_with_links(
+                1,
+                vec![lossy_link(2, 10_000, 250_000, 32), plain_link(3, 30_000)],
+            ),
+            lsa_with_links(2, vec![plain_link(1, 10_000), plain_link(3, 30_000)]),
+            lsa_with_links(3, vec![plain_link(1, 30_000), plain_link(2, 30_000)]),
+        ]);
+        for level in ALL_LEVELS {
+            let table = compute(&db, 1, level, &cfg());
+            assert_eq!(table[&2].next_hop, 3, "{level:?} must route around");
+        }
+
+        let only_direct = direct_only_db(lossy_link(2, 10_000, 250_000, 32));
+        for level in ALL_LEVELS {
+            let table = compute(&only_direct, 1, level, &cfg());
+            assert!(!table.contains_key(&2), "{level:?} must exclude the edge");
+        }
+
+        // Reliable partition: every path to node 2 is excluded. Reliable and
+        // RLL lookups fall back to the degraded (legacy 500k cap) table so
+        // routed reliable/replication traffic still flows; best-effort does
+        // not, so voice never silently rides the excluded edge.
+        let tables = super::super::RoutingTables::from_graph(
+            &RoutingGraph::from_lsdb(&only_direct),
+            1,
+            &cfg(),
+        );
+        for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
+            assert_eq!(
+                tables.lookup(2, level).map(|route| route.next_hop),
+                Some(2),
+                "{level:?} must keep a degraded route"
+            );
+            assert!(
+                !tables.for_level(level).contains_key(&2),
+                "{level:?} filtered table must still exclude the edge"
+            );
+        }
+        assert_eq!(tables.lookup(2, ServiceLevel::BestEffort), None);
+        assert_eq!(
+            tables.lookup_with_metric(
+                2,
+                ServiceLevel::BestEffort,
+                RoutingMetric::ConversationalQuality
+            ),
+            None
+        );
+
+        // When a filtered path exists it wins; the degraded table is only a
+        // last resort.
+        let tables =
+            super::super::RoutingTables::from_graph(&RoutingGraph::from_lsdb(&db), 1, &cfg());
+        assert_eq!(
+            tables
+                .lookup(2, ServiceLevel::Reliable)
+                .map(|route| route.next_hop),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn degraded_reliable_fallback_keeps_latched_edge_and_respects_legacy_cap() {
+        // The origin latched Reliable and floored the advertised loss at the
+        // legacy 500k bar: the degraded table still uses the edge as the last
+        // resort (the floor hides the real loss).
+        let mut latched = lossy_link(2, 10_000, 500_000, 32);
+        latched.excluded_levels = level_bit(ServiceLevel::Reliable);
+        let db = direct_only_db(latched);
+        let tables =
+            super::super::RoutingTables::from_graph(&RoutingGraph::from_lsdb(&db), 1, &cfg());
+        assert_eq!(
+            tables
+                .lookup(2, ServiceLevel::Reliable)
+                .map(|route| route.next_hop),
+            Some(2)
+        );
+
+        // An unlatched edge at the legacy cap stays unreachable, as before.
+        let db = direct_only_db(lossy_link(2, 10_000, 500_000, 32));
+        let tables =
+            super::super::RoutingTables::from_graph(&RoutingGraph::from_lsdb(&db), 1, &cfg());
+        assert_eq!(tables.lookup(2, ServiceLevel::Reliable), None);
+        assert_eq!(tables.lookup(2, ServiceLevel::ReliableLowLatency), None);
+    }
+
+    #[test]
+    fn small_sample_loss_does_not_exclude() {
+        for (loss, samples) in [(285_714, 7), (1_000_000, 31)] {
+            assert_eq!(
+                direct_only_levels_with_route(lossy_link(2, 10_000, loss, samples)),
+                ALL_LEVELS.to_vec(),
+                "loss {loss} with {samples} samples must stay route eligible"
+            );
+        }
+    }
+
+    #[test]
+    fn per_level_thresholds() {
+        assert_eq!(
+            direct_only_levels_with_route(lossy_link(2, 10_000, 120_000, 32)),
+            vec![ServiceLevel::ReliableLowLatency, ServiceLevel::Reliable]
+        );
+        assert_eq!(
+            direct_only_levels_with_route(lossy_link(2, 10_000, 160_000, 32)),
+            vec![ServiceLevel::Reliable]
+        );
+        assert_eq!(
+            direct_only_levels_with_route(lossy_link(2, 10_000, 250_000, 32)),
+            Vec::<ServiceLevel>::new()
+        );
+    }
+
+    #[test]
+    fn origin_exclusion_bit_excludes_below_threshold() {
+        let mut best_effort_bit = plain_link(2, 10_000);
+        best_effort_bit.excluded_levels = level_bit(ServiceLevel::BestEffort);
+        assert_eq!(
+            direct_only_levels_with_route(best_effort_bit),
+            vec![ServiceLevel::ReliableLowLatency, ServiceLevel::Reliable]
+        );
+
+        let mut reliable_bit = plain_link(2, 10_000);
+        reliable_bit.excluded_levels = level_bit(ServiceLevel::Reliable);
+        assert_eq!(
+            direct_only_levels_with_route(reliable_bit),
+            vec![ServiceLevel::BestEffort, ServiceLevel::ReliableLowLatency]
+        );
+    }
+
+    #[test]
+    fn reliable_prefers_viable_quic_when_tcp_is_over_threshold() {
+        let mut direct = plain_link(2, 5_000);
+        direct.loss_sample_count = 32;
+        direct.transport_metrics = vec![
+            LinkTransportAdvertised::new(TransportKind::Tcp, 5_000, 0, 300_000, 32),
+            LinkTransportAdvertised::new(TransportKind::Quic, 7_000, 0, 0, 32),
+        ];
+        let db = direct_only_db(direct);
+        let table = compute_with_metric(
+            &db,
+            1,
+            ServiceLevel::Reliable,
+            RoutingMetric::ReliableCost,
+            &cfg(),
+        );
+        assert_eq!(table[&2].next_hop, 2, "edge must not be excluded");
+        assert_eq!(
+            table[&2].latency_us, 7_000,
+            "cost must reflect the QUIC rtt"
+        );
+    }
+
+    #[test]
+    fn datagram_rtt_overrides_min_rtt_for_best_effort() {
+        let datagram_link = |datagram_rtt_us: u64| LinkAdvertised {
+            datagram_loss_sample_count: 40,
+            datagram_rtt_us,
+            ..plain_link(2, 20_000)
+        };
+        let build = |datagram_rtt_us: u64| {
+            build_db(vec![
+                lsa_with_links(
+                    1,
+                    vec![datagram_link(datagram_rtt_us), plain_link(3, 50_000)],
+                ),
+                lsa_with_links(2, vec![plain_link(1, 20_000), plain_link(3, 50_000)]),
+                lsa_with_links(3, vec![plain_link(1, 50_000), plain_link(2, 50_000)]),
+            ])
+        };
+
+        let table = compute(&build(2_000_000), 1, ServiceLevel::BestEffort, &cfg());
+        assert_eq!(
+            table[&2].next_hop, 3,
+            "collapsed datagram lane rtt must reroute"
+        );
+
+        let table = compute(&build(0), 1, ServiceLevel::BestEffort, &cfg());
+        assert_eq!(table[&2].next_hop, 2, "old advertiser keeps the link rtt");
+    }
+
+    #[test]
+    fn route_loss_confident_samples_constant_matches_transport() {
+        assert_eq!(
+            MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
+            shitspeak_s2s_transport::ROUTE_LOSS_CONFIDENT_SAMPLES
+        );
     }
 }

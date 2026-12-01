@@ -37,7 +37,8 @@ use super::lsdb::{
 };
 use super::membership::{MembershipTable, spawn_diff_watcher};
 use super::messaging::{ServiceRegistry, ordering::OverlayOrdering};
-use super::neighbor::hello::{HelloContext, spawn_hello_task, spawn_link_up_watcher};
+use super::neighbor::hello::{HelloContext, spawn_hello_task};
+use super::neighbor::link_up_sync::spawn_link_up_sync_watcher;
 use super::neighbor::monitor::NeighborMonitor;
 use super::routing::{RoutingHandle, new_handle as new_routing_handle, spawn_recomputer};
 
@@ -800,7 +801,7 @@ impl OverlayInner {
         }
 
         spawn_hello_task(self.hello.clone());
-        spawn_link_up_watcher(self.hello.clone(), self.neighbor.subscribe_link_up());
+        spawn_link_up_sync_watcher(self.hello.clone(), self.neighbor.subscribe_link_up());
         spawn_local_boot_epoch_durability_monitor(
             self.cfg.persistence_dir().cloned(),
             self.self_id,

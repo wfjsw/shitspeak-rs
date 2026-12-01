@@ -1244,3 +1244,469 @@ async fn wait_for_one_way_tcp_passive_metrics(
     .await
     .expect("one-way TCP passive throughput metrics did not converge")
 }
+
+// ---------------------------------------------------------------------------
+// Quiet-traffic tests: dual-session dedupe and keepalive suppression.
+// ---------------------------------------------------------------------------
+
+/// Stream-transport config for the dedupe / keepalive tests. The listener is
+/// TCP for `Tcp` and UDP-based for `Kcp` / `Quic`.
+fn stream_cfg(pki: &Pki, node_idx: usize, kind: TransportKind, port: u16) -> TransportConfig {
+    let (cert, key) = &pki.nodes[node_idx];
+    let base = TransportConfig::new(pki.ca_path.clone(), cert.clone(), key.clone())
+        .with_reconnect_check_interval(Duration::from_millis(50))
+        .with_backoff_initial(Duration::from_millis(20))
+        .with_backoff_cap(Duration::from_millis(500))
+        .with_ping_interval(Duration::from_millis(300))
+        .with_quic_session_setup_timeout(Duration::from_secs(2))
+        .with_redundant_session_close_grace(Duration::from_millis(200));
+    match kind {
+        TransportKind::Tcp => base.with_tcp_listen(loopback(port)),
+        TransportKind::Kcp => base.with_kcp_listen(loopback(port)),
+        TransportKind::Quic => base.with_quic_listen(loopback(port)),
+        TransportKind::Udp => panic!("stream_cfg is for stream transports"),
+    }
+}
+
+async fn stream_port(kind: TransportKind) -> u16 {
+    match kind {
+        TransportKind::Tcp => pick_free_port().await,
+        _ => pick_free_udp_port().await,
+    }
+}
+
+fn stream_level(kind: TransportKind) -> ServiceLevel {
+    match kind {
+        TransportKind::Tcp => ServiceLevel::Reliable,
+        _ => ServiceLevel::ReliableLowLatency,
+    }
+}
+
+/// Session counters that show which side dialled and whether the election ran.
+fn dedupe_counters(kind: TransportKind) -> (u64, u64, u64) {
+    let snapshot = crate::session_metrics_snapshot();
+    let transport = dedupe_transport_name(kind);
+    let dials_to = |node: u16| {
+        snapshot
+            .dial_attempts_by_peer()
+            .iter()
+            .filter(|row| row.peer() == Some(node) && row.transport() == transport)
+            .map(|row| row.count())
+            .sum::<u64>()
+    };
+    (
+        dials_to(152),
+        dials_to(151),
+        snapshot.redundant_sessions_closed_count(kind),
+    )
+}
+
+fn dedupe_transport_name(kind: TransportKind) -> &'static str {
+    match kind {
+        TransportKind::Tcp => "tcp",
+        TransportKind::Kcp => "kcp",
+        TransportKind::Quic => "quic",
+        TransportKind::Udp => "udp",
+    }
+}
+
+async fn dedupe_pair_converges_to_one_session(kind: TransportKind) {
+    let _guard = s2s_network_test_guard().await;
+    install_provider_once();
+    let pki = mint_pki(&[151, 152]);
+    let port_a = stream_port(kind).await;
+    let port_b = stream_port(kind).await;
+    let cfg_a = stream_cfg(&pki, 0, kind, port_a).with_dedupe_redundant_sessions(true);
+    let cfg_b = stream_cfg(&pki, 1, kind, port_b).with_dedupe_redundant_sessions(true);
+    let (_, _, closed_before) = dedupe_counters(kind);
+
+    let (mgr_a, mut inbound_a) = ConnectionManager::start(cfg_a).await.unwrap();
+    let (mgr_b, mut inbound_b) = ConnectionManager::start(cfg_b).await.unwrap();
+    mgr_a
+        .add_address(152, PeerAddress::new(loopback(port_b), kind))
+        .await;
+    mgr_b
+        .add_address(151, PeerAddress::new(loopback(port_a), kind))
+        .await;
+    wait_for_link(&mgr_a, 152, kind).await;
+    wait_for_link(&mgr_b, 151, kind).await;
+
+    // Converged means one session each AND the election has run. Both sides
+    // dial at once, so a single session can be observed while the second
+    // handshake is still in flight; that transient is not convergence.
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let (a, b) = (
+            mgr_a.live_session_count(152, kind),
+            mgr_b.live_session_count(151, kind),
+        );
+        let counters = dedupe_counters(kind);
+        if a == 1 && b == 1 && counters.2 > closed_before {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{kind:?} pair did not converge to one session each after an election: a={a} b={b}; \
+             (dials a->b, dials b->a, redundant closed) {counters:?}, closed before {closed_before}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let converged = dedupe_counters(kind);
+
+    // The pair must stay converged: no redial storm and no flapping.
+    let hold_until = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < hold_until {
+        let (a, b) = (
+            mgr_a.live_session_count(152, kind),
+            mgr_b.live_session_count(151, kind),
+        );
+        assert_eq!(
+            (a, b),
+            (1, 1),
+            "{kind:?} pair left the converged state; (dials a->b, dials b->a, redundant closed) \
+             at convergence {converged:?}, now {:?}",
+            dedupe_counters(kind)
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (_, _, closed_after) = dedupe_counters(kind);
+    assert!(
+        closed_after > closed_before,
+        "{kind:?} election never closed a redundant session ({closed_before} -> {closed_after})"
+    );
+
+    let level = stream_level(kind);
+    mgr_a
+        .send(
+            152,
+            level,
+            None,
+            MessageClass::Regular,
+            Bytes::from_static(b"dedupe-a"),
+        )
+        .await
+        .unwrap();
+    mgr_b
+        .send(
+            151,
+            level,
+            None,
+            MessageClass::Regular,
+            Bytes::from_static(b"dedupe-b"),
+        )
+        .await
+        .unwrap();
+    let recv_b = timeout(Duration::from_secs(3), inbound_b.regular().recv())
+        .await
+        .expect("a->b recv timeout after dedupe")
+        .expect("a->b channel closed");
+    let recv_a = timeout(Duration::from_secs(3), inbound_a.regular().recv())
+        .await
+        .expect("b->a recv timeout after dedupe")
+        .expect("b->a channel closed");
+    assert_eq!(recv_b.payload().as_ref(), b"dedupe-a");
+    assert_eq!(recv_a.payload().as_ref(), b"dedupe-b");
+
+    mgr_a.shutdown().await;
+    mgr_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn tcp_pair_converges_to_one_session_per_transport() {
+    dedupe_pair_converges_to_one_session(TransportKind::Tcp).await;
+}
+
+#[tokio::test]
+async fn kcp_pair_converges_to_one_session_per_transport() {
+    dedupe_pair_converges_to_one_session(TransportKind::Kcp).await;
+}
+
+#[tokio::test]
+async fn quic_pair_converges_to_one_session_per_transport() {
+    dedupe_pair_converges_to_one_session(TransportKind::Quic).await;
+}
+
+/// Dedupe is opt-in: a peer on an older build does not dedupe, so a default
+/// node must keep both opposite-direction sessions and never run the election.
+#[tokio::test]
+async fn default_config_keeps_both_sessions_without_election() {
+    let _guard = s2s_network_test_guard().await;
+    install_provider_once();
+    let kind = TransportKind::Tcp;
+    let pki = mint_pki(&[161, 162]);
+    let port_a = stream_port(kind).await;
+    let port_b = stream_port(kind).await;
+
+    let (mgr_a, _inbound_a) = ConnectionManager::start(stream_cfg(&pki, 0, kind, port_a))
+        .await
+        .unwrap();
+    let (mgr_b, _inbound_b) = ConnectionManager::start(stream_cfg(&pki, 1, kind, port_b))
+        .await
+        .unwrap();
+    mgr_a
+        .add_address(162, PeerAddress::new(loopback(port_b), kind))
+        .await;
+    mgr_b
+        .add_address(161, PeerAddress::new(loopback(port_a), kind))
+        .await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let (a, b) = (
+            mgr_a.live_session_count(162, kind),
+            mgr_b.live_session_count(161, kind),
+        );
+        if a == 2 && b == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "default pair did not keep both sessions: a={a} b={b}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Several election grace periods (200 ms here) pass without a close.
+    let hold_until = std::time::Instant::now() + Duration::from_millis(1000);
+    while std::time::Instant::now() < hold_until {
+        assert_eq!(
+            (
+                mgr_a.live_session_count(162, kind),
+                mgr_b.live_session_count(161, kind)
+            ),
+            (2, 2),
+            "default config closed a session"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // The global redundant-close counter is not asserted here: unit tests in
+    // this process call the election directly. The per-pair counts above are
+    // the proof: an election would have closed one session on each end.
+
+    mgr_a.shutdown().await;
+    mgr_b.shutdown().await;
+}
+
+/// One-way dialled pair (A dials B), configs adjusted by `tune`.
+async fn one_way_pair(
+    kind: TransportKind,
+    ids: [u16; 2],
+    tune: impl Fn(TransportConfig) -> TransportConfig,
+) -> (ConnectionManager, Inbound, ConnectionManager, Inbound) {
+    install_provider_once();
+    let pki = mint_pki(&ids);
+    let port_a = stream_port(kind).await;
+    let port_b = stream_port(kind).await;
+    let cfg_a = tune(stream_cfg(&pki, 0, kind, port_a));
+    let cfg_b = tune(stream_cfg(&pki, 1, kind, port_b));
+    let (mgr_a, inbound_a) = ConnectionManager::start(cfg_a).await.unwrap();
+    let (mgr_b, inbound_b) = ConnectionManager::start(cfg_b).await.unwrap();
+    mgr_a
+        .add_address(ids[1], PeerAddress::new(loopback(port_b), kind))
+        .await;
+    wait_for_link(&mgr_a, ids[1], kind).await;
+    wait_for_link(&mgr_b, ids[0], kind).await;
+    (mgr_a, inbound_a, mgr_b, inbound_b)
+}
+
+fn fast_ping(cfg: TransportConfig) -> TransportConfig {
+    cfg.with_ping_interval(Duration::from_millis(100))
+        .with_idle_ping_interval(Duration::from_millis(100))
+}
+
+#[tokio::test]
+async fn busy_tcp_session_suppresses_pings() {
+    use crate::{KeepaliveResult, session_metrics_snapshot};
+    let _guard = s2s_network_test_guard().await;
+    let (mgr_a, mut inbound_a, mgr_b, mut inbound_b) =
+        one_way_pair(TransportKind::Tcp, [153, 154], fast_ping).await;
+    tokio::spawn(async move { while inbound_a.regular().recv().await.is_some() {} });
+    tokio::spawn(async move { while inbound_b.regular().recv().await.is_some() {} });
+    // Let the first pongs arm the stable cadence before measuring.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let before = session_metrics_snapshot();
+    for _ in 0..100 {
+        mgr_a
+            .send(
+                154,
+                ServiceLevel::Reliable,
+                None,
+                MessageClass::Regular,
+                Bytes::from_static(b"busy-a"),
+            )
+            .await
+            .unwrap();
+        mgr_b
+            .send(
+                153,
+                ServiceLevel::Reliable,
+                None,
+                MessageClass::Regular,
+                Bytes::from_static(b"busy-b"),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = session_metrics_snapshot();
+    let suppressed = after.keepalive_count(TransportKind::Tcp, KeepaliveResult::SuppressedActive)
+        - before.keepalive_count(TransportKind::Tcp, KeepaliveResult::SuppressedActive);
+    let sent = after.keepalive_count(TransportKind::Tcp, KeepaliveResult::Sent)
+        - before.keepalive_count(TransportKind::Tcp, KeepaliveResult::Sent);
+    assert!(
+        suppressed >= 3,
+        "busy session should suppress pings: suppressed={suppressed} sent={sent}"
+    );
+    assert!(sent >= 1, "busy session must still ping: sent={sent}");
+
+    mgr_a.shutdown().await;
+    mgr_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_tcp_session_keeps_pinging() {
+    use crate::{KeepaliveResult, session_metrics_snapshot};
+    let _guard = s2s_network_test_guard().await;
+    let (mgr_a, _inbound_a, mgr_b, _inbound_b) =
+        one_way_pair(TransportKind::Tcp, [155, 156], fast_ping).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let before = session_metrics_snapshot();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = session_metrics_snapshot();
+    let suppressed = after.keepalive_count(TransportKind::Tcp, KeepaliveResult::SuppressedActive)
+        - before.keepalive_count(TransportKind::Tcp, KeepaliveResult::SuppressedActive);
+    let sent = after.keepalive_count(TransportKind::Tcp, KeepaliveResult::Sent)
+        - before.keepalive_count(TransportKind::Tcp, KeepaliveResult::Sent);
+    assert_eq!(suppressed, 0, "an idle session must not suppress pings");
+    assert!(sent >= 2, "idle session keeps pinging: sent={sent}");
+
+    mgr_a.shutdown().await;
+    mgr_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn standby_tcp_session_slows_pings() {
+    use crate::{KeepaliveResult, session_metrics_snapshot};
+    let _guard = s2s_network_test_guard().await;
+    let (mgr_a, _inbound_a, mgr_b, _inbound_b) =
+        one_way_pair(TransportKind::Tcp, [157, 158], |cfg| {
+            fast_ping(cfg)
+                .with_standby_after(Duration::from_millis(300))
+                .with_standby_ping_interval(Duration::from_millis(400))
+        })
+        .await;
+
+    let before = session_metrics_snapshot();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = session_metrics_snapshot();
+    let standby = after.keepalive_count(TransportKind::Tcp, KeepaliveResult::SentStandby)
+        - before.keepalive_count(TransportKind::Tcp, KeepaliveResult::SentStandby);
+    let sent = after.keepalive_count(TransportKind::Tcp, KeepaliveResult::Sent)
+        - before.keepalive_count(TransportKind::Tcp, KeepaliveResult::Sent);
+    assert!(standby >= 1, "idle session never entered standby");
+    // Both ends pinging every 100 ms would send about 60 pings in 3 s.
+    assert!(
+        standby + sent < 45,
+        "standby did not slow pings: sent={sent} standby={standby}"
+    );
+
+    mgr_a.shutdown().await;
+    mgr_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn kcp_session_survives_standby_pinging() {
+    let _guard = s2s_network_test_guard().await;
+    let (mgr_a, _inbound_a, mgr_b, mut inbound_b) =
+        one_way_pair(TransportKind::Kcp, [159, 160], |cfg| {
+            cfg.with_idle_ping_interval(Duration::from_millis(300))
+                .with_standby_after(Duration::from_millis(300))
+                .with_standby_ping_interval(Duration::from_millis(400))
+        })
+        .await;
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(mgr_a.has_live_transport_kind(160, TransportKind::Kcp));
+    assert!(mgr_b.has_live_transport_kind(159, TransportKind::Kcp));
+    mgr_a
+        .send(
+            160,
+            ServiceLevel::ReliableLowLatency,
+            None,
+            MessageClass::Regular,
+            Bytes::from_static(b"after-standby"),
+        )
+        .await
+        .unwrap();
+    let received = timeout(Duration::from_secs(3), inbound_b.regular().recv())
+        .await
+        .expect("kcp recv after standby timed out")
+        .expect("channel closed");
+    assert_eq!(received.payload().as_ref(), b"after-standby");
+
+    mgr_a.shutdown().await;
+    mgr_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_dial_is_counted_per_transport() {
+    use crate::{HandshakeDirection, session_metrics_snapshot};
+    let _guard = s2s_network_test_guard().await;
+    install_provider_once();
+    let pki = mint_pki(&[161, 162]);
+    let port_a = pick_free_port().await;
+    // Nothing listens here, so the dial is refused.
+    let closed_port = pick_free_port().await;
+    let (mgr_a, _inbound_a) = ConnectionManager::start(config_for(&pki, 0, loopback(port_a)))
+        .await
+        .unwrap();
+
+    let before = session_metrics_snapshot();
+    mgr_a
+        .add_address(
+            162,
+            PeerAddress::new(loopback(closed_port), TransportKind::Tcp),
+        )
+        .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let after = session_metrics_snapshot();
+        let failures = after.dial_result_count(TransportKind::Tcp, false)
+            - before.dial_result_count(TransportKind::Tcp, false);
+        let attempts = after.dial_attempts_count(TransportKind::Tcp)
+            - before.dial_attempts_count(TransportKind::Tcp);
+        if failures >= 1 && attempts >= 1 {
+            let outbound = after.handshake_failure_count(
+                TransportKind::Tcp,
+                HandshakeDirection::Outbound,
+                crate::HandshakeFailureReason::Other,
+            ) + after.handshake_failure_count(
+                TransportKind::Tcp,
+                HandshakeDirection::Outbound,
+                crate::HandshakeFailureReason::Reset,
+            );
+            assert!(
+                outbound
+                    > before.handshake_failure_count(
+                        TransportKind::Tcp,
+                        HandshakeDirection::Outbound,
+                        crate::HandshakeFailureReason::Other,
+                    ) + before.handshake_failure_count(
+                        TransportKind::Tcp,
+                        HandshakeDirection::Outbound,
+                        crate::HandshakeFailureReason::Reset,
+                    ),
+                "a refused dial must be counted as an outbound handshake failure"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "failed dial was never counted: failures={failures} attempts={attempts}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    mgr_a.shutdown().await;
+}

@@ -258,6 +258,26 @@ ping_interval_secs = 2
 idle_ping_interval_secs = 10
 # How often stream transports sample native loss counters; zero disables it.
 native_stats_interval_secs = 10
+# When two sessions of the same stream transport (TCP/KCP/QUIC) to one peer
+# exist in opposite directions, close the redundant one after the grace delay.
+# QUIC closes it with application close code 0x104 (redundant session closed).
+# Off by default. The election is local and not negotiated with the peer, so
+# enable it only once every peer runs a build with dedupe; against an older
+# peer it closes that peer's dialled session and the peer redials every
+# backoff, dropping data queued on it. (Capability negotiation is future work.)
+dedupe_redundant_sessions = false
+redundant_session_close_grace_ms = 2000
+# A busy TCP/KCP session may skip this many keepalive pings in a row (0 = never
+# skip); keepalive_suppress_udp applies the same suppression to UDP sessions.
+keepalive_max_consecutive_suppressed = 1
+keepalive_suppress_udp = false
+# After standby_after_secs without activity a TCP/KCP session pings every
+# standby_ping_interval_secs instead (0 on either disables standby). The
+# interval is capped at 30 s, a third of the 90 s KCP idle-session expiry.
+standby_after_secs = 30
+standby_ping_interval_secs = 15
+# Stop UDP MTU probing after this many consecutive lost probes (0 = never).
+udp_mtu_probe_max_consecutive_losses = 3
 # Maximum write deadline for TCP/QUIC streams. KCP uses its native
 # no-progress watchdog unless `no_progress_close_ms` is zero.
 stream_write_timeout_ms = 1000
@@ -440,13 +460,21 @@ repair_jitter_start_ms = 40
 # when recoverable scheduler/network pauses cause direct-link churn.
 hello_interval_ms = 1000
 hello_dead_interval_ms = 4000
+# Hello v2 (adaptive per-link cadence, suppressed redundant Hellos). false is
+# the rollback knob: wire-identical to the old Hello. Canary on HK first.
+hello_v2_enabled = true
 # Maximum age of an LSA before it expires.
 lsa_max_age_ms = 120000
 # Max LSAs per `LsdbSyncResp` frame. Larger = fewer round trips on a
 # big diff but bigger response packets.
 lsdb_sync_max_response_lsas = 2048
+# Base damping window for link-up LSDB syncs. A link-up sends a digest request
+# (not a full pull+push); further link-ups on the same peer inside the window
+# are deferred/coalesced. The window doubles per flap up to a 30 s cap, and the
+# flap count resets after 6x this value of quiet.
+lsdb_link_up_sync_damp_ms = 5000
 # Milliseconds to coalesce LSA floods before sending.
-lsa_flood_pacing_interval_ms = 1000
+lsa_flood_pacing_interval_ms = 200
 # Max LSAs per paced `LsaFlood` frame.
 lsa_flood_max_batch_lsas = 4096
 # Suppress unchanged periodic refresh LSAs until the unchanged interval.
@@ -457,6 +485,22 @@ routing_dynamic_spf_enabled = true
 # Minimum interval and loss-change threshold for cost-only SPF reruns.
 cost_rerun_min_interval_ms = 5000
 cost_rerun_loss_ppm = 100000
+# Route-loss ppm at or above which a confidently measured (>= 32 samples) link
+# is excluded per service level. Capped by the legacy 500000 ceiling. Set all
+# three to 500000 to restore the old single bar.
+route_exclusion_loss_ppm_best_effort = 100000
+route_exclusion_loss_ppm_rll = 150000
+route_exclusion_loss_ppm_reliable = 250000
+# Origin quarantine latch: exit threshold as a percent of the enter threshold,
+# confirm window before latching, base/max hold (doubles per flap), and the
+# window within which a re-entry counts as a flap.
+route_exclusion_exit_ratio_pct = 50
+route_exclusion_confirm_ms = 1000
+route_quarantine_hold_ms = 5000
+route_quarantine_hold_max_ms = 120000
+route_quarantine_flap_window_ms = 60000
+# Minimum spacing between urgent (exclusion / recovery / full-dup) LSA emits.
+lsa_urgent_min_interval_ms = 1000
 # Whether this node may be used as a transit router for other nodes' S2S
 # overlay data. Local delivery and locally originated messages still work.
 route_transit_messages = true

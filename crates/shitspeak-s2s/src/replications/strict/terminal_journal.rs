@@ -18,6 +18,7 @@ use aws_lc_rs::{
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use shitspeak_core::memory::ComponentMemory;
 use thiserror::Error;
 
 use super::terminal_journal_sqlite::{
@@ -1322,6 +1323,21 @@ impl TerminalJournal {
             repository_image_install_freshness: 0,
             retired_origins: BTreeMap::new(),
         }
+    }
+
+    /// Report the in-memory record map and sparse-Merkle node map sizes.
+    pub(crate) fn memory_report(&self, scope: &str, out: &mut Vec<ComponentMemory>) {
+        out.push(
+            ComponentMemory::new("strict_terminal_journal_records", self.records.len())
+                .with_scope(scope),
+        );
+        out.push(
+            ComponentMemory::new(
+                "strict_terminal_journal_merkle_nodes",
+                self.terminal_set_commitment.nodes.len(),
+            )
+            .with_scope(scope),
+        );
     }
 
     /// Whether updates are synchronously persisted to disk.
@@ -3728,6 +3744,27 @@ mod tests {
             }
         });
         assert_eq!(allocations, 0);
+    }
+
+    #[test]
+    fn memory_report_counts_records_and_merkle_nodes() {
+        let mut journal = super::TerminalJournal::in_memory("channels".to_owned());
+        let mut out = Vec::new();
+        journal.memory_report("channels", &mut out);
+        assert_eq!(out[0].items(), 0);
+        assert_eq!(out[1].items(), 0);
+        for i in 1..=3u64 {
+            journal
+                .upsert_commit_decision((1, i), i, 1, vec![1])
+                .unwrap();
+        }
+        let mut out = Vec::new();
+        journal.memory_report("channels", &mut out);
+        assert_eq!(out[0].component(), "strict_terminal_journal_records");
+        assert_eq!(out[0].scope(), Some("channels"));
+        assert_eq!(out[0].items(), 3);
+        assert_eq!(out[1].component(), "strict_terminal_journal_merkle_nodes");
+        assert!(out[1].items() > 0);
     }
 
     use super::{

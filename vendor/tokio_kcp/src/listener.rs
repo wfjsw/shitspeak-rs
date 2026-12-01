@@ -1,7 +1,10 @@
 use std::{
     io::{self, ErrorKind},
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -28,6 +31,8 @@ pub struct KcpListener {
     udp: SharedUdpIo,
     accept_rx: mpsc::Receiver<(KcpStream, SocketAddr)>,
     task_watcher: JoinHandle<()>,
+    /// Live session count, published by the listener task after every change.
+    session_count: Arc<AtomicUsize>,
 }
 
 impl Drop for KcpListener {
@@ -54,6 +59,8 @@ impl KcpListener {
         let server_udp = udp.clone();
 
         let (accept_tx, accept_rx) = mpsc::channel(1024 /* backlogs */);
+        let session_count = Arc::new(AtomicUsize::new(0));
+        let published_count = session_count.clone();
         let task_watcher = tokio::spawn(async move {
             let (close_tx, mut close_rx) = mpsc::channel(64);
 
@@ -64,6 +71,7 @@ impl KcpListener {
                     peer_addr = close_rx.recv() => {
                         let peer_addr = peer_addr.expect("close_tx closed unexpectedly");
                         sessions.close_peer(peer_addr);
+                        published_count.store(sessions.session_count(), Ordering::Relaxed);
                         trace!("session peer_addr: {} removed", peer_addr);
                     }
 
@@ -124,6 +132,7 @@ impl KcpListener {
                                 let session = match sessions.get_or_create(&config, conv, sn, &udp, peer_addr, &close_tx).await {
                                     Ok((s, created)) => {
                                         if created {
+                                            published_count.store(sessions.session_count(), Ordering::Relaxed);
                                             // Created a new session, constructed a new accepted client
                                             let stream = KcpStream::with_session(s.clone());
                                             if  accept_tx.try_send((stream, peer_addr)).is_err() {
@@ -131,6 +140,7 @@ impl KcpListener {
 
                                                 // remove it from session
                                                 sessions.close_peer(peer_addr);
+                                                published_count.store(sessions.session_count(), Ordering::Relaxed);
                                                 continue;
                                             }
                                         } else {
@@ -176,7 +186,14 @@ impl KcpListener {
             udp: server_udp,
             accept_rx,
             task_watcher,
+            session_count,
         })
+    }
+
+    /// A weak handle to the live session count. It stops upgrading once the
+    /// listener is dropped, so a holder never keeps the listener's state alive.
+    pub fn session_count_handle(&self) -> Weak<AtomicUsize> {
+        Arc::downgrade(&self.session_count)
     }
 
     /// Accept a new connected `KcpStream`
@@ -302,6 +319,42 @@ mod test {
 
         let second = timeout(Duration::from_millis(100), listener.accept()).await;
         assert!(second.is_err(), "second session must be dropped at the cap");
+    }
+
+    #[tokio::test]
+    async fn listener_publishes_live_session_count() {
+        use std::sync::atomic::Ordering;
+
+        let config = KcpConfig::default().with_max_sessions(8).with_max_sessions_per_ip(8);
+        let count = {
+            let mut listener = KcpListener::bind(config, "127.0.0.1:0").await.unwrap();
+            let server_addr = listener.local_addr().unwrap();
+            let count = listener.session_count_handle();
+            assert_eq!(count.upgrade().unwrap().load(Ordering::Relaxed), 0);
+
+            send_open_packet(server_addr, 5).await.unwrap();
+            send_open_packet(server_addr, 6).await.unwrap();
+            for _ in 0..2 {
+                timeout(Duration::from_secs(1), listener.accept())
+                    .await
+                    .expect("session should be accepted")
+                    .expect("accept should succeed");
+            }
+            // The task publishes the count before it hands the stream to accept().
+            assert_eq!(count.upgrade().unwrap().load(Ordering::Relaxed), 2);
+            count
+        };
+
+        // The listener went out of scope with the block above. Dropping it only
+        // aborts the task; the task releases its clone once the runtime polls
+        // the cancellation, so wait for that instead of asserting immediately.
+        timeout(Duration::from_secs(1), async {
+            while count.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the handle must not outlive the listener");
     }
 
     #[tokio::test]

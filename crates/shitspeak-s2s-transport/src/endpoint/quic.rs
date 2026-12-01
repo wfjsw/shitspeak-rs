@@ -37,13 +37,16 @@ use super::super::metrics::{
 };
 use super::super::native_stats;
 use super::super::service_level::{DeliveryPath, MessageClass, ServiceLevel, TransportKind};
+use super::super::session_metrics::HandshakeFailureReason;
 use super::super::stream_io::{
-    StreamLanePolicy, StreamPumpConfig, spawn_stream_lane_pump, stream_handoff_lane_bytes,
+    KeepalivePolicy, StreamLanePolicy, StreamPumpConfig, spawn_stream_lane_pump,
+    stream_handoff_lane_bytes,
 };
 use super::{
     Endpoint, classify_dialed_self_loop, inbound_identity_conflict, install_stream_session,
     mux::{DISCRIMINATOR_LEN, PrefixedUdpSocket, UdpMuxSet},
-    quic_self_loop_exporter, reject_accepted_self_loop, reject_duplicate_identity_quic,
+    quic_self_loop_exporter, record_inbound_handshake_failure, reject_accepted_self_loop,
+    reject_duplicate_identity_quic, schedule_redundant_session_check,
 };
 
 pub(crate) const QUIC_ALPN_V1: &[u8] = b"s2s/1";
@@ -62,6 +65,8 @@ pub(crate) const QUIC_CLOSE_LOCAL_SHUTDOWN: u32 = 0x102;
 /// Acceptor refused the session: the dialer's node id is held by a live
 /// session from a known endpoint and the dialer came from a new one.
 pub(crate) const QUIC_CLOSE_DUPLICATE_NODE: u32 = 0x103;
+/// A second session to the same peer survives; this one was elected away.
+pub(crate) const QUIC_CLOSE_REDUNDANT_SESSION: u32 = 0x104;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuicProtocolVersion {
@@ -599,12 +604,27 @@ async fn accept_loop(handle: QuinnEndpoint, inner: Arc<ManagerInner>) {
             incoming = handle.accept() => {
                 let Some(incoming) = incoming else { return };
                 let inner_c = inner.clone();
+                // The remote address is only available before the handshake runs.
+                let remote = incoming.remote_address();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_incoming(inner_c, incoming).await {
+                    let started = Instant::now();
+                    if let Err(e) = handle_incoming(inner_c.clone(), incoming).await {
+                        let (reason, elapsed_ms, known_peer_ip) = record_inbound_handshake_failure(
+                            &inner_c,
+                            TransportKind::Quic,
+                            remote,
+                            &e,
+                            started,
+                        );
                         if is_peer_closed_quic_inbound(&e) {
-                            debug!(error=%e, "quic inbound closed by peer during setup");
+                            debug!(error=%e, %remote, reason=reason.name(), elapsed_ms, known_peer_ip, "quic inbound closed by peer during setup");
+                        } else if matches!(
+                            reason,
+                            HandshakeFailureReason::Eof | HandshakeFailureReason::AbortedByPeer
+                        ) {
+                            debug!(error=%e, %remote, reason=reason.name(), elapsed_ms, known_peer_ip, "quic inbound failed");
                         } else {
-                            warn!(error=%e, "quic inbound failed");
+                            warn!(error=%e, %remote, reason=reason.name(), elapsed_ms, known_peer_ip, "quic inbound failed");
                         }
                     }
                 });
@@ -621,6 +641,19 @@ fn is_peer_closed_quic_inbound(error: &io::Error) -> bool {
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::UnexpectedEof
     ) || error.to_string().contains("closed by peer")
+}
+
+/// Whether a stream read failed because the peer closed the connection with
+/// [`QUIC_CLOSE_REDUNDANT_SESSION`]: a deliberate dedupe close, not a fault.
+pub(crate) fn is_redundant_session_close(error: &io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<quinn::ReadError>()),
+        Some(quinn::ReadError::ConnectionLost(
+            quinn::ConnectionError::ApplicationClosed(close)
+        )) if close.error_code == quinn::VarInt::from_u32(QUIC_CLOSE_REDUNDANT_SESSION)
+    )
 }
 
 async fn handle_incoming(inner: Arc<ManagerInner>, incoming: quinn::Incoming) -> io::Result<()> {
@@ -902,18 +935,6 @@ async fn install_quic_v2_session(
         inner.cfg().quic_datagram_receive_buffer_bytes(),
         max_datagram_size,
     );
-    let active = ActiveStream::new_quic_v2(remote_addr, sender.clone(), closed.clone(), is_dialer);
-    if let Err(rejected) = peer.try_install_stream(active) {
-        rejected.cancel();
-        conn.close(QUIC_CLOSE_LOCAL_SHUTDOWN.into(), b"duplicate session");
-        return Ok(());
-    }
-    let datagram_evidence_session = peer
-        .metrics()
-        .reset_datagram_path_evidence(DeliveryPath::QuicDatagram);
-    sender.set_datagram_evidence_session(datagram_evidence_session);
-    peer.reset_datagram_path_health(DeliveryPath::QuicDatagram);
-
     let close_code = Arc::new(AtomicU32::new(QUIC_CLOSE_REQUIRED_LANE_FAILED));
     let cfg = StreamPumpConfig::new(
         inner.self_id(),
@@ -929,7 +950,26 @@ async fn install_quic_v2_session(
         inner.cfg().compression_config().clone(),
         inner.cfg().max_pending_pings(),
     )
-    .with_quic_v2_close_code(close_code.clone());
+    .with_quic_v2_close_code(close_code.clone())
+    .with_keepalive_policy(KeepalivePolicy::from_config(
+        inner.cfg(),
+        TransportKind::Quic,
+    ));
+    let active = ActiveStream::new_quic_v2(remote_addr, sender.clone(), closed.clone(), is_dialer)
+        .with_close_code(close_code.clone())
+        .with_activity(cfg.activity());
+    if let Err(rejected) = peer.try_install_stream(active) {
+        rejected.cancel();
+        conn.close(QUIC_CLOSE_LOCAL_SHUTDOWN.into(), b"duplicate session");
+        return Ok(());
+    }
+    schedule_redundant_session_check(inner, &peer, TransportKind::Quic);
+    let datagram_evidence_session = peer
+        .metrics()
+        .reset_datagram_path_evidence(DeliveryPath::QuicDatagram);
+    sender.set_datagram_evidence_session(datagram_evidence_session);
+    peer.reset_datagram_path_health(DeliveryPath::QuicDatagram);
+
     let (control_rx, high_rx, regular_rx, datagram_rx) = receivers.into_parts();
     let [control, high, regular] = lanes;
     spawn_stream_lane_pump(
@@ -1494,6 +1534,33 @@ impl AsyncWrite for BiStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_error_for_close(code: u32) -> io::Error {
+        io::Error::from(quinn::ReadError::ConnectionLost(
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: quinn::VarInt::from_u32(code),
+                reason: bytes::Bytes::from_static(b"session failed"),
+            }),
+        ))
+    }
+
+    #[test]
+    fn redundant_session_close_is_recognised_on_read() {
+        assert!(is_redundant_session_close(&read_error_for_close(
+            QUIC_CLOSE_REDUNDANT_SESSION
+        )));
+        for code in [
+            QUIC_CLOSE_REQUIRED_LANE_FAILED,
+            QUIC_CLOSE_LOCAL_SHUTDOWN,
+            QUIC_CLOSE_DUPLICATE_NODE,
+        ] {
+            assert!(!is_redundant_session_close(&read_error_for_close(code)));
+        }
+        assert!(!is_redundant_session_close(&io::Error::new(
+            io::ErrorKind::NotConnected,
+            "connection lost"
+        )));
+    }
 
     #[test]
     fn alpn_preference_and_parser_cover_v1_v2_and_invalid_values() {

@@ -2,6 +2,7 @@
 //! topology and membership in Phase 2.
 
 pub mod advert;
+mod quarantine;
 pub mod store;
 pub mod sync;
 

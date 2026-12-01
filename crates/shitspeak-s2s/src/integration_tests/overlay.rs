@@ -1362,3 +1362,416 @@ async fn startup_preflight_passes_unique_identity() {
     newcomer.shutdown().await;
     seed.shutdown().await;
 }
+
+/// Checks that Hello-class loss alone does not kill a link that carries
+/// overlay data both ways.
+/// Expected: with every Hello, HelloAck and HelloConfirm dropped at both
+/// inbound paths while A and B exchange unicast every 20 ms, the direct route
+/// between them stays up for 3 * (D + (k-1)H) (test cluster: H=200 ms,
+/// D=800 ms, k=4, so 4.2 s).
+#[tokio::test]
+async fn hello_lost_while_data_flows_keeps_link_up() {
+    let cluster = Cluster::build(&[1, 2], full_mesh_seeds).await;
+    let a = cluster.node(1);
+    let b = cluster.node(2);
+
+    let (tx_a, _rx_a) = mpsc::channel(4096);
+    let (tx_b, _rx_b) = mpsc::channel(4096);
+    a.overlay.register_service(7, Arc::new(Capture(tx_a)));
+    b.overlay.register_service(7, Arc::new(Capture(tx_b)));
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            a.overlay.route_to(2, ServiceLevel::Reliable) == Some(2)
+                && b.overlay.route_to(1, ServiceLevel::Reliable) == Some(1)
+        })
+        .await,
+        "A and B never came up as direct neighbors"
+    );
+
+    for node in [a, b] {
+        node.chaos.drop_next_of_type(MessageType::Hello, 1_000_000);
+        node.chaos
+            .drop_next_of_type(MessageType::HelloAck, 1_000_000);
+        node.chaos
+            .drop_next_of_type(MessageType::HelloConfirm, 1_000_000);
+    }
+
+    // Test cluster: H=200 ms, D=800 ms, k=ceil(D/H)=4 => D+(k-1)H = 1.4 s.
+    let legacy_detect = Duration::from_millis(800 + 3 * 200);
+    let window = legacy_detect * 3;
+    let until = tokio::time::Instant::now() + window;
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    while tokio::time::Instant::now() < until {
+        tick.tick().await;
+        let _ = timeout(
+            Duration::from_millis(15),
+            a.overlay.send_unicast(
+                2,
+                7,
+                ServiceLevel::Reliable,
+                MessageClass::Regular,
+                Bytes::from_static(b"a-to-b"),
+            ),
+        )
+        .await;
+        let _ = timeout(
+            Duration::from_millis(15),
+            b.overlay.send_unicast(
+                1,
+                7,
+                ServiceLevel::Reliable,
+                MessageClass::Regular,
+                Bytes::from_static(b"b-to-a"),
+            ),
+        )
+        .await;
+        assert_eq!(
+            a.overlay.route_to(2, ServiceLevel::Reliable),
+            Some(2),
+            "A dropped its direct link to B while data flowed (Hello-class frames lost)"
+        );
+        assert_eq!(
+            b.overlay.route_to(1, ServiceLevel::Reliable),
+            Some(1),
+            "B dropped its direct link to A while data flowed (Hello-class frames lost)"
+        );
+    }
+
+    cluster.shutdown_all().await;
+}
+
+/// Checks failure detection bound for a silent direct peer.
+/// Expected: when both directions are blocked at the chaos layer, A's direct
+/// route to B disappears within the legacy detection bound (D+(k-1)H = 1.4 s in
+/// the test cluster) plus one Hello tick (200 ms) plus 1.4 s of LSA/route
+/// propagation slack.
+#[tokio::test]
+async fn silent_peer_is_detected_within_bound() {
+    let cluster = Cluster::build(&[1, 2], full_mesh_seeds).await;
+    let a = cluster.node(1);
+    let b = cluster.node(2);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            a.overlay.route_to(2, ServiceLevel::Reliable) == Some(2)
+                && b.overlay.route_to(1, ServiceLevel::Reliable) == Some(1)
+        })
+        .await,
+        "A and B never came up as direct neighbors"
+    );
+
+    a.chaos.block(2);
+    b.chaos.block(1);
+    let started = tokio::time::Instant::now();
+    assert!(
+        wait_until(Duration::from_secs(6), || a
+            .overlay
+            .route_to(2, ServiceLevel::Reliable)
+            != Some(2))
+        .await,
+        "A never detected silent B"
+    );
+    let elapsed = started.elapsed();
+    let bound = Duration::from_millis(1_400 + 200 + 1_400);
+    assert!(
+        elapsed <= bound,
+        "silent peer detected after {elapsed:?}, bound {bound:?}"
+    );
+
+    cluster.shutdown_all().await;
+}
+
+// ---------------------------------------------------------------------------
+// Hello v2 (S2b) behaviour tests
+// ---------------------------------------------------------------------------
+
+/// Cumulative count of messages of `kind` sent from `source` to `dest`, read
+/// from the process-wide debug_io counters. Tests compare deltas.
+fn overlay_sent_count(source: u16, dest: u16, kind: &str) -> u64 {
+    let snapshot =
+        serde_json::to_value(crate::debug_io::snapshot()).expect("serialize debug_io snapshot");
+    snapshot
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["source"] == u64::from(source)
+                && entry["destination"] == u64::from(dest)
+                && entry["kind"] == kind
+        })
+        .map(|entry| entry["sent_count"].as_u64().unwrap_or(0))
+        .sum()
+}
+
+/// Both directions have a fresh peer clock offset that the peer has also
+/// confirmed (the voice-tree v2 gate).
+fn mutually_ready(a: &OverlayNetwork, a_id: u16, b: &OverlayNetwork, b_id: u16) -> bool {
+    a.neighbor_monitor()
+        .has_mutual_fresh_peer_clock_offset(b_id)
+        && b.neighbor_monitor()
+            .has_mutual_fresh_peer_clock_offset(a_id)
+}
+
+/// Checks that with Hello v2 on both sides only the lower node id runs the
+/// periodic exchange, and both clock offsets stay fresh and mutually ready.
+/// Runs at the production timers (H=1 s, D=4 s: I_stable 3 s, I_fast 250 ms).
+/// At the 200/800 ms cluster timers the responder's suspect slack is only
+/// 2*I_fast = 100 ms past the 600 ms cadence, which scheduler delay under load
+/// can exceed; a suspect probe there is correct protocol behaviour, not a
+/// periodic Hello. At 1 s/4 s the slack is 500 ms.
+/// Expected: both nodes are mutually ready within 2 s of coming up; once both
+/// link clocks have left New (Stable), over a 6.5 s window (two stable
+/// cycles) the higher id (2) sends no `overlay.hello` to node 1 while node 1
+/// keeps sending them.
+/// Fails before S2b: both nodes send a Hello every H.
+#[tokio::test]
+async fn v2_single_initiator_keeps_clock_offsets_fresh_and_mutual_ready() {
+    let cluster = Cluster::build_with_cfg(&[1, 2], full_mesh_seeds, |_idx, cfg| {
+        cfg.with_hello_interval(Duration::from_secs(1))
+            .with_hello_dead_interval(Duration::from_secs(4))
+    })
+    .await;
+    let a = cluster.node(1);
+    let b = cluster.node(2);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            a.overlay.route_to(2, ServiceLevel::Reliable) == Some(2)
+                && b.overlay.route_to(1, ServiceLevel::Reliable) == Some(1)
+        })
+        .await,
+        "A and B never came up as direct neighbors"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || mutually_ready(
+            &a.overlay, 1, &b.overlay, 2
+        ))
+        .await,
+        "clock offsets were not mutually ready within 2 s of link-up"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            a.overlay.neighbor_monitor().link_mode(2)
+                == Some(crate::overlay::link_metrics::LinkMode::Stable)
+                && b.overlay.neighbor_monitor().link_mode(1)
+                    == Some(crate::overlay::link_metrics::LinkMode::Stable)
+        })
+        .await,
+        "link clocks did not leave New for Stable (A: {:?}, B: {:?})",
+        a.overlay.neighbor_monitor().link_mode(2),
+        b.overlay.neighbor_monitor().link_mode(1)
+    );
+
+    let high_before = overlay_sent_count(2, 1, "overlay.hello");
+    let low_before = overlay_sent_count(1, 2, "overlay.hello");
+    tokio::time::sleep(Duration::from_millis(6_500)).await;
+    let high_sent = overlay_sent_count(2, 1, "overlay.hello") - high_before;
+    let low_sent = overlay_sent_count(1, 2, "overlay.hello") - low_before;
+
+    assert_eq!(
+        high_sent, 0,
+        "higher node id sent {high_sent} periodic Hellos to the lower id after bootstrap"
+    );
+    assert!(
+        low_sent >= 2,
+        "lower node id sent {low_sent} Hellos in 6.5 s (3 s stable cadence)"
+    );
+    assert!(
+        a.overlay.neighbor_monitor().has_fresh_peer_clock_offset(2)
+            && b.overlay.neighbor_monitor().has_fresh_peer_clock_offset(1),
+        "clock offsets went stale during the single-initiator window"
+    );
+    assert!(
+        mutually_ready(&a.overlay, 1, &b.overlay, 2),
+        "clock offsets lost mutual readiness during the single-initiator window"
+    );
+
+    cluster.shutdown_all().await;
+}
+
+/// Brings up a two-node cluster where `legacy` (if any) runs with Hello v2
+/// switched off, which is wire-identical to the pre-v2 overlay.
+async fn assert_pair_mutual_ready_without_confirm_to_legacy(legacy: Option<u16>) {
+    let confirm_to_legacy_before: u64 = legacy.map_or(0, |l| {
+        overlay_sent_count(1, l, "overlay.hello_confirm")
+            + overlay_sent_count(2, l, "overlay.hello_confirm")
+    });
+    let cluster = Cluster::build_with_cfg(&[1, 2], full_mesh_seeds, move |idx, cfg| {
+        if legacy == Some(idx as u16 + 1) {
+            cfg.with_hello_v2_enabled(false)
+        } else {
+            cfg
+        }
+    })
+    .await;
+    let a = cluster.node(1);
+    let b = cluster.node(2);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            a.overlay.route_to(2, ServiceLevel::Reliable) == Some(2)
+                && b.overlay.route_to(1, ServiceLevel::Reliable) == Some(1)
+        })
+        .await,
+        "pair (legacy={legacy:?}) never came up as direct neighbors"
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || mutually_ready(
+            &a.overlay, 1, &b.overlay, 2
+        ))
+        .await,
+        "pair (legacy={legacy:?}) was not mutually ready within 3 s"
+    );
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if let Some(l) = legacy {
+        let confirm_to_legacy = overlay_sent_count(1, l, "overlay.hello_confirm")
+            + overlay_sent_count(2, l, "overlay.hello_confirm")
+            - confirm_to_legacy_before;
+        assert_eq!(
+            confirm_to_legacy, 0,
+            "a HelloConfirm was sent to legacy node {l}"
+        );
+    }
+
+    cluster.shutdown_all().await;
+}
+
+/// Checks that two v2 nodes come up and become mutually ready within 3 s.
+/// Expected: direct up both ways and mutual readiness within 3 s.
+#[tokio::test]
+async fn mixed_pair_v2_and_v2_comes_up_mutually_ready() {
+    assert_pair_mutual_ready_without_confirm_to_legacy(None).await;
+}
+
+/// Checks that a v2 node paired with a legacy (v2 switched off) node comes up,
+/// becomes mutually ready within 3 s, and never sends a HelloConfirm to the
+/// legacy side. Expected: v2/legacy with node 2 legacy.
+#[tokio::test]
+async fn mixed_pair_v2_and_legacy_comes_up_without_confirm_to_legacy() {
+    assert_pair_mutual_ready_without_confirm_to_legacy(Some(2)).await;
+}
+
+/// Checks that a legacy (v2 switched off) node paired with a v2 node comes up,
+/// becomes mutually ready within 3 s, and never sends a HelloConfirm to the
+/// legacy side. Expected: legacy/v2 with node 1 legacy.
+#[tokio::test]
+async fn mixed_pair_legacy_and_v2_comes_up_without_confirm_to_legacy() {
+    assert_pair_mutual_ready_without_confirm_to_legacy(Some(1)).await;
+}
+
+/// Checks that a quiet v2 link still produces Hello exchanges (and so loss and
+/// RTT samples) at the cadence floor, with no application traffic.
+/// Expected: over a 3 s quiet window the lower id sends at least 3 Hellos and
+/// node 2 answers each one with a HelloAck, and the link stays up with an RTT.
+#[tokio::test]
+async fn quiet_v2_link_samples_at_cadence_floor() {
+    let cluster = Cluster::build(&[1, 2], full_mesh_seeds).await;
+    let a = cluster.node(1);
+    let b = cluster.node(2);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            a.overlay.route_to(2, ServiceLevel::Reliable) == Some(2)
+                && b.overlay.route_to(1, ServiceLevel::Reliable) == Some(1)
+        })
+        .await,
+        "A and B never came up as direct neighbors"
+    );
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let hello_before = overlay_sent_count(1, 2, "overlay.hello");
+    let ack_before = overlay_sent_count(2, 1, "overlay.hello_ack");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let hellos = overlay_sent_count(1, 2, "overlay.hello") - hello_before;
+    let acks = overlay_sent_count(2, 1, "overlay.hello_ack") - ack_before;
+
+    assert!(
+        hellos >= 3,
+        "quiet v2 link sent only {hellos} Hellos in 3 s (expected at least 3)"
+    );
+    assert!(
+        acks >= 3,
+        "quiet v2 link answered only {acks} Hellos with HelloAck in 3 s (expected at least 3)"
+    );
+    let rtt_us = a
+        .overlay
+        .neighbor_monitor()
+        .snapshot()
+        .into_iter()
+        .find(|s| s.node_id == 2)
+        .map_or(0, |s| s.rtt_us);
+    assert!(rtt_us > 0, "quiet link reports no RTT sample");
+
+    cluster.shutdown_all().await;
+}
+
+// ---------------------------------------------------------------------------
+// Link-up LSDB sync (S3) behaviour tests
+// ---------------------------------------------------------------------------
+
+/// Checks that a burst of link flaps does not re-sync the LSDB once per flap.
+/// Expected: node 1 syncs once when the mesh comes up; four quick flaps inside
+/// one 15 s damping window collapse into a single deferred digest request, sent
+/// when the window closes. Counted as `overlay.lsdb_sync_req` from 1 to 2.
+/// Fails before S3: every link-up sends a full pull, so four flaps send four.
+#[tokio::test]
+async fn link_flap_burst_syncs_once() {
+    // Cluster::build_with_cfg already holds s2s_network_test_guard for the
+    // cluster's lifetime; taking it here too deadlocks (non-reentrant mutex).
+    let cluster = Cluster::build_with_cfg(&[1, 2], full_mesh_seeds, |_idx, base| {
+        // Anti-entropy would add digest requests of its own; keep it out of the count.
+        base.with_anti_entropy_interval(Duration::from_secs(60))
+            .with_lsdb_link_up_sync_damp_ms(15_000)
+    })
+    .await;
+    assert!(
+        wait_for_full_alive_mesh(&cluster, Duration::from_secs(15)).await,
+        "2-node mesh failed to converge"
+    );
+    // The mesh-up link-up sync is the first request; count only what follows.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let baseline = overlay_sent_count(1, 2, "overlay.lsdb_sync_req");
+
+    // Flaps are judged on node 1's direct-link state (not membership, which is
+    // slower), so the whole burst stays well inside the 15 s damping window.
+    for _ in 0..4 {
+        cluster.partition(&[1], &[2]);
+        assert!(
+            wait_until(Duration::from_secs(10), || !cluster
+                .node(1)
+                .overlay
+                .neighbor_monitor()
+                .is_up(2))
+            .await,
+            "node 1 never saw node 2 link go down"
+        );
+        cluster.heal_partition(&[1], &[2]);
+        assert!(
+            wait_until(Duration::from_secs(10), || cluster
+                .node(1)
+                .overlay
+                .neighbor_monitor()
+                .is_up(2))
+            .await,
+            "node 1 never saw node 2 link come back"
+        );
+    }
+    let during_burst = overlay_sent_count(1, 2, "overlay.lsdb_sync_req") - baseline;
+    assert_eq!(
+        during_burst, 0,
+        "flap burst sent {during_burst} digest requests inside one damping window"
+    );
+
+    // Let the deferred sync fire (it is due 15 s after the mesh-up sync), then
+    // check the total again.
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    let total = overlay_sent_count(1, 2, "overlay.lsdb_sync_req") - baseline;
+    assert_eq!(
+        total, 1,
+        "flap burst must produce exactly one deferred sync"
+    );
+
+    cluster.shutdown_all().await;
+}

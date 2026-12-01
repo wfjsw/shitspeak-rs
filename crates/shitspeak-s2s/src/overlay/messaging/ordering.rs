@@ -14,6 +14,7 @@ use crate::overlay::LaneId;
 use crate::overlay::config::OverlayConfig;
 use crate::overlay::ordering_metrics::{self, InboundDropReason};
 use shitspeak_core::NodeIdentifier;
+use shitspeak_core::memory::ComponentMemory;
 use shitspeak_proto::s2s_overlay_proto as pb;
 use shitspeak_s2s_transport::{MessageClass, ServiceLevel};
 
@@ -169,6 +170,15 @@ impl RepairCache {
             .collect()
     }
 
+    /// Sum of retained payload lengths. Bounded by `cap` entries. Slices of
+    /// larger buffers report their slice length, not the backing allocation.
+    fn payload_bytes(&self) -> usize {
+        self.packets
+            .values()
+            .map(|packet| packet.payload.len())
+            .sum()
+    }
+
     fn retain_peer(&mut self, peer: NodeIdentifier) {
         self.order.retain(|key| {
             if key.origin == peer || key.final_dst == peer {
@@ -272,6 +282,72 @@ impl OverlayOrdering {
             pending_starve_after: cfg.ordered_pending_starve_after(),
             pending_starve_purge_after: cfg.ordered_pending_starve_purge_after(),
             inbound_gap_heal_after: cfg.ordered_inbound_gap_heal_after(),
+        }
+    }
+
+    /// Register this ordering state's memory probes. The probes hold only a
+    /// weak reference, so they never extend the owner's lifetime.
+    pub(crate) fn register_memory_probe(owner: &std::sync::Arc<Self>) {
+        shitspeak_core::memory::register_owner(owner, |ordering, out| {
+            ordering.memory_report(out);
+        });
+    }
+
+    /// Cheap memory probe for the scrape path. Every lock is `try_lock`: a
+    /// contended structure is skipped for this scrape rather than waited on.
+    /// Byte figures are retained payload lengths; a `Bytes` slice may pin a
+    /// larger backing buffer, so real heap use can be higher.
+    pub(crate) fn memory_report(&self, out: &mut Vec<ComponentMemory>) {
+        if let Ok(pending) = self.pending.try_lock() {
+            let mut items = 0usize;
+            let mut bytes = 0usize;
+            for window in pending.values() {
+                items += window.len();
+                bytes += window
+                    .values()
+                    .map(|packet| packet.data.payload.len())
+                    .sum::<usize>();
+            }
+            out.push(ComponentMemory::new("overlay_ordered_pending", items).with_bytes(bytes));
+        }
+        if let Ok(cache) = self.repair_cache.try_lock() {
+            out.push(
+                ComponentMemory::new("overlay_repair_cache", cache.packets.len())
+                    .with_bytes(cache.payload_bytes()),
+            );
+        }
+        if let Ok(inbound) = self.inbound.try_lock() {
+            let mut items = 0usize;
+            let mut bytes = 0usize;
+            for state in inbound.values() {
+                items += state.buffered.len();
+                bytes += state
+                    .buffered
+                    .values()
+                    .map(|delivery| delivery.body.len())
+                    .sum::<usize>();
+            }
+            out.push(
+                ComponentMemory::new("overlay_ordered_inbound_buffered", items).with_bytes(bytes),
+            );
+        }
+        let mut dedupe = 0usize;
+        let mut dedupe_complete = true;
+        match self.unordered_delivered_seen.try_lock() {
+            Ok(seen) => dedupe += seen.seen.len(),
+            Err(_) => dedupe_complete = false,
+        }
+        match self.ordered_transit_seen.try_lock() {
+            Ok(seen) => dedupe += seen.seen.len(),
+            Err(_) => dedupe_complete = false,
+        }
+        match self.unordered_forwarded_seen.try_lock() {
+            Ok(seen) => dedupe += seen.seen.len(),
+            Err(_) => dedupe_complete = false,
+        }
+        // A partial sum would read as a false dip; skip the scrape instead.
+        if dedupe_complete {
+            out.push(ComponentMemory::new("overlay_ordered_dedupe", dedupe));
         }
     }
 
@@ -1883,5 +1959,53 @@ mod tests {
         assert!(!ordering.should_deliver_transit(2, 99, 10, 7).await);
         assert!(ordering.should_deliver_transit(2, 99, 0, 7).await);
         assert!(ordering.should_deliver_transit(2, 99, 0, 7).await);
+    }
+
+    fn find_memory(out: &[ComponentMemory], name: &str) -> ComponentMemory {
+        out.iter()
+            .find(|c| c.component() == name)
+            .unwrap_or_else(|| panic!("{name} not reported"))
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn memory_report_counts_pending_repair_inbound_and_dedupe() {
+        let ordering = OverlayOrdering::default();
+
+        ordering.store_pending(lane(), data(0, b"abc")).await;
+        ordering.store_pending(lane(), data(1, b"de")).await;
+        ordering.repair_cache.lock().await.insert(
+            RepairKey {
+                origin: 2,
+                boot_epoch: 99,
+                final_dst: 1,
+                lane: lane(),
+                seq: 5,
+            },
+            data(5, b"wxyz"),
+        );
+        // Sequence 1 arrives first, so it is buffered behind the gap at 0.
+        ordering
+            .accept_inbound(
+                1,
+                &data(1, b"second"),
+                ServiceLevel::Reliable,
+                MessageClass::Regular,
+            )
+            .await
+            .unwrap();
+        assert!(ordering.should_deliver_transit(2, 99, 10, 7).await);
+
+        let mut out = Vec::new();
+        ordering.memory_report(&mut out);
+
+        let pending = find_memory(&out, "overlay_ordered_pending");
+        assert_eq!((pending.items(), pending.bytes()), (2, Some(5)));
+        let repair = find_memory(&out, "overlay_repair_cache");
+        assert_eq!((repair.items(), repair.bytes()), (1, Some(4)));
+        let inbound = find_memory(&out, "overlay_ordered_inbound_buffered");
+        assert_eq!((inbound.items(), inbound.bytes()), (1, Some(6)));
+        let dedupe = find_memory(&out, "overlay_ordered_dedupe");
+        assert_eq!(dedupe.items(), 1);
     }
 }

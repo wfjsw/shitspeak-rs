@@ -15,10 +15,11 @@ use super::super::identity::parse_peer_cn;
 use super::super::manager::ManagerInner;
 use super::super::native_stats;
 use super::super::service_level::TransportKind;
+use super::super::session_metrics::HandshakeFailureReason;
 use super::{
     Endpoint, bind_tcp_listener, classify_dialed_self_loop, inbound_identity_conflict,
-    install_stream_session, ipv6_only_for_address, reject_accepted_self_loop,
-    reject_duplicate_identity_stream, tls_self_loop_exporter,
+    install_stream_session, ipv6_only_for_address, record_inbound_handshake_failure,
+    reject_accepted_self_loop, reject_duplicate_identity_stream, tls_self_loop_exporter,
 };
 
 /// TCP endpoint state. Holds the rustls server/client configs and the
@@ -154,8 +155,23 @@ async fn accept_loop(listener: TcpListener, acceptor: TlsAcceptor, inner: Arc<Ma
                 let inner_c = inner.clone();
                 let acceptor_c = acceptor.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_inbound(inner_c, acceptor_c, sock, peer_addr).await {
-                        warn!(error=%e, %peer_addr, "tcp inbound handshake failed");
+                    let started = Instant::now();
+                    if let Err(e) = handle_inbound(inner_c.clone(), acceptor_c, sock, peer_addr).await {
+                        let (reason, elapsed_ms, known_peer_ip) = record_inbound_handshake_failure(
+                            &inner_c,
+                            TransportKind::Tcp,
+                            peer_addr,
+                            &e,
+                            started,
+                        );
+                        match reason {
+                            HandshakeFailureReason::Eof | HandshakeFailureReason::AbortedByPeer => {
+                                debug!(error=%e, %peer_addr, reason=reason.name(), elapsed_ms, known_peer_ip, "tcp inbound handshake failed");
+                            }
+                            _ => {
+                                warn!(error=%e, %peer_addr, reason=reason.name(), elapsed_ms, known_peer_ip, "tcp inbound handshake failed");
+                            }
+                        }
                     }
                 });
             }

@@ -215,7 +215,10 @@ pub(crate) struct TransportMetric {
     compression_recv_ratio: Option<f64>,
     compression_sent_ratio: Option<f64>,
     compression_total_ratio: Option<f64>,
+    /// Capped effective loss (`kind="effective"`).
     packet_loss_ppm: u32,
+    /// Uncapped route loss, the value the origin routes and quarantines on (`kind="route"`).
+    route_loss_ppm: u32,
     probe_loss_ppm: u32,
     probe_loss_ewma_ppm: u32,
     native_loss_ppm: u32,
@@ -614,6 +617,7 @@ pub(crate) fn build_topology_snapshot(
                 compression_sent_ratio: metric.l1_compression_sent_ratio(),
                 compression_total_ratio: metric.l1_compression_total_ratio(),
                 packet_loss_ppm: metric.packet_loss_ppm(),
+                route_loss_ppm: metric.route_loss_ppm(),
                 probe_loss_ppm: metric.probe_loss_ppm(),
                 probe_loss_ewma_ppm: metric.probe_loss_ewma_ppm(),
                 native_loss_ppm: metric.native_loss_ppm(),
@@ -1926,6 +1930,43 @@ impl<'a> PrometheusWriter<'a> {
             "gauge",
         );
 
+        for (name, help) in [
+            (
+                "shitspeak_s2s_transport_keepalive_total",
+                "S2S transport keepalive pings by transport and result.",
+            ),
+            (
+                "shitspeak_s2s_transport_mtu_probe_total",
+                "S2S UDP MTU probe outcomes by result.",
+            ),
+            (
+                "shitspeak_s2s_transport_redundant_sessions_closed_total",
+                "S2S redundant sessions closed by transport.",
+            ),
+            (
+                "shitspeak_s2s_transport_dial_attempts_total",
+                "S2S dial attempts by transport.",
+            ),
+            (
+                "shitspeak_s2s_transport_dial_attempts_by_peer_total",
+                "S2S dial attempts by peer and transport; overflow peers are labeled other.",
+            ),
+            (
+                "shitspeak_s2s_transport_dial_results_total",
+                "S2S dial results by transport and result.",
+            ),
+            (
+                "shitspeak_s2s_transport_handshake_failures_total",
+                "S2S handshake failures by transport, direction, reason, and known peer IP.",
+            ),
+            (
+                "shitspeak_s2s_transport_handshake_elapsed_bucket_count",
+                "S2S failed-handshake elapsed time in ms, non-cumulative buckets by transport and direction.",
+            ),
+        ] {
+            self.header(name, help, "counter");
+        }
+
         for sample in samples_from_snapshot(snapshot) {
             self.sample(sample);
         }
@@ -1974,6 +2015,10 @@ fn samples_from_snapshot(snapshot: &TopologySnapshot) -> Vec<PrometheusSample> {
     ));
     out.extend(crate::overlay::attachment_metrics::prometheus_samples());
     out.extend(crate::overlay::ordering_metrics::prometheus_samples());
+    out.extend(crate::overlay::link_metrics::prometheus_samples());
+    out.extend(session_metric_samples(
+        &shitspeak_s2s_transport::session_metrics_snapshot(),
+    ));
     let local_node = snapshot.local_node.to_string();
     for node in snapshot
         .nodes
@@ -2080,6 +2125,7 @@ fn samples_from_snapshot(snapshot: &TopologySnapshot) -> Vec<PrometheusSample> {
         ));
         for (metric, value) in [
             ("effective", link.loss_ppm),
+            ("route", link.loss_ppm),
             ("probe", link.probe_loss_ppm),
             ("native", link.native_loss_ppm),
         ] {
@@ -2240,6 +2286,7 @@ fn samples_from_snapshot(snapshot: &TopologySnapshot) -> Vec<PrometheusSample> {
         }
         for (kind, value) in [
             ("effective", metric.packet_loss_ppm),
+            ("route", metric.route_loss_ppm),
             ("probe", metric.probe_loss_ppm),
             ("probe_ewma", metric.probe_loss_ewma_ppm),
             ("native", metric.native_loss_ppm),
@@ -2898,6 +2945,85 @@ fn add_debug_packet_samples(
     }
 }
 
+fn session_metric_samples(
+    snapshot: &shitspeak_s2s_transport::SessionMetricsSnapshot,
+) -> Vec<PrometheusSample> {
+    let mut out = Vec::new();
+    for row in snapshot.keepalive() {
+        out.push(sample(
+            "shitspeak_s2s_transport_keepalive_total",
+            vec![("transport", row.transport()), ("result", row.result())],
+            row.count() as f64,
+        ));
+    }
+    for row in snapshot.mtu_probes() {
+        out.push(sample(
+            "shitspeak_s2s_transport_mtu_probe_total",
+            vec![("result", row.result())],
+            row.count() as f64,
+        ));
+    }
+    for row in snapshot.redundant_sessions_closed() {
+        out.push(sample(
+            "shitspeak_s2s_transport_redundant_sessions_closed_total",
+            vec![("transport", row.transport())],
+            row.count() as f64,
+        ));
+    }
+    for row in snapshot.dial_attempts() {
+        out.push(sample(
+            "shitspeak_s2s_transport_dial_attempts_total",
+            vec![("transport", row.transport())],
+            row.count() as f64,
+        ));
+    }
+    for row in snapshot.dial_attempts_by_peer() {
+        let peer = row
+            .peer()
+            .map_or_else(|| "other".to_owned(), |peer| peer.to_string());
+        out.push(sample(
+            "shitspeak_s2s_transport_dial_attempts_by_peer_total",
+            vec![("peer", peer.as_str()), ("transport", row.transport())],
+            row.count() as f64,
+        ));
+    }
+    for row in snapshot.dial_results() {
+        out.push(sample(
+            "shitspeak_s2s_transport_dial_results_total",
+            vec![("transport", row.transport()), ("result", row.result())],
+            row.count() as f64,
+        ));
+    }
+    for row in snapshot.handshake_failures() {
+        out.push(sample(
+            "shitspeak_s2s_transport_handshake_failures_total",
+            vec![
+                ("transport", row.transport()),
+                ("direction", row.direction()),
+                ("reason", row.reason()),
+                ("known_peer_ip", bool_label(row.known_peer_ip())),
+            ],
+            row.count() as f64,
+        ));
+    }
+    // Non-cumulative buckets, like the other `*_bucket_*` series in this file.
+    for row in snapshot.handshake_elapsed() {
+        let le = row
+            .le_ms()
+            .map_or_else(|| "+Inf".to_owned(), |ms| ms.to_string());
+        out.push(sample(
+            "shitspeak_s2s_transport_handshake_elapsed_bucket_count",
+            vec![
+                ("transport", row.transport()),
+                ("direction", row.direction()),
+                ("le", le.as_str()),
+            ],
+            row.count() as f64,
+        ));
+    }
+    out
+}
+
 fn sample(name: &str, labels: Vec<(&str, &str)>, value: f64) -> PrometheusSample {
     PrometheusSample::new(
         name,
@@ -3355,6 +3481,111 @@ mod tests {
     use super::*;
     use shitspeak_core::NodeGeo;
 
+    fn has_series(samples: &[PrometheusSample], name: &str, labels: &[(&str, &str)]) -> bool {
+        samples.iter().any(|s| {
+            s.name() == name
+                && labels
+                    .iter()
+                    .all(|(k, v)| s.labels().iter().any(|(sk, sv)| sk == k && sv == v))
+        })
+    }
+
+    #[test]
+    fn session_metric_samples_cover_transport_session_counters() {
+        let snapshot = shitspeak_s2s_transport::session_metrics_snapshot();
+        let samples = session_metric_samples(&snapshot);
+        assert!(has_series(
+            &samples,
+            "shitspeak_s2s_transport_keepalive_total",
+            &[("transport", "kcp"), ("result", "suppressed_active")]
+        ));
+        assert!(has_series(
+            &samples,
+            "shitspeak_s2s_transport_mtu_probe_total",
+            &[("result", "confirmed")]
+        ));
+        assert!(has_series(
+            &samples,
+            "shitspeak_s2s_transport_redundant_sessions_closed_total",
+            &[("transport", "quic")]
+        ));
+        assert!(has_series(
+            &samples,
+            "shitspeak_s2s_transport_dial_attempts_total",
+            &[("transport", "tcp")]
+        ));
+        assert!(has_series(
+            &samples,
+            "shitspeak_s2s_transport_dial_results_total",
+            &[("transport", "udp"), ("result", "failure")]
+        ));
+        assert!(has_series(
+            &samples,
+            "shitspeak_s2s_transport_handshake_failures_total",
+            &[
+                ("transport", "tcp"),
+                ("direction", "inbound"),
+                ("reason", "cap_reached"),
+                ("known_peer_ip", "true")
+            ]
+        ));
+        assert!(has_series(
+            &samples,
+            "shitspeak_s2s_transport_handshake_elapsed_bucket_count",
+            &[
+                ("transport", "tcp"),
+                ("direction", "outbound"),
+                ("le", "100")
+            ]
+        ));
+        assert!(has_series(
+            &samples,
+            "shitspeak_s2s_transport_handshake_elapsed_bucket_count",
+            &[
+                ("transport", "tcp"),
+                ("direction", "outbound"),
+                ("le", "+Inf")
+            ]
+        ));
+    }
+
+    #[test]
+    fn session_metric_samples_label_per_peer_and_overflow_dials() {
+        const NAME: &str = "shitspeak_s2s_transport_dial_attempts_by_peer_total";
+        let snapshot =
+            shitspeak_s2s_transport::SessionMetricsSnapshot::with_dial_attempts_by_peer_for_test(
+                &[
+                    (Some(7), TransportKind::Tcp, 3),
+                    (Some(7), TransportKind::Quic, 1),
+                    (None, TransportKind::Kcp, 5),
+                ],
+            );
+        let samples = session_metric_samples(&snapshot);
+        let per_peer: Vec<(Vec<(String, String)>, f64)> = samples
+            .iter()
+            .filter(|s| s.name() == NAME)
+            .map(|s| {
+                let mut labels = s.labels().to_vec();
+                labels.sort();
+                (labels, s.value())
+            })
+            .collect();
+        let labels = |peer: &str, transport: &str| {
+            vec![
+                ("peer".to_owned(), peer.to_owned()),
+                ("transport".to_owned(), transport.to_owned()),
+            ]
+        };
+        assert_eq!(
+            per_peer,
+            vec![
+                (labels("7", "tcp"), 3.0),
+                (labels("7", "quic"), 1.0),
+                (labels("other", "kcp"), 5.0),
+            ]
+        );
+    }
+
     #[test]
     fn finds_http_header_end() {
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\n\r\nx"), Some(18));
@@ -3486,6 +3717,7 @@ mod tests {
                 compression_sent_ratio: Some(0.75),
                 compression_total_ratio: Some(0.6),
                 packet_loss_ppm: 25_000,
+                route_loss_ppm: 60_000,
                 probe_loss_ppm: 10_000,
                 probe_loss_ewma_ppm: 11_000,
                 native_loss_ppm: 40_000,
@@ -3728,6 +3960,15 @@ mod tests {
         assert!(!rendered.contains("shitspeak_s2s_node_geo_latitude{node=\"2\",city=\"Houston\""));
         assert!(rendered.contains(
             "shitspeak_s2s_link_loss_breakdown_ppm{source=\"1\",target=\"2\",transport=\"tcp,quic\",metric=\"probe\"} 10000"
+        ));
+        assert!(rendered.contains(
+            "shitspeak_s2s_link_loss_breakdown_ppm{source=\"1\",target=\"2\",transport=\"tcp,quic\",metric=\"route\"} 25000"
+        ));
+        assert!(rendered.contains(
+            "shitspeak_s2s_direct_metric_loss_ppm{source=\"1\",peer=\"2\",transport=\"quic\",kind=\"route\"} 60000"
+        ));
+        assert!(rendered.contains(
+            "shitspeak_s2s_direct_metric_loss_ppm{source=\"1\",peer=\"2\",transport=\"quic\",kind=\"effective\"} 25000"
         ));
         assert!(!rendered.contains(
             "shitspeak_s2s_link_loss_breakdown_ppm{source=\"2\",target=\"1\",transport=\"tcp\",metric=\"probe\"}"

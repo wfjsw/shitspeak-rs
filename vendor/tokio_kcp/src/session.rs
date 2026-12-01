@@ -689,6 +689,11 @@ impl KcpSessionManager {
         }
     }
 
+    /// Number of live sessions the listener is tracking.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
     pub fn get_peer(&self, peer_addr: SocketAddr) -> Option<Arc<KcpSession>> {
         self.sessions.get(&peer_addr).map(|session| session.0.clone())
     }

@@ -2646,6 +2646,39 @@ fn record_datagram_lane_signals(
     );
 }
 
+/// Whether the route table dropped the direct first hop `child` (loss
+/// exclusion or the origin's quarantine latch): the tree edge must leave it at
+/// once.
+///
+/// `route_cost` falls back across levels (BestEffort -> Reliable -> RLL), and
+/// a link excluded only for BestEffort stays finite in the Reliable table.
+/// For BestEffort the exclusion is therefore decided from the BestEffort
+/// table alone, so voice does not stay on a lossy direct edge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn direct_route_excluded(
+    tables: &RoutingTables,
+    self_id: NodeIdentifier,
+    child: NodeIdentifier,
+    recipients: &[NodeIdentifier],
+    level: ServiceLevel,
+    metric: RoutingMetric,
+    visited: &HashSet<NodeIdentifier>,
+    route_cost: u64,
+) -> bool {
+    if recipients.is_empty() {
+        return false;
+    }
+    if route_cost == u64::MAX {
+        return true;
+    }
+    level == ServiceLevel::BestEffort
+        && recipients.iter().any(|recipient| {
+            tables
+                .lookup_via_first_hop_at_level(self_id, *recipient, level, metric, visited, child)
+                .is_none()
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tree_edge_candidates(
     transport: &ConnectionManager,
@@ -2704,8 +2737,12 @@ fn tree_edge_candidates(
             sink_gap,
             congestion.congested(),
         );
+        let route_excluded = direct_route_excluded(
+            &tables, self_id, child, recipients, level, metric, &visited, route_cost,
+        );
         candidates.push(
             TreeEdgeCandidate::direct_with_cost(pressure, route_cost)
+                .with_route_excluded(route_excluded)
                 .with_datagram_lane(lane_blocked, hard_loss)
                 .with_sink_gap(sink_gap)
                 .with_congestion(congestion.congested(), congestion.losing_frames()),

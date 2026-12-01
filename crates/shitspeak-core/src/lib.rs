@@ -3,6 +3,7 @@ pub mod geo;
 pub mod language;
 #[cfg(target_os = "linux")]
 pub mod linux_net;
+pub mod memory;
 pub mod permissions;
 pub mod privileges;
 pub mod protocol_version;

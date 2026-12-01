@@ -6,6 +6,7 @@ fn main() {
         eprintln!("error starting memory profile: {error}");
         std::process::exit(1);
     });
+    shitspeak_rs::declare_allocator_metrics();
     let worker_threads = shitspeak_runtime::runtime_workers::runtime_worker_allocation().main();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)

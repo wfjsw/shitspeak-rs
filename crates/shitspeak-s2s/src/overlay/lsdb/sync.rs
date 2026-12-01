@@ -29,6 +29,7 @@ use shitspeak_s2s_transport::{ConnectionManager, MessageClass, SendOptions, Serv
 use super::super::config::OverlayConfig;
 use super::super::discovery::learn_from_lsa;
 use super::super::duplicate::{DuplicateDetector, DuplicateEvidenceKind};
+use super::super::link_metrics::{SyncDirection, SyncKind, record_sync_bytes, record_sync_lsas};
 use super::super::neighbor::monitor::NeighborMonitor;
 use super::super::proto::{OverlayBody, encode_message, node_to_wire, wrap};
 use super::advert::LsaFloodPacer;
@@ -68,7 +69,10 @@ pub async fn send_request(
                 )
                 .await
             {
-                Ok(()) => crate::debug_io::record_sent(self_id, dst, packet_kind, payload_len),
+                Ok(()) => {
+                    crate::debug_io::record_sent(self_id, dst, packet_kind, payload_len);
+                    record_sync_bytes(SyncDirection::Tx, SyncKind::Request, payload_len);
+                }
                 Err(e) => trace!(peer=%dst, error=%e, "lsdb sync send failed"),
             }
         }
@@ -151,7 +155,11 @@ async fn send_response_chunks(
                 .await
         };
         match result {
-            Ok(()) => crate::debug_io::record_sent(self_id, dst, packet_kind, payload_len),
+            Ok(()) => {
+                crate::debug_io::record_sent(self_id, dst, packet_kind, payload_len);
+                record_sync_bytes(SyncDirection::Tx, SyncKind::Response, payload_len);
+                record_sync_lsas(SyncDirection::Tx, chunk.len());
+            }
             Err(e) => {
                 trace!(peer=%dst, error=%e, "lsdb sync resp send failed");
                 return;
@@ -249,6 +257,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::super::store::LsaFloor;
+    use crate::overlay::proto::decode_message;
     use shitspeak_s2s_transport::{SendError, TransportKind};
 
     fn entry(origin: NodeIdentifier, boot_epoch: u64, seq: u64) -> LsaEntry {
@@ -316,6 +325,173 @@ mod tests {
         )
         .await
         .expect("inbound LSDB sync handler should not wait for outbound queue space");
+    }
+
+    fn lsdb_with(origins: &[NodeIdentifier]) -> LinkStateDb {
+        let lsdb = LinkStateDb::new(Arc::new(LsaFloor::new(1, None)));
+        for &origin in origins {
+            assert!(matches!(
+                lsdb.admit(entry(origin, 11, 1)),
+                AdmissionResult::Accepted
+            ));
+        }
+        lsdb
+    }
+
+    /// Payloads of the frames the test peer's outbound receiver (`receivers[0]`)
+    /// yields until it stays quiet for 100 ms. Sends may enqueue asynchronously,
+    /// so `try_recv` right after an await is not reliable. A macro because
+    /// `OutboundFrame` is not nameable from this crate.
+    macro_rules! drain_payloads {
+        ($receivers:expr) => {{
+            let mut out: Vec<Bytes> = Vec::new();
+            while let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(100), $receivers[0].recv()).await
+            {
+                out.push(frame.payload().clone());
+            }
+            out
+        }};
+    }
+
+    fn decode_body(payload: &Bytes) -> OverlayBody {
+        decode_message(payload)
+            .expect("frame decodes")
+            .body
+            .expect("frame carries a body")
+    }
+
+    /// The Hello context the link-up path runs with: node 1 over `transport`,
+    /// holding `lsdb`.
+    fn link_up_context(
+        transport: ConnectionManager,
+        lsdb: LinkStateDb,
+    ) -> crate::overlay::neighbor::HelloContext {
+        let (membership_events, _) = tokio::sync::broadcast::channel(8);
+        let cfg = OverlayConfig::new(Vec::new());
+        let duplicate_detector = Arc::new(DuplicateDetector::new(1, Duration::from_secs(1)));
+        let monitor = Arc::new(NeighborMonitor::new(
+            1,
+            transport.clone(),
+            duplicate_detector.clone(),
+            cfg.clone(),
+            membership_events,
+        ));
+        crate::overlay::neighbor::HelloContext {
+            self_id: 1,
+            boot_epoch: 1,
+            transport,
+            monitor,
+            lsdb: Arc::new(lsdb),
+            duplicate_detector,
+            cfg,
+            shutdown: CancellationToken::new(),
+            nonce_counter: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Regression (link-up with equal LSDBs): a link-up must not push LSA
+    /// bodies when the peer already holds the same LSDB. Runs the production
+    /// link-up path (`sync_on_link_up`), so reverting it to `full_pull` +
+    /// `push_snapshot` (empty digest plus every local LSA) fails here.
+    #[tokio::test]
+    async fn link_up_with_equal_lsdbs_sends_no_lsa_bodies() {
+        let (transport, mut receivers) =
+            ConnectionManager::test_with_live_streams(1, 2, &[TransportKind::Tcp]);
+        let ctx = link_up_context(transport, lsdb_with(&[1, 3]));
+
+        crate::overlay::neighbor::link_up_sync::sync_on_link_up(&ctx, 2).await;
+
+        let frames = drain_payloads!(receivers);
+        assert_eq!(frames.len(), 1, "link-up sends exactly one digest request");
+        match decode_body(&frames[0]) {
+            OverlayBody::LsdbSync(req) => assert_eq!(
+                req.have.len(),
+                2,
+                "link-up request must carry our digest, not an empty full pull"
+            ),
+            other => panic!("expected LsdbSync request, got {other:?}"),
+        }
+        let lsa_bodies: usize = frames
+            .iter()
+            .map(|payload| match decode_body(payload) {
+                OverlayBody::LsdbSyncResp(resp) => resp.delta.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(
+            lsa_bodies, 0,
+            "link-up with an equal peer LSDB sent {lsa_bodies} LSA bodies"
+        );
+    }
+
+    /// Guard: when the LSDBs differ, the digest request makes the peer send
+    /// exactly the LSAs we lack, and admitting them makes the digests equal.
+    #[tokio::test]
+    async fn digest_delta_converges_when_lsdbs_differ() {
+        let requester = lsdb_with(&[1]);
+        let responder = lsdb_with(&[1, 3]);
+        let (req_transport, mut req_receivers) =
+            ConnectionManager::test_with_live_streams(1, 2, &[TransportKind::Tcp]);
+        let (resp_transport, mut resp_receivers) =
+            ConnectionManager::test_with_live_streams(2, 1, &[TransportKind::Tcp]);
+
+        send_request(&req_transport, 1, 2, &requester.digest()).await;
+        let request = match decode_body(&drain_payloads!(req_receivers)[0]) {
+            OverlayBody::LsdbSync(req) => req,
+            other => panic!("expected LsdbSync request, got {other:?}"),
+        };
+        handle_request(&responder, &resp_transport, 2, 1, request, 2048).await;
+
+        let mut delta = Vec::new();
+        for payload in drain_payloads!(resp_receivers) {
+            if let OverlayBody::LsdbSyncResp(resp) = decode_body(&payload) {
+                delta.extend(resp.delta.iter().filter_map(LsaEntry::from_pb));
+            }
+        }
+        let origins: Vec<NodeIdentifier> = delta.iter().map(|lsa| lsa.origin).collect();
+        assert_eq!(origins, vec![3], "delta must hold only the missing LSA");
+
+        for lsa in delta {
+            requester.admit(lsa);
+        }
+        let mut have = requester.digest();
+        let mut want = responder.digest();
+        have.sort();
+        want.sort();
+        assert_eq!(have, want);
+    }
+
+    /// Guard: an empty LSDB pulls everything the peer holds.
+    #[tokio::test]
+    async fn empty_lsdb_pulls_every_lsa() {
+        let _requester = lsdb_with(&[]);
+        let responder = lsdb_with(&[1, 3]);
+        let (req_transport, mut req_receivers) =
+            ConnectionManager::test_with_live_streams(1, 2, &[TransportKind::Tcp]);
+        let (resp_transport, mut resp_receivers) =
+            ConnectionManager::test_with_live_streams(2, 1, &[TransportKind::Tcp]);
+
+        full_pull(&req_transport, 1, 2).await;
+        let request = match decode_body(&drain_payloads!(req_receivers)[0]) {
+            OverlayBody::LsdbSync(req) => req,
+            other => panic!("expected LsdbSync request, got {other:?}"),
+        };
+        handle_request(&responder, &resp_transport, 2, 1, request, 2048).await;
+
+        let mut origins = Vec::new();
+        for payload in drain_payloads!(resp_receivers) {
+            if let OverlayBody::LsdbSyncResp(resp) = decode_body(&payload) {
+                origins.extend(
+                    resp.delta
+                        .iter()
+                        .filter_map(LsaEntry::from_pb)
+                        .map(|l| l.origin),
+                );
+            }
+        }
+        origins.sort();
+        assert_eq!(origins, vec![1, 3]);
     }
 }
 

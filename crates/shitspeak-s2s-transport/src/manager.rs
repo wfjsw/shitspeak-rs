@@ -1904,6 +1904,13 @@ impl ConnectionManager {
         self.live_transport_kinds(node).contains(&kind)
     }
 
+    /// Number of live sessions to `node` on `kind`, whichever side dialled them.
+    pub fn live_session_count(&self, node: NodeIdentifier, kind: TransportKind) -> usize {
+        self.inner
+            .get_peer(node)
+            .map_or(0, |peer| peer.live_stream_count_on(kind))
+    }
+
     pub fn live_peers(&self) -> Vec<(NodeIdentifier, Vec<TransportKind>)> {
         self.inner
             .iter_peers()

@@ -94,6 +94,18 @@ impl DynamicSpf {
                 table.routes.clone(),
                 dijkstra::adjacency_for(&self.graph, key.level, key.metric, cfg),
             );
+            out.insert_degraded(
+                key.metric,
+                key.level,
+                dijkstra::degraded_fallback_on_graph(
+                    &self.graph,
+                    self.self_id,
+                    key.level,
+                    key.metric,
+                    cfg,
+                    &table.routes,
+                ),
+            );
         }
         out
     }
@@ -388,6 +400,9 @@ mod tests {
             loss_sample_count: 0,
             datagram_loss_ppm: 0,
             datagram_loss_sample_count: 0,
+            datagram_rtt_us: 0,
+            datagram_jitter_us: 0,
+            excluded_levels: 0,
             transport_metrics: Vec::new(),
         }
     }

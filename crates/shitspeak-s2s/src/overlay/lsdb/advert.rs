@@ -38,14 +38,19 @@ pub(crate) fn pre_release_metric_lsa_emissions() -> u64 {
 
 use shitspeak_core::NodeIdentifier;
 use shitspeak_proto::s2s_overlay_proto as pb;
-use shitspeak_s2s_transport::{ConnectionManager, MessageClass, SendOptions, ServiceLevel};
+use shitspeak_s2s_transport::{
+    ConnectionManager, MessageClass, SendOptions, ServiceLevel, TransportKind,
+};
 
 use super::super::config::OverlayConfig;
 use super::super::discovery::learn_from_lsa;
 use super::super::duplicate::{DuplicateDetector, DuplicateEvidenceKind};
 use super::super::neighbor::monitor::{NeighborMonitor, NeighborSnapshot, NeighborTransportMetric};
 use super::super::proto::{OverlayBody, encode_message, wrap};
-use super::super::routing::dijkstra::MIN_ROUTE_LOSS_EXCLUSION_SAMPLES;
+use super::super::routing::dijkstra::{
+    MIN_ROUTE_LOSS_EXCLUSION_SAMPLES, level_bit, level_loss_inputs,
+};
+use super::quarantine::QuarantineTable;
 use super::store::{
     AdmissionResult, ApplicationServices, DistributionCapabilities, LinkAdvertised, LinkStateDb,
     LinkTransportAdvertised, LsaEntry, MAX_UPPER_LAYER_CAPABILITIES_BYTES, ReplicationServices,
@@ -88,6 +93,8 @@ pub struct LsaEmitter {
     /// Notify to wake the emitter task on neighbor change.
     pub trigger: Notify,
     last_emitted_content: parking_lot::Mutex<Option<(ContentFingerprint, Instant)>>,
+    /// Origin-side route-exclusion latch per neighbor (see `quarantined_snapshot`).
+    quarantine: parking_lot::Mutex<QuarantineTable>,
 }
 
 impl LsaEmitter {
@@ -125,6 +132,7 @@ impl LsaEmitter {
             self_addresses,
             trigger: Notify::new(),
             last_emitted_content: parking_lot::Mutex::new(None),
+            quarantine: parking_lot::Mutex::new(QuarantineTable::new()),
         }
     }
 
@@ -292,46 +300,121 @@ struct ContentFingerprint {
     gate: u64,
 }
 
+/// Route-exclusion latch of every neighbor, from the monitor snapshot.
+///
+/// Each neighbor's `excluded_levels` is set from the quarantine table, which
+/// observes the raw (unfloored) evidence. Departed neighbors are then dropped
+/// from the table. The snapshot's `excluded_levels` is still 0 when the link is
+/// built below, so the observed evidence is never the legacy floor.
+fn quarantined_snapshot(
+    emitter: &LsaEmitter,
+    monitor: &NeighborMonitor,
+    cfg: &OverlayConfig,
+) -> Vec<NeighborSnapshot> {
+    let mut snap = monitor.snapshot();
+    let now = Instant::now();
+    let mut quarantine = emitter.quarantine.lock();
+    for n in &mut snap {
+        let link = link_from_snapshot(n, cfg);
+        let inputs = [
+            level_loss_inputs(&link, ServiceLevel::Reliable, cfg),
+            level_loss_inputs(&link, ServiceLevel::ReliableLowLatency, cfg),
+            level_loss_inputs(&link, ServiceLevel::BestEffort, cfg),
+        ];
+        n.excluded_levels = quarantine.observe(n.node_id, now, inputs, cfg);
+    }
+    let live: HashSet<NodeIdentifier> = snap.iter().map(|n| n.node_id).collect();
+    quarantine.retain_peers(&live, now, cfg);
+    snap
+}
+
+/// Advertised link for a neighbor snapshot.
+///
+/// For each latched level, the fields a receiver that predates the latch reads
+/// for that level are floored at the legacy exclusion bar
+/// (`max_route_packet_loss_ppm`, confident samples), so it still excludes the
+/// edge. New receivers honour `excluded_levels` instead, so nothing else is
+/// floored and a non-latched level keeps its raw evidence:
+///
+/// * Reliable: the TCP transport metric (read first) and the link loss.
+/// * ReliableLowLatency: the KCP/QUIC transport metrics (read first) and the
+///   link loss.
+/// * BestEffort: the datagram lane (read first when present). Floored values
+///   are non-zero, so the lane is always read.
+fn link_from_snapshot(n: &NeighborSnapshot, cfg: &OverlayConfig) -> LinkAdvertised {
+    let latched = |level: ServiceLevel| n.excluded_levels & level_bit(level) != 0;
+    let reliable = latched(ServiceLevel::Reliable);
+    let rll = latched(ServiceLevel::ReliableLowLatency);
+    let best_effort = latched(ServiceLevel::BestEffort);
+    let floor_ppm = cfg.max_route_packet_loss_ppm();
+    let floor = |floored: bool, loss_ppm: u32, samples: u64| {
+        if floored {
+            (
+                loss_ppm.max(floor_ppm),
+                samples.max(MIN_ROUTE_LOSS_EXCLUSION_SAMPLES),
+            )
+        } else {
+            (loss_ppm, samples)
+        }
+    };
+    let (loss_ppm, loss_sample_count) = floor(reliable || rll, n.loss_ppm, n.loss_sample_count);
+    let (datagram_loss_ppm, datagram_loss_sample_count) = floor(
+        best_effort,
+        n.datagram_loss_ppm,
+        n.datagram_loss_sample_count,
+    );
+    LinkAdvertised {
+        neighbor: n.node_id,
+        rtt_us: n.rtt_us,
+        jitter_us: n.jitter_us,
+        throughput_bps: n.throughput_bps,
+        observed_recv_bps: n.observed_recv_bps,
+        observed_sent_bps: n.observed_sent_bps,
+        throughput_confidence_ppm: n.throughput_confidence_ppm,
+        transports_mask: n.transports_mask,
+        loss_ppm,
+        probe_loss_ppm: n.probe_loss_ppm,
+        native_loss_ppm: n.native_loss_ppm,
+        data_health_ppm: n.data_health_ppm,
+        loss_sample_count,
+        datagram_loss_ppm,
+        datagram_loss_sample_count,
+        datagram_rtt_us: n.datagram_rtt_us,
+        datagram_jitter_us: n.datagram_jitter_us,
+        excluded_levels: n.excluded_levels,
+        transport_metrics: n
+            .transport_metrics
+            .iter()
+            .map(|metric| {
+                let floored = match metric.transport() {
+                    TransportKind::Tcp => reliable,
+                    TransportKind::Kcp | TransportKind::Quic => rll,
+                    TransportKind::Udp => false,
+                };
+                let (loss_ppm, loss_sample_count) =
+                    floor(floored, metric.loss_ppm(), metric.loss_sample_count());
+                LinkTransportAdvertised::new(
+                    metric.transport(),
+                    metric.rtt_us(),
+                    metric.jitter_us(),
+                    loss_ppm,
+                    loss_sample_count,
+                )
+            })
+            .collect(),
+    }
+}
+
 fn build_local_lsa_content(
     emitter: &LsaEmitter,
     snap: &[NeighborSnapshot],
     tombstone: bool,
+    cfg: &OverlayConfig,
 ) -> LsaContent {
     let links = if tombstone {
         Vec::new()
     } else {
-        snap.iter()
-            .map(|n| LinkAdvertised {
-                neighbor: n.node_id,
-                rtt_us: n.rtt_us,
-                jitter_us: n.jitter_us,
-                throughput_bps: n.throughput_bps,
-                observed_recv_bps: n.observed_recv_bps,
-                observed_sent_bps: n.observed_sent_bps,
-                throughput_confidence_ppm: n.throughput_confidence_ppm,
-                transports_mask: n.transports_mask,
-                loss_ppm: n.loss_ppm,
-                probe_loss_ppm: n.probe_loss_ppm,
-                native_loss_ppm: n.native_loss_ppm,
-                data_health_ppm: n.data_health_ppm,
-                loss_sample_count: n.loss_sample_count,
-                datagram_loss_ppm: n.datagram_loss_ppm,
-                datagram_loss_sample_count: n.datagram_loss_sample_count,
-                transport_metrics: n
-                    .transport_metrics
-                    .iter()
-                    .map(|metric| {
-                        LinkTransportAdvertised::new(
-                            metric.transport(),
-                            metric.rtt_us(),
-                            metric.jitter_us(),
-                            metric.loss_ppm(),
-                            metric.loss_sample_count(),
-                        )
-                    })
-                    .collect(),
-            })
-            .collect()
+        snap.iter().map(|n| link_from_snapshot(n, cfg)).collect()
     };
     LsaContent {
         tombstone,
@@ -410,6 +493,7 @@ struct LinkGate {
     loss_ppm: u32,
     loss_confident: bool,
     excessive_loss: bool,
+    excluded_levels: u32,
     voice_udp: VoiceUdpGate,
     voice_datagram: VoiceDatagramGate,
 }
@@ -428,6 +512,7 @@ impl LinkGate {
             voice_udp_gate_from_neighbor_metrics(&n.transport_metrics),
             n.datagram_loss_ppm,
             n.datagram_loss_sample_count,
+            n.excluded_levels,
             cfg,
         )
     }
@@ -445,6 +530,7 @@ impl LinkGate {
             voice_udp_gate_from_link_metrics(&link.transport_metrics),
             link.datagram_loss_ppm,
             link.datagram_loss_sample_count,
+            link.excluded_levels,
             cfg,
         )
     }
@@ -461,6 +547,7 @@ impl LinkGate {
         voice_udp: VoiceUdpGate,
         datagram_loss_ppm: u32,
         datagram_loss_sample_count: u64,
+        excluded_levels: u32,
         cfg: &OverlayConfig,
     ) -> Self {
         let loss_ppm = round_up_u32(loss_ppm, LOSS_GATE_BUCKET_PPM).min(1_000_000);
@@ -479,6 +566,7 @@ impl LinkGate {
             loss_ppm,
             loss_confident,
             excessive_loss: loss_confident && loss_ppm >= cfg.max_route_packet_loss_ppm(),
+            excluded_levels,
             voice_udp,
             voice_datagram: voice_datagram_gate(datagram_loss_ppm, datagram_loss_sample_count),
         }
@@ -488,10 +576,14 @@ impl LinkGate {
         if self.excessive_loss {
             return ServiceEligibility::default();
         }
+        let latched = |level: ServiceLevel| self.excluded_levels & level_bit(level) != 0;
         ServiceEligibility {
-            best_effort: self.transports_mask & cfg.best_effort_transports_mask() != 0,
-            reliable: self.transports_mask & cfg.reliable_transports_mask() != 0,
-            reliable_low_latency: self.transports_mask & cfg.rll_transports_mask() != 0,
+            best_effort: self.transports_mask & cfg.best_effort_transports_mask() != 0
+                && !latched(ServiceLevel::BestEffort),
+            reliable: self.transports_mask & cfg.reliable_transports_mask() != 0
+                && !latched(ServiceLevel::Reliable),
+            reliable_low_latency: self.transports_mask & cfg.rll_transports_mask() != 0
+                && !latched(ServiceLevel::ReliableLowLatency),
         }
     }
 }
@@ -711,8 +803,9 @@ pub fn build_local_lsa(
     emitter: &LsaEmitter,
     snap: &[NeighborSnapshot],
     tombstone: bool,
+    cfg: &OverlayConfig,
 ) -> LsaEntry {
-    let content = build_local_lsa_content(emitter, snap, tombstone);
+    let content = build_local_lsa_content(emitter, snap, tombstone, cfg);
     stamp_local_lsa(emitter, content)
 }
 
@@ -848,6 +941,9 @@ pub fn cost_changed_significantly(
 enum LocalChange {
     Unchanged,
     Metric,
+    /// Exclusion latch transition or a rising full-duplication voice gate: emitted
+    /// immediately, rate-limited by `lsa_urgent_min_interval`.
+    Urgent,
     Structural,
 }
 
@@ -858,6 +954,25 @@ fn classify_local_change(
 ) -> LocalChange {
     {
         let last = emitter.last_published.lock();
+        // A latch transition is urgent. It takes precedence over a membership
+        // change in the same snapshot and over the structural eligibility
+        // change that the same transition causes below: the urgent emit
+        // carries the whole LSA, membership included.
+        for neighbor in snap {
+            let Some(previous) = last.get(&neighbor.node_id).copied() else {
+                continue;
+            };
+            let current = LinkGate::from_snapshot(neighbor, cfg);
+            if previous.excluded_levels != current.excluded_levels {
+                trace!(
+                    peer = %neighbor.node_id,
+                    previous = previous.excluded_levels,
+                    current = current.excluded_levels,
+                    "local lsa urgent gate crossed: route exclusion latch"
+                );
+                return LocalChange::Urgent;
+            }
+        }
         let prev_set: HashSet<NodeIdentifier> = last.keys().copied().collect();
         let now_set: HashSet<NodeIdentifier> = snap.iter().map(|n| n.node_id).collect();
         if prev_set != now_set {
@@ -880,6 +995,10 @@ fn classify_local_change(
         }
     }
 
+    if voice_urgent_rise(emitter, snap, cfg) {
+        return LocalChange::Urgent;
+    }
+
     if cost_changed_significantly(emitter, snap, cfg)
         || voice_cost_changed_significantly(emitter, snap, cfg)
     {
@@ -893,31 +1012,60 @@ fn classify_local_change(
 struct PendingMetricChange {
     fingerprint: ContentFingerprint,
     stable_since: Instant,
+    /// Urgent changes are rate-limited by `lsa_urgent_min_interval`, not held.
+    urgent: bool,
 }
 
 impl PendingMetricChange {
-    fn observe(pending: &mut Option<Self>, fingerprint: ContentFingerprint, now: Instant) {
-        if pending
-            .as_ref()
-            .is_none_or(|candidate| candidate.fingerprint != fingerprint)
-        {
-            *pending = Some(Self {
-                fingerprint,
-                stable_since: now,
-            });
+    /// Record a pending change. A change with a new fingerprint restarts the
+    /// hold. The same fingerprint keeps its hold and may only gain urgency.
+    fn observe(
+        pending: &mut Option<Self>,
+        fingerprint: ContentFingerprint,
+        now: Instant,
+        urgent: bool,
+    ) {
+        match pending {
+            Some(candidate) if candidate.fingerprint == fingerprint => {
+                candidate.urgent |= urgent;
+            }
+            _ => {
+                *pending = Some(Self {
+                    fingerprint,
+                    stable_since: now,
+                    urgent,
+                });
+            }
         }
     }
 
     fn deadline(self, emitter: &LsaEmitter, cfg: &OverlayConfig) -> Instant {
-        let stable_at = self.stable_since + cfg.lsa_metric_hold();
-        let min_interval_at = emitter
+        let last_emitted_at = emitter
             .last_emitted_content
             .lock()
             .as_ref()
-            .map(|(_, emitted_at)| *emitted_at + cfg.lsa_metric_min_emit_interval())
+            .map(|(_, emitted_at)| *emitted_at);
+        if self.urgent {
+            return last_emitted_at
+                .map(|emitted_at| emitted_at + cfg.lsa_urgent_min_interval())
+                .unwrap_or(self.stable_since);
+        }
+        let stable_at = self.stable_since + cfg.lsa_metric_hold();
+        let min_interval_at = last_emitted_at
+            .map(|emitted_at| emitted_at + cfg.lsa_metric_min_emit_interval())
             .unwrap_or(self.stable_since);
         stable_at.max(min_interval_at)
     }
+}
+
+/// May an urgent LSA be emitted now? Yes if none was emitted yet, or if the
+/// urgent rate limit has elapsed since the last emission.
+fn urgent_emit_allowed(emitter: &LsaEmitter, cfg: &OverlayConfig, now: Instant) -> bool {
+    emitter
+        .last_emitted_content
+        .lock()
+        .as_ref()
+        .is_none_or(|(_, emitted_at)| *emitted_at + cfg.lsa_urgent_min_interval() <= now)
 }
 
 /// Has voice quality shifted enough to cross its metric gate? Either the
@@ -953,6 +1101,23 @@ pub fn voice_cost_changed_significantly(
         }
     }
     false
+}
+
+/// Did the full-duplication voice gate rise (false -> true) on the UDP transport
+/// or on the active datagram lane? Rising edges are urgent; falling edges are not.
+fn voice_urgent_rise(emitter: &LsaEmitter, snap: &[NeighborSnapshot], cfg: &OverlayConfig) -> bool {
+    let last = emitter.last_published.lock();
+    snap.iter().any(|n| {
+        let Some(previous) = last.get(&n.node_id).copied() else {
+            return false;
+        };
+        let current = LinkGate::from_snapshot(n, cfg);
+        let udp_rose =
+            !previous.voice_udp.full_dup_loss_active && current.voice_udp.full_dup_loss_active;
+        let datagram_rose = !previous.voice_datagram.full_dup_loss_active
+            && current.voice_datagram.full_dup_loss_active;
+        udp_rose || datagram_rose
+    })
 }
 
 /// Stamp the published-baseline so future change-detection compares
@@ -1128,7 +1293,14 @@ impl LsaFloodPacer {
             pending.drain_batches(max_batch_lsas)
         };
         for (peer, lsas) in batches {
-            send_lsa_flood(&self.transport, self.self_id, peer, lsas).await;
+            send_lsa_flood(
+                &self.transport,
+                self.self_id,
+                peer,
+                lsas,
+                MessageClass::Regular,
+            )
+            .await;
         }
     }
 }
@@ -1138,6 +1310,7 @@ async fn send_lsa_flood(
     self_id: NodeIdentifier,
     dst: NodeIdentifier,
     lsas: Vec<pb::LinkStateAdvert>,
+    class: MessageClass,
 ) {
     if lsas.is_empty() {
         return;
@@ -1159,7 +1332,7 @@ async fn send_lsa_flood(
             dst,
             ServiceLevel::Reliable,
             None,
-            MessageClass::Regular,
+            class,
             payload,
             SendOptions::default().allow_l1_compression(),
         )
@@ -1179,6 +1352,45 @@ pub async fn flood_to_neighbors(
     lsas: Vec<pb::LinkStateAdvert>,
     exclude: Option<NodeIdentifier>,
 ) {
+    flood_with_class(
+        transport,
+        self_id,
+        snap,
+        lsas,
+        exclude,
+        MessageClass::Regular,
+    )
+    .await;
+}
+
+/// Like `flood_to_neighbors`, but on the Control lane: used for urgent origin
+/// LSAs (exclusion transitions, rising voice loss), which bypass pacing.
+pub async fn flood_urgent_to_neighbors(
+    transport: &ConnectionManager,
+    self_id: NodeIdentifier,
+    snap: &[NeighborSnapshot],
+    lsas: Vec<pb::LinkStateAdvert>,
+    exclude: Option<NodeIdentifier>,
+) {
+    flood_with_class(
+        transport,
+        self_id,
+        snap,
+        lsas,
+        exclude,
+        MessageClass::Control,
+    )
+    .await;
+}
+
+async fn flood_with_class(
+    transport: &ConnectionManager,
+    self_id: NodeIdentifier,
+    snap: &[NeighborSnapshot],
+    lsas: Vec<pb::LinkStateAdvert>,
+    exclude: Option<NodeIdentifier>,
+    class: MessageClass,
+) {
     if lsas.is_empty() {
         return;
     }
@@ -1186,7 +1398,7 @@ pub async fn flood_to_neighbors(
         if Some(n.node_id) == exclude {
             continue;
         }
-        send_lsa_flood(transport, self_id, n.node_id, lsas.clone()).await;
+        send_lsa_flood(transport, self_id, n.node_id, lsas.clone(), class).await;
     }
 }
 
@@ -1228,7 +1440,7 @@ pub fn spawn_emitter_task(
             tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = emitter.trigger.notified() => {
-                    let snap = monitor.snapshot();
+                    let snap = quarantined_snapshot(&emitter, &monitor, &cfg);
                     if emitter.force_next_emit.swap(false, Ordering::Relaxed) {
                         pending_metric = None;
                         emit_once_with_reason(&emitter, &lsdb, &monitor, &transport, &pacer, &cfg, EmitReason::Changed).await;
@@ -1240,12 +1452,27 @@ pub fn spawn_emitter_task(
                             emit_once_with_reason(&emitter, &lsdb, &monitor, &transport, &pacer, &cfg, EmitReason::Changed).await;
                         }
                         LocalChange::Metric => {
-                            let content = build_local_lsa_content(&emitter, &snap, false);
+                            let content = build_local_lsa_content(&emitter, &snap, false, &cfg);
                             PendingMetricChange::observe(
                                 &mut pending_metric,
                                 content_fingerprint(&content, &cfg),
                                 Instant::now(),
+                                false,
                             );
+                        }
+                        LocalChange::Urgent => {
+                            if urgent_emit_allowed(&emitter, &cfg, Instant::now()) {
+                                pending_metric = None;
+                                emit_once_with_reason(&emitter, &lsdb, &monitor, &transport, &pacer, &cfg, EmitReason::Urgent).await;
+                            } else {
+                                let content = build_local_lsa_content(&emitter, &snap, false, &cfg);
+                                PendingMetricChange::observe(
+                                    &mut pending_metric,
+                                    content_fingerprint(&content, &cfg),
+                                    Instant::now(),
+                                    true,
+                                );
+                            }
                         }
                         LocalChange::Unchanged => pending_metric = None,
                     }
@@ -1260,18 +1487,44 @@ pub fn spawn_emitter_task(
                         &cfg,
                         EmitReason::Periodic,
                     ).await;
-                    let snap = monitor.snapshot();
+                    let snap = quarantined_snapshot(&emitter, &monitor, &cfg);
                     match classify_local_change(&emitter, &snap, &cfg) {
                         LocalChange::Unchanged | LocalChange::Structural => pending_metric = None,
                         LocalChange::Metric => {
-                            let content = build_local_lsa_content(&emitter, &snap, false);
+                            let content = build_local_lsa_content(&emitter, &snap, false, &cfg);
                             PendingMetricChange::observe(
                                 &mut pending_metric,
                                 content_fingerprint(&content, &cfg),
                                 Instant::now(),
+                                false,
                             );
                         }
+                        LocalChange::Urgent => {
+                            if urgent_emit_allowed(&emitter, &cfg, Instant::now()) {
+                                pending_metric = None;
+                                emit_once_with_reason(&emitter, &lsdb, &monitor, &transport, &pacer, &cfg, EmitReason::Urgent).await;
+                            } else {
+                                let content = build_local_lsa_content(&emitter, &snap, false, &cfg);
+                                PendingMetricChange::observe(
+                                    &mut pending_metric,
+                                    content_fingerprint(&content, &cfg),
+                                    Instant::now(),
+                                    true,
+                                );
+                            }
+                        }
                     }
+                }
+                _ = async {
+                    // Compute the deadline first so the quarantine lock is not held across the await.
+                    let deadline = emitter.quarantine.lock().next_deadline(&cfg);
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    // A latch confirm or hold deadline passed: re-evaluate on the trigger path.
+                    emitter.trigger.notify_one();
                 }
                 _ = async {
                     match pending_deadline {
@@ -1279,24 +1532,31 @@ pub fn spawn_emitter_task(
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    let snap = monitor.snapshot();
-                    match classify_local_change(&emitter, &snap, &cfg) {
+                    let snap = quarantined_snapshot(&emitter, &monitor, &cfg);
+                    let change = classify_local_change(&emitter, &snap, &cfg);
+                    match change {
                         LocalChange::Structural => {
                             pending_metric = None;
                             emit_once_with_reason(&emitter, &lsdb, &monitor, &transport, &pacer, &cfg, EmitReason::Changed).await;
                         }
-                        LocalChange::Metric => {
-                            let content = build_local_lsa_content(&emitter, &snap, false);
+                        LocalChange::Metric | LocalChange::Urgent => {
+                            let content = build_local_lsa_content(&emitter, &snap, false, &cfg);
                             PendingMetricChange::observe(
                                 &mut pending_metric,
                                 content_fingerprint(&content, &cfg),
                                 Instant::now(),
+                                change == LocalChange::Urgent,
                             );
                             let ready = pending_metric
                                 .is_some_and(|candidate| candidate.deadline(&emitter, &cfg) <= Instant::now());
                             if ready {
+                                let reason = if pending_metric.is_some_and(|candidate| candidate.urgent) {
+                                    EmitReason::Urgent
+                                } else {
+                                    EmitReason::Metric
+                                };
                                 pending_metric = None;
-                                emit_once_with_reason(&emitter, &lsdb, &monitor, &transport, &pacer, &cfg, EmitReason::Metric).await;
+                                emit_once_with_reason(&emitter, &lsdb, &monitor, &transport, &pacer, &cfg, reason).await;
                             }
                         }
                         LocalChange::Unchanged => pending_metric = None,
@@ -1311,6 +1571,8 @@ pub fn spawn_emitter_task(
 enum EmitReason {
     Changed,
     Metric,
+    /// Urgent origin change: flooded immediately on the Control lane, not paced.
+    Urgent,
     Periodic,
     Tombstone,
 }
@@ -1378,9 +1640,9 @@ async fn emit_once_with_reason(
     cfg: &OverlayConfig,
     reason: EmitReason,
 ) {
-    let snap = monitor.snapshot();
+    let snap = quarantined_snapshot(emitter, monitor, cfg);
     let tombstone = reason == EmitReason::Tombstone;
-    let content = build_local_lsa_content(emitter, &snap, tombstone);
+    let content = build_local_lsa_content(emitter, &snap, tombstone, cfg);
     let fingerprint = content_fingerprint(&content, cfg);
     if !should_emit_content(emitter, fingerprint, reason, cfg) {
         trace!("unchanged local lsa refresh suppressed");
@@ -1422,6 +1684,8 @@ async fn emit_once_with_reason(
     }
     if tombstone {
         flood_to_neighbors(transport, emitter.self_id, &snap, vec![pb_lsa], None).await;
+    } else if reason == EmitReason::Urgent {
+        flood_urgent_to_neighbors(transport, emitter.self_id, &snap, vec![pb_lsa], None).await;
     } else {
         pacer.enqueue_to_neighbors(&snap, vec![pb_lsa], None);
     }
@@ -1564,6 +1828,9 @@ mod tests {
                 loss_sample_count: 0,
                 datagram_loss_ppm: 0,
                 datagram_loss_sample_count: 0,
+                datagram_rtt_us: 0,
+                datagram_jitter_us: 0,
+                excluded_levels: 0,
                 transport_metrics: Vec::new(),
             })
             .collect()
@@ -1590,7 +1857,7 @@ mod tests {
         let emitter = test_emitter();
         emitter.update_distribution_capabilities(DistributionCapabilities::v1([7, 3]));
 
-        let lsa = build_local_lsa(&emitter, &[], false);
+        let lsa = build_local_lsa(&emitter, &[], false, &OverlayConfig::new(vec![]));
         assert_eq!(
             lsa.application_services.distribution().protocol_version(),
             1
@@ -1608,7 +1875,7 @@ mod tests {
             STRICT_REPLICATION_PROTOCOL_VERSION,
             STRICT_REPLICATION_PROTOCOL_VERSION,
         ));
-        let lsa = build_local_lsa(&emitter, &[], false);
+        let lsa = build_local_lsa(&emitter, &[], false, &OverlayConfig::new(vec![]));
         assert_eq!(
             lsa.strict_replication_protocol_version(),
             STRICT_REPLICATION_PROTOCOL_VERSION
@@ -1627,7 +1894,7 @@ mod tests {
         );
 
         let cfg = OverlayConfig::new(vec![]);
-        let content = build_local_lsa_content(&emitter, &[], false);
+        let content = build_local_lsa_content(&emitter, &[], false, &OverlayConfig::new(vec![]));
         let original = content_fingerprint(&content, &cfg);
         let mut legacy = content.clone();
         legacy.strict_replication_protocol_version = 0;
@@ -1658,7 +1925,7 @@ mod tests {
             Some(&[1, 2, 3][..])
         );
 
-        let lsa = build_local_lsa(&emitter, &[], false);
+        let lsa = build_local_lsa(&emitter, &[], false, &OverlayConfig::new(vec![]));
         assert_eq!(lsa.upper_layer_capabilities(), Some(&[1, 2, 3][..]));
         assert_eq!(
             lsa.to_pb().upper_layer_capabilities.as_deref(),
@@ -1666,7 +1933,7 @@ mod tests {
         );
 
         let cfg = OverlayConfig::new(vec![]);
-        let content = build_local_lsa_content(&emitter, &[], false);
+        let content = build_local_lsa_content(&emitter, &[], false, &OverlayConfig::new(vec![]));
         let original = content_fingerprint(&content, &cfg);
         let mut changed = content.clone();
         changed.upper_layer_capabilities = Some(vec![1, 2, 4]);
@@ -1951,6 +2218,303 @@ mod tests {
     }
 
     #[test]
+    fn exclusion_bit_crossing_is_urgent() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let base = vec![one_neighbor()];
+        record_published(&emitter, &base, &cfg);
+
+        let mut changed = base.clone();
+        changed[0].excluded_levels = dijkstra::level_bit(ServiceLevel::BestEffort);
+        assert_eq!(
+            classify_local_change(&emitter, &changed, &cfg),
+            LocalChange::Urgent
+        );
+    }
+
+    #[test]
+    fn exclusion_recovery_is_urgent() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let mut base = one_neighbor();
+        base.excluded_levels = dijkstra::level_bit(ServiceLevel::BestEffort);
+        let base = vec![base];
+        record_published(&emitter, &base, &cfg);
+
+        let mut changed = base.clone();
+        changed[0].excluded_levels = 0;
+        assert_eq!(
+            classify_local_change(&emitter, &changed, &cfg),
+            LocalChange::Urgent
+        );
+    }
+
+    #[test]
+    fn urgent_is_rate_limited_by_min_interval() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let emitted_at = Instant::now();
+        *emitter.last_emitted_content.lock() = Some((
+            ContentFingerprint {
+                identity: 1,
+                gate: 1,
+            },
+            emitted_at,
+        ));
+        let fingerprint = ContentFingerprint {
+            identity: 2,
+            gate: 2,
+        };
+        let urgent = PendingMetricChange {
+            fingerprint,
+            stable_since: emitted_at,
+            urgent: true,
+        };
+        assert_eq!(
+            urgent.deadline(&emitter, &cfg),
+            emitted_at + cfg.lsa_urgent_min_interval()
+        );
+        let metric = PendingMetricChange {
+            fingerprint,
+            stable_since: emitted_at,
+            urgent: false,
+        };
+        assert_eq!(
+            metric.deadline(&emitter, &cfg),
+            emitted_at
+                + cfg
+                    .lsa_metric_hold()
+                    .max(cfg.lsa_metric_min_emit_interval())
+        );
+    }
+
+    #[test]
+    fn voice_full_dup_rise_is_urgent_fall_is_metric() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let mut base = one_neighbor();
+        base.datagram_loss_ppm = 10_000;
+        base.datagram_loss_sample_count = MIN_ROUTE_LOSS_EXCLUSION_SAMPLES;
+        let base = vec![base];
+        record_published(&emitter, &base, &cfg);
+
+        let mut risen = base.clone();
+        risen[0].datagram_loss_ppm = 40_000;
+        assert_eq!(
+            classify_local_change(&emitter, &risen, &cfg),
+            LocalChange::Urgent
+        );
+
+        record_published(&emitter, &risen, &cfg);
+        let mut fallen = risen.clone();
+        fallen[0].datagram_loss_ppm = 10_000;
+        assert_eq!(
+            classify_local_change(&emitter, &fallen, &cfg),
+            LocalChange::Metric
+        );
+    }
+
+    #[test]
+    fn quarantine_floors_legacy_loss_for_old_peers() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let mut n = one_neighbor();
+        n.loss_ppm = 0;
+        n.loss_sample_count = 0;
+        n.datagram_loss_ppm = 0;
+        n.datagram_loss_sample_count = 0;
+
+        // Reliable latched: link-level loss is floored, datagram fields are not.
+        n.excluded_levels = dijkstra::level_bit(ServiceLevel::Reliable);
+        let link = build_local_lsa_content(&emitter, std::slice::from_ref(&n), false, &cfg)
+            .links
+            .remove(0);
+        assert!(link.loss_ppm >= cfg.max_route_packet_loss_ppm());
+        assert!(link.loss_sample_count >= MIN_ROUTE_LOSS_EXCLUSION_SAMPLES);
+        assert_eq!(link.datagram_loss_ppm, 0);
+        assert_eq!(link.datagram_loss_sample_count, 0);
+
+        // BestEffort latched: the datagram fields are floored too.
+        n.excluded_levels = dijkstra::level_bit(ServiceLevel::BestEffort);
+        let link = build_local_lsa_content(&emitter, std::slice::from_ref(&n), false, &cfg)
+            .links
+            .remove(0);
+        assert!(link.datagram_loss_ppm >= cfg.max_route_packet_loss_ppm());
+        assert!(link.datagram_loss_sample_count >= MIN_ROUTE_LOSS_EXCLUSION_SAMPLES);
+    }
+
+    /// A clean, confident neighbor that also advertises clean TCP and QUIC
+    /// transport metrics.
+    fn neighbor_with_transport_metrics() -> NeighborSnapshot {
+        use shitspeak_s2s_transport::TransportKind;
+        let mut n = one_neighbor();
+        n.loss_ppm = 0;
+        n.loss_sample_count = MIN_ROUTE_LOSS_EXCLUSION_SAMPLES;
+        n.transport_metrics = vec![
+            NeighborTransportMetric::new(
+                TransportKind::Tcp,
+                1_000,
+                0,
+                0,
+                MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
+            ),
+            NeighborTransportMetric::new(
+                TransportKind::Quic,
+                1_000,
+                0,
+                0,
+                MIN_ROUTE_LOSS_EXCLUSION_SAMPLES,
+            ),
+        ];
+        n
+    }
+
+    fn advertised_link(n: &NeighborSnapshot, cfg: &OverlayConfig) -> LinkAdvertised {
+        build_local_lsa_content(&test_emitter(), std::slice::from_ref(n), false, cfg)
+            .links
+            .remove(0)
+    }
+
+    fn advertised_transport(
+        link: &LinkAdvertised,
+        transport: shitspeak_s2s_transport::TransportKind,
+    ) -> &LinkTransportAdvertised {
+        link.transport_metrics
+            .iter()
+            .find(|metric| metric.transport() == transport)
+            .expect("transport metric advertised")
+    }
+
+    #[test]
+    fn reliable_latch_floors_tcp_transport_metric_for_legacy_receivers() {
+        use shitspeak_s2s_transport::TransportKind;
+        // A pre-latch receiver prices Reliable from the TCP transport metric
+        // first and drops the edge only at the legacy 500k bar.
+        let cfg = OverlayConfig::new(vec![]);
+        let mut n = neighbor_with_transport_metrics();
+        n.excluded_levels = dijkstra::level_bit(ServiceLevel::Reliable);
+        let link = advertised_link(&n, &cfg);
+        let tcp = advertised_transport(&link, TransportKind::Tcp);
+        assert!(
+            tcp.loss_ppm() >= cfg.max_route_packet_loss_ppm(),
+            "legacy Reliable reads the TCP metric: {} ppm",
+            tcp.loss_ppm()
+        );
+        assert!(tcp.loss_sample_count() >= MIN_ROUTE_LOSS_EXCLUSION_SAMPLES);
+        assert!(link.loss_ppm >= cfg.max_route_packet_loss_ppm());
+    }
+
+    #[test]
+    fn rll_latch_floors_reliable_udp_transport_metrics_for_legacy_receivers() {
+        use shitspeak_s2s_transport::TransportKind;
+        // A pre-latch receiver prices RLL from the best viable KCP/QUIC
+        // metric, then the link-level loss.
+        let cfg = OverlayConfig::new(vec![]);
+        let mut n = neighbor_with_transport_metrics();
+        n.excluded_levels = dijkstra::level_bit(ServiceLevel::ReliableLowLatency);
+        let link = advertised_link(&n, &cfg);
+        let quic = advertised_transport(&link, TransportKind::Quic);
+        assert!(
+            quic.loss_ppm() >= cfg.max_route_packet_loss_ppm(),
+            "legacy RLL reads the QUIC metric: {} ppm",
+            quic.loss_ppm()
+        );
+        assert!(quic.loss_sample_count() >= MIN_ROUTE_LOSS_EXCLUSION_SAMPLES);
+        assert!(link.loss_ppm >= cfg.max_route_packet_loss_ppm());
+        // Reliable is not latched: its TCP metric stays raw.
+        assert_eq!(
+            advertised_transport(&link, TransportKind::Tcp).loss_ppm(),
+            0
+        );
+    }
+
+    #[test]
+    fn best_effort_only_latch_does_not_inflate_other_levels() {
+        use shitspeak_s2s_transport::TransportKind;
+        let cfg = OverlayConfig::new(vec![]);
+        let mut n = neighbor_with_transport_metrics();
+        n.datagram_loss_ppm = 120_000;
+        n.datagram_loss_sample_count = MIN_ROUTE_LOSS_EXCLUSION_SAMPLES;
+        n.excluded_levels = dijkstra::level_bit(ServiceLevel::BestEffort);
+        let link = advertised_link(&n, &cfg);
+        // The legacy BestEffort decoder reads the datagram lane: floored.
+        assert!(link.datagram_loss_ppm >= cfg.max_route_packet_loss_ppm());
+        // Nothing a non-latched level reads is floored.
+        assert_eq!(link.loss_ppm, 0, "aggregate link loss must stay raw");
+        assert_eq!(
+            advertised_transport(&link, TransportKind::Tcp).loss_ppm(),
+            0
+        );
+        assert_eq!(
+            advertised_transport(&link, TransportKind::Quic).loss_ppm(),
+            0
+        );
+        for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
+            let (loss, _) = dijkstra::level_loss_inputs(&link, level, &cfg);
+            assert!(
+                loss < cfg.route_exclusion_loss_ppm(level),
+                "{level:?} sees {loss} ppm from a BestEffort-only latch"
+            );
+        }
+    }
+
+    #[test]
+    fn latch_transition_with_membership_change_is_urgent() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let base = snap(&[2]);
+        record_published(&emitter, &base, &cfg);
+
+        // Neighbor 3 appears in the same snapshot in which neighbor 2 latches.
+        let mut changed = snap(&[2, 3]);
+        changed[0].excluded_levels = dijkstra::level_bit(ServiceLevel::BestEffort);
+        assert_eq!(
+            classify_local_change(&emitter, &changed, &cfg),
+            LocalChange::Urgent
+        );
+
+        // A neighbor departs while the remaining one recovers.
+        let mut base = snap(&[2, 3]);
+        base[0].excluded_levels = dijkstra::level_bit(ServiceLevel::BestEffort);
+        let emitter = test_emitter();
+        record_published(&emitter, &base, &cfg);
+        let recovered = snap(&[2]);
+        assert_eq!(
+            classify_local_change(&emitter, &recovered, &cfg),
+            LocalChange::Urgent
+        );
+
+        // Membership change alone stays structural.
+        let emitter = test_emitter();
+        record_published(&emitter, &snap(&[2]), &cfg);
+        assert_eq!(
+            classify_local_change(&emitter, &snap(&[2, 3]), &cfg),
+            LocalChange::Structural
+        );
+    }
+
+    #[test]
+    fn service_eligibility_masks_excluded_levels() {
+        let cfg = OverlayConfig::new(vec![]);
+        let mut n = one_neighbor();
+        n.transports_mask = u32::MAX;
+        let open = LinkGate::from_snapshot(&n, &cfg).service_eligibility(&cfg);
+        assert!(open.best_effort && open.reliable && open.reliable_low_latency);
+
+        n.excluded_levels = dijkstra::level_bit(ServiceLevel::BestEffort);
+        let e = LinkGate::from_snapshot(&n, &cfg).service_eligibility(&cfg);
+        assert!(!e.best_effort && e.reliable && e.reliable_low_latency);
+
+        n.excluded_levels = dijkstra::level_bit(ServiceLevel::Reliable);
+        let e = LinkGate::from_snapshot(&n, &cfg).service_eligibility(&cfg);
+        assert!(!e.reliable && e.best_effort && e.reliable_low_latency);
+
+        n.excluded_levels = dijkstra::level_bit(ServiceLevel::ReliableLowLatency);
+        let e = LinkGate::from_snapshot(&n, &cfg).service_eligibility(&cfg);
+        assert!(!e.reliable_low_latency && e.best_effort && e.reliable);
+    }
+
+    #[test]
     fn raw_loss_breakdown_and_sample_count_inside_confidence_class_do_not_emit() {
         let cfg = OverlayConfig::new(vec![]);
         let emitter = test_emitter();
@@ -2040,7 +2604,7 @@ mod tests {
         neighbor.transports_mask = MASK_SEQUENCE[0];
         let mut snapshot = vec![neighbor];
 
-        let initial = build_local_lsa(&emitter, &snapshot, false);
+        let initial = build_local_lsa(&emitter, &snapshot, false, &OverlayConfig::new(vec![]));
         assert_eq!(db.admit(initial), AdmissionResult::Accepted);
         assert_eq!(
             db.admit(LsaEntry {
@@ -2081,7 +2645,7 @@ mod tests {
             // Synthetic link-state injection follows the same construction and
             // admission path as the emitter, then exercises routing over the
             // accepted LSDB snapshot without waiting for EWMA sampling.
-            let lsa = build_local_lsa(&emitter, &snapshot, false);
+            let lsa = build_local_lsa(&emitter, &snapshot, false, &OverlayConfig::new(vec![]));
             assert_eq!(db.admit(lsa), AdmissionResult::Accepted);
             assert_eq!(db.distribution_epoch(), structural_epoch);
 
@@ -2126,13 +2690,13 @@ mod tests {
         *emitter.last_emitted_content.lock() = Some((first, now));
 
         let mut pending = None;
-        PendingMetricChange::observe(&mut pending, first, now);
+        PendingMetricChange::observe(&mut pending, first, now, false);
         assert_eq!(
             pending.unwrap().deadline(&emitter, &cfg),
             now + Duration::from_secs(5)
         );
 
-        PendingMetricChange::observe(&mut pending, second, now + Duration::from_secs(4));
+        PendingMetricChange::observe(&mut pending, second, now + Duration::from_secs(4), false);
         assert_eq!(
             pending.unwrap().deadline(&emitter, &cfg),
             now + Duration::from_secs(9)
@@ -2168,7 +2732,7 @@ mod tests {
             .with_lsa_max_age(Duration::from_secs(120))
             .with_lsa_unchanged_refresh_interval(Duration::from_secs(90));
 
-        let content = build_local_lsa_content(&emitter, &[], false);
+        let content = build_local_lsa_content(&emitter, &[], false, &OverlayConfig::new(vec![]));
         let fingerprint = content_fingerprint(&content, &cfg);
         assert!(should_emit_content(
             &emitter,
@@ -2194,7 +2758,7 @@ mod tests {
         ));
 
         max_users.store(20, Ordering::Relaxed);
-        let changed = build_local_lsa_content(&emitter, &[], false);
+        let changed = build_local_lsa_content(&emitter, &[], false, &OverlayConfig::new(vec![]));
         let changed_fingerprint = content_fingerprint(&changed, &cfg);
         assert!(should_emit_content(
             &emitter,
@@ -2259,7 +2823,7 @@ mod tests {
         base.loss_sample_count = MIN_ROUTE_LOSS_EXCLUSION_SAMPLES;
         let base = vec![base];
 
-        let content = build_local_lsa_content(&emitter, &base, false);
+        let content = build_local_lsa_content(&emitter, &base, false, &OverlayConfig::new(vec![]));
         let fingerprint = content_fingerprint(&content, &cfg);
         record_emitted_content(&emitter, fingerprint);
 
@@ -2271,7 +2835,8 @@ mod tests {
         changed[0].native_loss_ppm = 900_000;
         changed[0].data_health_ppm = 900_000;
         changed[0].loss_sample_count = MIN_ROUTE_LOSS_EXCLUSION_SAMPLES + 16;
-        let changed_content = build_local_lsa_content(&emitter, &changed, false);
+        let changed_content =
+            build_local_lsa_content(&emitter, &changed, false, &OverlayConfig::new(vec![]));
         let changed_fingerprint = content_fingerprint(&changed_content, &cfg);
 
         assert_eq!(fingerprint.gate, changed_fingerprint.gate);
@@ -2295,13 +2860,14 @@ mod tests {
         let base = vec![base];
         record_published(&emitter, &base, &cfg);
 
-        let content = build_local_lsa_content(&emitter, &base, false);
+        let content = build_local_lsa_content(&emitter, &base, false, &OverlayConfig::new(vec![]));
         let fingerprint = content_fingerprint(&content, &cfg);
         record_emitted_content(&emitter, fingerprint);
 
         let mut changed = base.clone();
         changed[0].rtt_us = 101_000;
-        let changed_content = build_local_lsa_content(&emitter, &changed, false);
+        let changed_content =
+            build_local_lsa_content(&emitter, &changed, false, &OverlayConfig::new(vec![]));
         let changed_fingerprint = content_fingerprint(&changed_content, &cfg);
 
         assert_ne!(fingerprint.gate, changed_fingerprint.gate);

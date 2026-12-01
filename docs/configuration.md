@@ -668,6 +668,28 @@ packet_loss_ewma_alpha = 0.02
 ping_interval_secs = 2
 idle_ping_interval_secs = 10
 native_stats_interval_secs = 10
+# Close the redundant one of two opposite-direction sessions of the same stream
+# transport to one peer, after the grace delay. QUIC closes it with application
+# close code 0x104 (redundant session closed). Off by default: the election is
+# local and not negotiated, so enable it only once every peer runs a build with
+# dedupe. Against an older peer it closes that peer's dialled session on every
+# install and the peer redials each backoff, dropping data queued on it.
+# Capability negotiation is future work.
+dedupe_redundant_sessions = false
+redundant_session_close_grace_ms = 2000
+# Pings a busy TCP/KCP session may skip in a row (0 = never skip);
+# keepalive_suppress_udp applies the same suppression to UDP sessions.
+keepalive_max_consecutive_suppressed = 1
+keepalive_suppress_udp = false
+# Activity-free time after which a TCP/KCP session pings at the standby
+# interval instead (0 on either disables standby). standby_ping_interval_secs
+# must not exceed 30 (a third of the 90 s KCP idle-session expiry; QUIC is
+# exempt from standby) and standby_after_secs must not be below
+# idle_ping_interval_secs.
+standby_after_secs = 30
+standby_ping_interval_secs = 15
+# Stop UDP MTU probing after this many consecutive lost probes (0 = never).
+udp_mtu_probe_max_consecutive_losses = 3
 # Maximum write deadline for TCP/QUIC streams. KCP uses its native
 # no-progress watchdog unless `no_progress_close_ms` is zero.
 stream_write_timeout_ms = 1000
@@ -834,15 +856,51 @@ voice_fec_sliding_window = 4
 [s2s.overlay]
 hello_interval_ms = 1000
 hello_dead_interval_ms = 4000
+# Hello v2 switch. false is the rollback: wire-identical to the legacy Hello.
+# Canary on HK first (see docs/observability.md, Rollout / canary).
+hello_v2_enabled = true
 lsa_max_age_ms = 120000
 lsdb_sync_max_response_lsas = 2048
-lsa_flood_pacing_interval_ms = 1000
+# Base damping window for link-up LSDB syncs. A link-up sends a digest request
+# rather than a full pull+push. The window doubles per flap up to a 30 s cap;
+# the flap count resets after 6x this value of quiet.
+lsdb_link_up_sync_damp_ms = 5000
+# Milliseconds to coalesce LSA floods before sending (default is now 200).
+lsa_flood_pacing_interval_ms = 200
 lsa_flood_max_batch_lsas = 4096
 lsa_refresh_reduction_enabled = true
 lsa_unchanged_refresh_interval_secs = 90
 routing_dynamic_spf_enabled = true
 cost_rerun_min_interval_ms = 5000
 cost_rerun_loss_ppm = 100000
+# Per-service-level loss (ppm) at or above which a confidently measured
+# (>= 32 samples) link is excluded: BestEffort 100000, ReliableLowLatency
+# 150000, Reliable 250000. Each is capped by the legacy max_route_packet_loss_ppm
+# ceiling (500000). Setting all three to 500000 moves the thresholds back to the
+# legacy bar but does not restore the old behaviour: the origin quarantine latch
+# (confirm, hold, flap doubling, advertised excluded_levels and the legacy-field
+# floors) still runs at that bar, and Reliable still switches from a TCP metric
+# that is over its threshold to the best viable KCP/QUIC metric. There is no
+# switch that restores the old single bar.
+# When every path to a destination is excluded at Reliable or
+# ReliableLowLatency, those lookups fall back to a last-resort table filtered
+# only by max_route_packet_loss_ppm (a link with excluded_levels set skips the
+# loss check there, since its advertised loss is floored), so reliable traffic
+# still flows at degraded cost. BestEffort (voice) never uses that table.
+route_exclusion_loss_ppm_best_effort = 100000
+route_exclusion_loss_ppm_rll = 150000
+route_exclusion_loss_ppm_reliable = 250000
+# Origin quarantine latch: exit threshold as a percent of the enter threshold
+# (50 = exit at half), the time loss must stay over the enter threshold before
+# latching, the base/max hold (hold doubles per flap), and the window within
+# which a re-entry counts as a flap.
+route_exclusion_exit_ratio_pct = 50
+route_exclusion_confirm_ms = 1000
+route_quarantine_hold_ms = 5000
+route_quarantine_hold_max_ms = 120000
+route_quarantine_flap_window_ms = 60000
+# Minimum spacing of urgent (exclusion / recovery / full-dup) LSA emits.
+lsa_urgent_min_interval_ms = 1000
 route_transit_messages = true
 ordered_lane_cap = 64
 ordered_pending_window_packets = 1024
@@ -930,6 +988,11 @@ reliable lanes maintain independent adaptive dictionary state. Streams and
 DATAGRAM share the same congestion controller and path capacity, and Quinn
 schedules queued DATAGRAM frames before stream frames; the separate lanes are
 not bandwidth reservations.
+
+QUIC application close codes: 0x100 setup protocol failure, 0x101 required lane
+failed, 0x102 local shutdown, 0x103 duplicate node (acceptor refused a dialer
+whose node id is held by a live session from a known endpoint), 0x104 redundant
+session closed (`dedupe_redundant_sessions`).
 
 The setup timeout applies after v2 has been negotiated. A v2 lane or DATAGRAM
 capability failure closes the connection rather than retrying `s2s/1` inside

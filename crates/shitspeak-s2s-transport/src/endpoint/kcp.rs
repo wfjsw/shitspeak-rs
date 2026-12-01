@@ -4,10 +4,12 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use rustls_pki_types::ServerName;
+use shitspeak_core::memory::{self, ComponentMemory, ProbeState};
 use tokio::sync::Semaphore;
 use tokio_kcp::{KcpConfig, KcpListener, KcpNoDelayConfig, KcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -19,10 +21,14 @@ use super::super::identity::parse_peer_cn;
 use super::super::manager::ManagerInner;
 use super::super::native_stats;
 use super::super::service_level::TransportKind;
+use super::super::session_metrics::{
+    HandshakeDirection, HandshakeFailureReason, record_handshake_failure,
+};
 use super::{
     Endpoint, classify_dialed_self_loop, inbound_identity_conflict, install_stream_session,
     mux::{DISCRIMINATOR_LEN, PrefixedUdpSocket, UdpMuxSet},
-    reject_accepted_self_loop, reject_duplicate_identity_stream, tls_self_loop_exporter,
+    record_inbound_handshake_failure, reject_accepted_self_loop, reject_duplicate_identity_stream,
+    remote_ip_is_known_peer, tls_self_loop_exporter,
 };
 
 const KCP_MAX_LISTENER_SESSIONS: usize = 512;
@@ -55,6 +61,26 @@ impl KcpEndpoint {
     }
 }
 
+/// Export the listener's live session count to the memory metrics. The handle is
+/// weak, so the probe retires itself once the listener is gone. Several listen
+/// addresses report under one component and are summed by the exporter.
+fn register_session_probe(sessions: Weak<AtomicUsize>) {
+    memory::register_probe(move |out| session_probe(&sessions, out));
+}
+
+fn session_probe(sessions: &Weak<AtomicUsize>, out: &mut Vec<ComponentMemory>) -> ProbeState {
+    match sessions.upgrade() {
+        Some(count) => {
+            out.push(ComponentMemory::new(
+                "transport_kcp_sessions",
+                count.load(Ordering::Relaxed),
+            ));
+            ProbeState::Alive
+        }
+        None => ProbeState::Gone,
+    }
+}
+
 impl Endpoint for KcpEndpoint {
     async fn start(self: Arc<Self>, inner: Arc<ManagerInner>) -> io::Result<()> {
         let acceptor = TlsAcceptor::from(self.server_tls.clone());
@@ -68,6 +94,7 @@ impl Endpoint for KcpEndpoint {
                 .await
                 .map_err(|e| io::Error::other(format!("kcp mux bind {addr}: {e}")))?;
             debug!(%addr, "kcp listener up");
+            register_session_probe(listener.session_count_handle());
             tokio::spawn(accept_loop(
                 listener,
                 acceptor.clone(),
@@ -207,6 +234,13 @@ async fn accept_loop(
                     Err(e) => { warn!(error=%e, "kcp accept failed"); continue; }
                 };
                 let Ok(permit) = inbound_handshakes.clone().try_acquire_owned() else {
+                    record_handshake_failure(
+                        TransportKind::Kcp,
+                        HandshakeDirection::Inbound,
+                        HandshakeFailureReason::CapReached,
+                        Duration::ZERO,
+                        remote_ip_is_known_peer(&inner, peer_addr),
+                    );
                     warn!(
                         %peer_addr,
                         max_inbound_handshakes = KCP_MAX_INBOUND_HANDSHAKES,
@@ -218,8 +252,23 @@ async fn accept_loop(
                 let acceptor_c = acceptor.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = handle_inbound(inner_c, acceptor_c, sock, peer_addr).await {
-                        warn!(error=%e, %peer_addr, "kcp inbound handshake failed");
+                    let started = Instant::now();
+                    if let Err(e) = handle_inbound(inner_c.clone(), acceptor_c, sock, peer_addr).await {
+                        let (reason, elapsed_ms, known_peer_ip) = record_inbound_handshake_failure(
+                            &inner_c,
+                            TransportKind::Kcp,
+                            peer_addr,
+                            &e,
+                            started,
+                        );
+                        match reason {
+                            HandshakeFailureReason::Eof | HandshakeFailureReason::AbortedByPeer => {
+                                debug!(error=%e, %peer_addr, reason=reason.name(), elapsed_ms, known_peer_ip, "kcp inbound handshake failed");
+                            }
+                            _ => {
+                                warn!(error=%e, %peer_addr, reason=reason.name(), elapsed_ms, known_peer_ip, "kcp inbound handshake failed");
+                            }
+                        }
                     }
                 });
             }
@@ -291,5 +340,30 @@ mod tests {
     fn kcp_config_reserves_discriminator_mtu_budget() {
         let cfg = kcp_config(KcpTuning::default());
         assert_eq!(cfg.mtu, KcpConfig::default().mtu - DISCRIMINATOR_LEN);
+    }
+
+    #[test]
+    fn kcp_session_memory_probe_reports_the_live_count_and_retires() {
+        let handle = {
+            let count = Arc::new(AtomicUsize::new(3));
+            let handle = Arc::downgrade(&count);
+
+            let mut out = Vec::new();
+            assert_eq!(session_probe(&handle, &mut out), ProbeState::Alive);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].component(), "transport_kcp_sessions");
+            assert_eq!(out[0].items(), 3);
+
+            count.store(5, Ordering::Relaxed);
+            let mut out = Vec::new();
+            session_probe(&handle, &mut out);
+            assert_eq!(out[0].items(), 5);
+            handle
+        };
+
+        // The only strong reference went out of scope with the block above.
+        let mut out = Vec::new();
+        assert_eq!(session_probe(&handle, &mut out), ProbeState::Gone);
+        assert!(out.is_empty());
     }
 }

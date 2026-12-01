@@ -5,6 +5,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use shitspeak_core::NodeIdentifier;
+use shitspeak_core::memory::ComponentMemory;
 
 pub(crate) const TREE_HINT_ATTACHMENT_KIND: u32 = 1;
 const MAX_ATTACHMENT_BYTES: usize = 256 * 1024;
@@ -150,6 +151,25 @@ impl AttachmentCache {
         (assembled.len() == entry.total_bytes).then(|| Bytes::from(assembled))
     }
 
+    /// Register a memory probe for this cache; the probe holds only a weak
+    /// reference to it.
+    pub(crate) fn register_memory_probe(owner: &std::sync::Arc<Self>) {
+        shitspeak_core::memory::register_owner(owner, |cache, out| cache.memory_report(out));
+    }
+
+    /// Entries are capped at `MAX_CACHED_ENTRIES`, so summing chunk lengths is
+    /// a small bounded walk. Bytes are retained chunk payload lengths.
+    pub(crate) fn memory_report(&self, out: &mut Vec<ComponentMemory>) {
+        let Some(inner) = self.inner.try_lock() else {
+            return;
+        };
+        let bytes = inner
+            .values()
+            .map(|entry| entry.chunks.values().map(Bytes::len).sum::<usize>())
+            .sum::<usize>();
+        out.push(ComponentMemory::new("overlay_attachment_cache", inner.len()).with_bytes(bytes));
+    }
+
     fn purge_expired(&self) {
         let now = Instant::now();
         self.inner.lock().retain(|_, entry| entry.expires_at > now);
@@ -232,5 +252,19 @@ mod tests {
             cache.insert_chunk(key(), 0, 1, MAX_ATTACHMENT_BYTES + 1, Bytes::new()),
             None
         );
+    }
+
+    #[test]
+    fn memory_report_counts_entries_and_chunk_bytes() {
+        let cache = AttachmentCache::default();
+        cache.insert_inline(key(), Bytes::from_static(b"hint"));
+        let other = AttachmentKey::new(7, 11, 14, 17, 19);
+        cache.insert_chunk(other, 0, 2, 5, Bytes::from_static(b"abc"));
+        let mut out = Vec::new();
+        cache.memory_report(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].component(), "overlay_attachment_cache");
+        assert_eq!(out[0].items(), 2);
+        assert_eq!(out[0].bytes(), Some(7));
     }
 }
