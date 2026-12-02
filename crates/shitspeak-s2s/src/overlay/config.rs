@@ -50,6 +50,9 @@ pub const RELIABLE_TRANSPORTS_DEFAULT: TransportMask = transport_bit(TransportKi
 pub const ALL_TRANSPORTS_DEFAULT: TransportMask =
     RELIABLE_TRANSPORTS_DEFAULT | transport_bit(TransportKind::Udp);
 
+/// Upper bound of `route_voice_hop_penalty_points`.
+const MAX_ROUTE_VOICE_HOP_PENALTY_POINTS: f64 = 20.0;
+
 /// Knobs for [`super::OverlayNetwork::start`].
 #[derive(Debug, Clone)]
 pub struct OverlayConfig {
@@ -132,6 +135,9 @@ pub struct OverlayConfig {
     route_voice_max_extra_delay_ms: u32,
     /// Next-hop hysteresis margin in impairment points (0 = off).
     route_voice_switch_margin_points: u32,
+    /// Impairment points added to the ConversationalQuality cost of every
+    /// edge: a per-hop penalty that prefers the direct path (0 = off).
+    route_voice_hop_penalty_points: f64,
 
     // ── Cost-change re-emit thresholds ──
     cost_rerun_rtt_pct: f64, // re-emit when RTT shifts >= this fraction
@@ -243,8 +249,9 @@ impl OverlayConfig {
 
             route_voice_usage_throughput_term_enabled: false,
             route_voice_max_stretch_pct: 150,
-            route_voice_max_extra_delay_ms: 80,
+            route_voice_max_extra_delay_ms: 30,
             route_voice_switch_margin_points: 3,
+            route_voice_hop_penalty_points: 1.0,
 
             cost_rerun_rtt_pct: 0.25,
             cost_rerun_throughput_pct: 0.50,
@@ -432,6 +439,11 @@ impl OverlayConfig {
     /// Voice next-hop hysteresis margin in impairment points (0 disables).
     pub fn route_voice_switch_margin_points(&self) -> u32 {
         self.route_voice_switch_margin_points
+    }
+    /// Per-edge impairment penalty of the ConversationalQuality cost, in
+    /// points (0 disables).
+    pub fn route_voice_hop_penalty_points(&self) -> f64 {
+        self.route_voice_hop_penalty_points
     }
     pub fn cost_rerun_rtt_pct(&self) -> f64 {
         self.cost_rerun_rtt_pct
@@ -701,6 +713,15 @@ impl OverlayConfig {
         self.route_voice_switch_margin_points = points.min(100);
         self
     }
+    pub fn with_route_voice_hop_penalty_points(mut self, points: f64) -> Self {
+        // NaN disables the penalty; anything else is clamped to 0..=20.
+        self.route_voice_hop_penalty_points = if points.is_nan() {
+            0.0
+        } else {
+            points.clamp(0.0, MAX_ROUTE_VOICE_HOP_PENALTY_POINTS)
+        };
+        self
+    }
     pub fn with_cost_rerun_min_interval(mut self, d: Duration) -> Self {
         self.cost_rerun_min_interval = d;
         self
@@ -930,6 +951,9 @@ pub struct OverlayTuning {
     /// Voice next-hop hysteresis margin, impairment points (0 = off).
     #[serde(default = "default_route_voice_switch_margin_points")]
     route_voice_switch_margin_points: u32,
+    /// Voice per-edge impairment penalty, points (0 = off).
+    #[serde(default = "default_route_voice_hop_penalty_points")]
+    route_voice_hop_penalty_points: f64,
 
     #[serde(default = "default_cost_rerun_min_interval_ms")]
     pub cost_rerun_min_interval_ms: u64,
@@ -1019,6 +1043,7 @@ impl Default for OverlayTuning {
             route_voice_max_stretch_pct: default_route_voice_max_stretch_pct(),
             route_voice_max_extra_delay_ms: default_route_voice_max_extra_delay_ms(),
             route_voice_switch_margin_points: default_route_voice_switch_margin_points(),
+            route_voice_hop_penalty_points: default_route_voice_hop_penalty_points(),
             cost_rerun_min_interval_ms: default_cost_rerun_min_interval_ms(),
             cost_rerun_loss_ppm: default_cost_rerun_loss_ppm(),
             ordered_lane_cap: default_ordered_lane_cap(),
@@ -1109,6 +1134,7 @@ impl OverlayTuning {
             .with_route_voice_max_stretch_pct(self.route_voice_max_stretch_pct)
             .with_route_voice_max_extra_delay_ms(self.route_voice_max_extra_delay_ms)
             .with_route_voice_switch_margin_points(self.route_voice_switch_margin_points)
+            .with_route_voice_hop_penalty_points(self.route_voice_hop_penalty_points)
             .with_ordered_lane_cap(
                 NonZeroUsize::new(self.ordered_lane_cap)
                     .unwrap_or_else(|| NonZeroUsize::new(default_ordered_lane_cap()).unwrap()),
@@ -1257,10 +1283,13 @@ fn default_route_voice_max_stretch_pct() -> u32 {
     150
 }
 fn default_route_voice_max_extra_delay_ms() -> u32 {
-    80
+    30
 }
 fn default_route_voice_switch_margin_points() -> u32 {
     3
+}
+fn default_route_voice_hop_penalty_points() -> f64 {
+    1.0
 }
 
 fn default_ordered_lane_cap() -> usize {
@@ -1483,13 +1512,13 @@ mod tests {
 
     #[test]
     fn overlay_tuning_voice_route_stability_defaults_overrides_and_clamps() {
-        // Defaults: usage throughput term off, stretch cap 150% / +80 ms,
+        // Defaults: usage throughput term off, stretch cap 150% / +30 ms,
         // hysteresis margin 3 impairment points. Both construction paths agree.
         let applied = OverlayTuning::default().apply(OverlayConfig::new(vec![]));
         for cfg in [&applied, &OverlayConfig::new(vec![])] {
             assert!(!cfg.route_voice_usage_throughput_term_enabled());
             assert_eq!(cfg.route_voice_max_stretch_pct(), 150);
-            assert_eq!(cfg.route_voice_max_extra_delay_ms(), 80);
+            assert_eq!(cfg.route_voice_max_extra_delay_ms(), 30);
             assert_eq!(cfg.route_voice_switch_margin_points(), 3);
         }
 
@@ -1498,7 +1527,7 @@ mod tests {
         let cfg = parsed.apply(OverlayConfig::new(vec![]));
         assert!(!cfg.route_voice_usage_throughput_term_enabled());
         assert_eq!(cfg.route_voice_max_stretch_pct(), 150);
-        assert_eq!(cfg.route_voice_max_extra_delay_ms(), 80);
+        assert_eq!(cfg.route_voice_max_extra_delay_ms(), 30);
         assert_eq!(cfg.route_voice_switch_margin_points(), 3);
 
         // Overrides, including the kill switches (true / 0 / 0 / 0).
@@ -1559,6 +1588,54 @@ mod tests {
             base.with_route_voice_usage_throughput_term_enabled(true)
                 .route_voice_usage_throughput_term_enabled()
         );
+    }
+
+    #[test]
+    fn overlay_tuning_voice_hop_penalty_default_override_and_clamp() {
+        let applied = OverlayTuning::default().apply(OverlayConfig::new(vec![]));
+        for cfg in [&applied, &OverlayConfig::new(vec![])] {
+            assert_eq!(cfg.route_voice_hop_penalty_points(), 1.0);
+        }
+        let parsed: OverlayTuning = serde_json::from_str("{}").expect("empty tuning parses");
+        assert_eq!(
+            parsed
+                .apply(OverlayConfig::new(vec![]))
+                .route_voice_hop_penalty_points(),
+            1.0
+        );
+
+        let parsed: OverlayTuning =
+            serde_json::from_str(r#"{"route_voice_hop_penalty_points": 0}"#).expect("parses");
+        assert_eq!(
+            parsed
+                .apply(OverlayConfig::new(vec![]))
+                .route_voice_hop_penalty_points(),
+            0.0,
+            "0 disables the penalty"
+        );
+        let parsed: OverlayTuning =
+            serde_json::from_str(r#"{"route_voice_hop_penalty_points": 2.5}"#).expect("parses");
+        assert_eq!(
+            parsed
+                .apply(OverlayConfig::new(vec![]))
+                .route_voice_hop_penalty_points(),
+            2.5
+        );
+
+        // Clamped to 0..=20; NaN disables.
+        let base = OverlayConfig::new(vec![]);
+        let clamp = |points: f64| {
+            base.clone()
+                .with_route_voice_hop_penalty_points(points)
+                .route_voice_hop_penalty_points()
+        };
+        assert_eq!(clamp(-3.0), 0.0);
+        assert_eq!(clamp(0.0), 0.0);
+        assert_eq!(clamp(7.5), 7.5);
+        assert_eq!(clamp(20.0), 20.0);
+        assert_eq!(clamp(1_000.0), 20.0);
+        assert_eq!(clamp(f64::INFINITY), 20.0);
+        assert_eq!(clamp(f64::NAN), 0.0);
     }
 
     #[test]

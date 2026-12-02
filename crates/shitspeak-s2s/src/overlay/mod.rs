@@ -2095,12 +2095,31 @@ impl OverlayNetwork {
                 ),
                 ..scope
             };
+            // An active voice tree that now exceeds the latency-stretch cap is
+            // replaced by the compliant candidate even if that is costlier.
+            let active_voice_cap_violation = self
+                .inner
+                .distribution
+                .active_tree(scope)
+                .is_some_and(|active| {
+                    let active_edges: Vec<_> = active.state().edges().collect();
+                    let active_members: Vec<_> = active.state().members().collect();
+                    routing.active_tree_cap_violation_replaceable(
+                        self.inner.self_id,
+                        (&active_edges, &active_members),
+                        (&tree_edges, &tree_dsts),
+                        level,
+                        routing_metric,
+                        &excluded,
+                    )
+                });
             let Some(selected) = self.inner.distribution.stage_candidate_with_legacy(
                 key,
                 state,
                 recipient_path_cost,
                 routing_generation,
                 legacy_dsts.iter().copied().collect(),
+                active_voice_cap_violation,
             ) else {
                 distribution_metrics::record_compatibility_fallback_with_context(
                     distribution_metrics::DistributionMetricContext::new(

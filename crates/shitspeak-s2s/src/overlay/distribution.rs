@@ -2501,9 +2501,16 @@ impl DistributionPlane {
             path_cost,
             routing_generation,
             HashSet::new(),
+            false,
         )
     }
 
+    /// `active_voice_cap_violation`: the caller found that the ACTIVE tree
+    /// violates the voice latency-stretch cap for some recipient while the
+    /// `candidate` does not (`RoutingTables::tree_violates_voice_cap`). The
+    /// compliant candidate then replaces the active tree without having to
+    /// be `METRIC_RESHAPE_IMPROVEMENT_PERCENT` cheaper (the cap can force a
+    /// costlier tree); a non-violating active tree keeps the cost hysteresis.
     pub(crate) fn stage_candidate_with_legacy(
         &self,
         key: TreeKey,
@@ -2511,6 +2518,7 @@ impl DistributionPlane {
         path_cost: u64,
         routing_generation: u64,
         legacy_members: HashSet<NodeIdentifier>,
+        active_voice_cap_violation: bool,
     ) -> Option<SelectedTree> {
         distribution_metrics::record_candidate_build(key.profile, "attempt");
         if !candidate.is_valid(key.source) {
@@ -2608,7 +2616,12 @@ impl DistributionPlane {
                 self.metric_proposals.lock().remove(&stable_scope);
                 false
             };
-            if !topology_changed && !capability_changed && !failed_replacement && !metric_ready {
+            if !topology_changed
+                && !capability_changed
+                && !failed_replacement
+                && !active_voice_cap_violation
+                && !metric_ready
+            {
                 distribution_metrics::record_hysteresis_hold(key.profile);
                 self.candidates.lock().insert(
                     TreeScope::from(key),
@@ -5858,7 +5871,7 @@ mod tests {
         let plane = DistributionPlane::default();
         let current = key(1, 1);
         plane
-            .stage_candidate_with_legacy(current, state(), 100, 41, HashSet::from([7, 8]))
+            .stage_candidate_with_legacy(current, state(), 100, 41, HashSet::from([7, 8]), false)
             .expect("initial candidate");
 
         let cached = plane.cached_candidate(current, 41).unwrap();
@@ -5901,6 +5914,56 @@ mod tests {
             .stage_candidate(replacement_key, replacement, 79, 2)
             .unwrap();
         assert_eq!(selected.key(), replacement_key);
+    }
+
+    /// An acknowledged active tree 1->3->2 of cost 100, then a candidate 1->2
+    /// of cost `candidate_cost` staged with the given cap-violation flag.
+    fn stage_over_active_detour(candidate_cost: u64, active_voice_cap_violation: bool) -> bool {
+        let plane = DistributionPlane::default();
+        let initial_key = key(1, 1);
+        let detour = TreeState::new(1, [2], [(1, 3), (3, 2)]);
+        plane
+            .stage_candidate(initial_key, detour.clone(), 100, 1)
+            .unwrap();
+        plane.install(initial_key, detour);
+        assert!(plane.begin_publish(initial_key, [2, 3]));
+        plane.acknowledge(initial_key, 2);
+        plane.acknowledge(initial_key, 3);
+        assert_eq!(plane.active_tree(initial_key).unwrap().key(), initial_key);
+
+        let replacement_key = key(1, 2);
+        let direct = TreeState::new(1, [2], [(1, 2)]);
+        let selected = plane
+            .stage_candidate_with_legacy(
+                replacement_key,
+                direct,
+                candidate_cost,
+                2,
+                HashSet::new(),
+                active_voice_cap_violation,
+            )
+            .unwrap();
+        selected.key() == replacement_key
+    }
+
+    #[test]
+    fn active_tree_violating_the_voice_cap_yields_to_a_costlier_compliant_candidate() {
+        // The cap forces a costlier candidate (150 against 100): held without
+        // the violation flag, replaced at once with it.
+        assert!(!stage_over_active_detour(150, false));
+        assert!(stage_over_active_detour(150, true));
+        // The flag also bypasses the five-second proposal hold of a cheaper one.
+        assert!(!stage_over_active_detour(90, false));
+        assert!(stage_over_active_detour(90, true));
+    }
+
+    #[test]
+    fn non_violating_active_tree_keeps_the_cost_hysteresis() {
+        // Within or just past the improvement threshold nothing changes
+        // without the flag: no flap.
+        assert!(!stage_over_active_detour(100, false));
+        assert!(!stage_over_active_detour(96, false));
+        assert!(!stage_over_active_detour(91, false));
     }
 
     #[test]

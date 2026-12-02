@@ -585,7 +585,12 @@ struct LinkGate {
     datagram_queue_delay_us: u64,
     stream_queue_delay_us: u64,
     congested_levels: u32,
-    delivery_rate_bps: u64,
+    /// Whether the origin has a delivery-rate estimate. Receivers only test the
+    /// advertised rate against zero (all cost effects go through the
+    /// utilization gate), so its magnitude is deliberately not gated: it would
+    /// flood LSAs, and restart a pending metric hold, for no routing effect.
+    /// The LSA still carries the current value whenever one is emitted.
+    delivery_rate_present: bool,
     utilization_gate_ppm: u32,
 }
 
@@ -678,7 +683,7 @@ impl LinkGate {
                 STREAM_DELAY_GATE_BUCKET_US,
             ),
             congested_levels: load.congested_levels(),
-            delivery_rate_bps: round_down_throughput_gate(load.delivery_rate_bps()),
+            delivery_rate_present: load.delivery_rate_bps() > 0,
             utilization_gate_ppm,
         }
     }
@@ -1074,18 +1079,12 @@ pub fn cost_changed_significantly(
             );
             return true;
         }
-        if gate_delta_ratio_changed(
-            previous.delivery_rate_bps,
-            current.delivery_rate_bps,
-            cfg.cost_rerun_throughput_pct(),
-            1,
-        ) {
+        if previous.delivery_rate_present != current.delivery_rate_present {
             trace!(
                 peer = %n.node_id,
-                previous = previous.delivery_rate_bps,
-                current = current.delivery_rate_bps,
-                threshold_pct = cfg.cost_rerun_throughput_pct(),
-                "local lsa change gate crossed: delivery rate"
+                previous = previous.delivery_rate_present,
+                current = current.delivery_rate_present,
+                "local lsa change gate crossed: delivery rate presence"
             );
             return true;
         }
@@ -2577,7 +2576,7 @@ mod tests {
     }
 
     #[test]
-    fn delivery_rate_change_is_metric() {
+    fn delivery_rate_presence_is_metric_magnitude_is_not() {
         let rate = |bps: u64| LinkLoad::default().with_delivery_rate_bps(bps);
 
         // First estimate appears, and the estimate disappears: Metric, never Urgent.
@@ -2588,17 +2587,86 @@ mod tests {
         assert!(significant);
         assert_eq!(class, LocalChange::Metric);
 
-        // A >= 50% move is Metric (default cost_rerun_throughput_pct).
-        let (significant, class, _) = load_change(rate(5_000_000), rate(8_000_000));
-        assert!(significant);
-        assert_eq!(class, LocalChange::Metric);
-
-        // A few percent of estimator movement must not emit an LSA.
-        for after in [5_100_000, 5_250_000, 4_800_000] {
-            let (significant, class, _) = load_change(rate(5_000_000), rate(after));
+        // The magnitude of the estimate is only a presence flag to receivers
+        // (all cost effects go through the utilization gate), so no move of a
+        // present estimate floods an LSA, however large: not 50%, not 10x.
+        for after in [
+            5_100_000, 5_250_000, 4_800_000, 8_000_000, 50_000_000, 500_000, 50_000, 3,
+        ] {
+            let (significant, class, same_gate) = load_change(rate(5_000_000), rate(after));
             assert!(!significant, "{after}");
             assert_eq!(class, LocalChange::Unchanged, "{after}");
+            assert!(same_gate, "{after}: the rate magnitude is not in the gate");
         }
+    }
+
+    #[test]
+    fn delivery_rate_tenfold_step_with_unchanged_utilization_is_quiet() {
+        let cfg = OverlayConfig::new(vec![]);
+        let load = |rate: u64, ppm: u32| {
+            LinkLoad::default()
+                .with_delivery_rate_bps(rate)
+                .with_utilization_ppm(ppm)
+        };
+        // Below the knee and above it: the same utilization gate, so the same
+        // classification whichever transport supplied the estimate.
+        for ppm in [0, 300_000, 750_000, 1_000_000] {
+            for (before, after) in [(1_000_000, 10_000_000), (10_000_000, 1_000_000)] {
+                let (significant, class, same_gate) =
+                    load_change(load(before, ppm), load(after, ppm));
+                assert!(!significant, "{ppm} {before}->{after}");
+                assert_eq!(class, LocalChange::Unchanged, "{ppm} {before}->{after}");
+                assert!(same_gate, "{ppm} {before}->{after}");
+            }
+        }
+
+        // The pending-hold fingerprint ignores it too: a rate drifting while a
+        // real change waits out its hold must not restart the hold.
+        let content = |rate: u64| {
+            build_local_lsa_content(
+                &test_emitter(),
+                &[with_load(load(rate, 750_000))],
+                false,
+                &cfg,
+            )
+        };
+        assert_eq!(
+            content_fingerprint(&content(1_000_000), &cfg),
+            content_fingerprint(&content(10_000_000), &cfg)
+        );
+    }
+
+    #[test]
+    fn lsa_after_a_quiet_rate_change_carries_the_current_rate() {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let load = |rate: u64, ppm: u32| {
+            LinkLoad::default()
+                .with_delivery_rate_bps(rate)
+                .with_utilization_ppm(ppm)
+        };
+        let base = vec![with_load(load(5_000_000, 0))];
+        record_published(&emitter, &base, &cfg);
+
+        // 10x rate step: quiet, but a build at this moment carries the new rate.
+        let quiet = vec![with_load(load(50_000_000, 0))];
+        assert_eq!(
+            classify_local_change(&emitter, &quiet, &cfg),
+            LocalChange::Unchanged
+        );
+        let pb = build_local_lsa(&emitter, &quiet, false, &cfg).to_pb();
+        assert_eq!(pb.links[0].delivery_rate_bps, 50_000_000);
+
+        // Later the utilization crosses the knee: the emitted LSA (reason: the
+        // utilization gate) carries the then-current rate, not the published one.
+        let hot = vec![with_load(load(80_000_000, 900_000))];
+        assert_eq!(
+            classify_local_change(&emitter, &hot, &cfg),
+            LocalChange::Metric
+        );
+        let pb = build_local_lsa(&emitter, &hot, false, &cfg).to_pb();
+        assert_eq!(pb.links[0].delivery_rate_bps, 80_000_000);
+        assert_eq!(pb.links[0].utilization_ppm, 900_000);
     }
 
     #[test]

@@ -244,6 +244,8 @@ impl RoutingTables {
         let rescued = self.best_effort_rescue.get(&key.metric);
         let no_trace = HashSet::new();
         let mut fastest: Option<HashMap<NodeIdentifier, RouteEntry>> = None;
+        let mut neighbor_routes: HashMap<NodeIdentifier, HashMap<NodeIdentifier, RouteEntry>> =
+            HashMap::new();
         let mut kept = Vec::new();
         for (dst, best) in table {
             let Some(old) = old_table.get(dst) else {
@@ -262,6 +264,16 @@ impl RoutingTables {
             if !dijkstra::voice_keep_previous_hop(via_old.cost, best.cost, cfg) {
                 continue;
             }
+            // A relay is never held over a direct best route that is also
+            // faster: the detour is costlier AND slower, so it buys nothing
+            // and (with the per-hop penalty below the margin) would otherwise
+            // be kept for as long as the gap stays inside the margin.
+            if best.next_hop == *dst
+                && old.next_hop != *dst
+                && via_old.latency_us >= best.latency_us
+            {
+                continue;
+            }
             if cfg.route_voice_max_stretch_pct() != 0 {
                 let fastest = fastest.get_or_insert_with(|| {
                     dijkstra::min_latency_routes_on(&self.transit_disabled, self_id, adjacency)
@@ -273,6 +285,21 @@ impl RoutingTables {
                 if over_cap {
                     continue;
                 }
+            }
+            // Never hold a hop that would send the destination straight back:
+            // a neighbour without hysteresis (or an older build) routes by the
+            // fresh best, so when ITS best first hop to `dst` is this node the
+            // hold is a two-node loop. One search per held neighbour per build.
+            let held = old.next_hop;
+            let returns_to_us = neighbor_routes
+                .entry(held)
+                .or_insert_with(|| {
+                    dijkstra::routes_from_on(&self.transit_disabled, held, adjacency)
+                })
+                .get(dst)
+                .is_some_and(|route| route.next_hop == self_id);
+            if returns_to_us {
+                continue;
             }
             kept.push((*dst, via_old));
         }
@@ -1108,6 +1135,68 @@ impl RoutingTables {
             })
             .map(|cost| cost.primary)
             .fold(0_u64, u64::saturating_add)
+    }
+
+    /// Whether the tree made of `edges` violates the voice latency-stretch cap
+    /// of this snapshot for any of `recipients`: some recipient's tree path is
+    /// slower than the cap of its minimum-latency path (over the same
+    /// adjacency minus `excluded` that `multicast_tree_edges_avoiding` caps
+    /// against). Always false when the cap is off or for any table but the
+    /// BestEffort / ConversationalQuality one.
+    pub(crate) fn tree_violates_voice_cap(
+        &self,
+        source: NodeIdentifier,
+        edges: &[(NodeIdentifier, NodeIdentifier)],
+        recipients: &[NodeIdentifier],
+        level: ServiceLevel,
+        metric: RoutingMetric,
+        excluded: &HashSet<(NodeIdentifier, NodeIdentifier)>,
+    ) -> bool {
+        let Some(cap) = self.voice_latency_cap else {
+            return false;
+        };
+        let Some(key) = self.tree_table_key(metric, level) else {
+            return false;
+        };
+        if key.metric != RoutingMetric::ConversationalQuality
+            || key.level != ServiceLevel::BestEffort
+        {
+            return false;
+        }
+        self.adjacency.get(&key).is_some_and(|adjacency| {
+            dijkstra::voice_tree_violates_cap(
+                &self.transit_disabled,
+                source,
+                adjacency,
+                excluded,
+                recipients,
+                cap,
+                edges,
+            )
+        })
+    }
+
+    /// Whether an ACTIVE tree must give way to `candidate` regardless of the
+    /// reshape threshold: the active tree violates the voice latency-stretch
+    /// cap (see `tree_violates_voice_cap`) and the candidate does not.
+    pub(crate) fn active_tree_cap_violation_replaceable(
+        &self,
+        source: NodeIdentifier,
+        active: (&[(NodeIdentifier, NodeIdentifier)], &[NodeIdentifier]),
+        candidate: (&[(NodeIdentifier, NodeIdentifier)], &[NodeIdentifier]),
+        level: ServiceLevel,
+        metric: RoutingMetric,
+        excluded: &HashSet<(NodeIdentifier, NodeIdentifier)>,
+    ) -> bool {
+        self.tree_violates_voice_cap(source, active.0, active.1, level, metric, excluded)
+            && !self.tree_violates_voice_cap(
+                source,
+                candidate.0,
+                candidate.1,
+                level,
+                metric,
+                excluded,
+            )
     }
 
     pub(crate) fn multicast_tree_edges_avoiding(

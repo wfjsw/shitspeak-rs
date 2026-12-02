@@ -938,6 +938,44 @@ async fn s2s_tree_voice_parity_detours_avoid_each_recipients_data_first_hop() {
             )
         })
         .collect();
+    // Link estimators are seeded with the first, startup-inflated hello RTT
+    // sample (200-300 ms even on loopback) and decay by EWMA, so node 1's
+    // direct links read far slower than loopback for 10-20 s and the voice
+    // tree legitimately detours through the other node meanwhile. Wait until
+    // node 1's own links to both recipients have settled and the tree is the
+    // star, then assert the detour shape.
+    {
+        let node1 = &cluster.node(1).overlay;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut star_since: Option<Instant> = None;
+        loop {
+            let snapshot = node1.neighbor_monitor().snapshot();
+            let settled_links = snapshot
+                .iter()
+                .filter(|n| n.node_id == 2 || n.node_id == 3)
+                .filter(|n| n.rtt_us > 0 && n.rtt_us <= 10_000 && n.jitter_us <= 8_000)
+                .count();
+            let star = node1.routing_snapshot().multicast_tree_edges(
+                1,
+                &[2, 3],
+                ServiceLevel::BestEffort,
+                RoutingMetric::ConversationalQuality,
+            ) == vec![(1, 2), (1, 3)];
+            if settled_links == 2 && star {
+                if star_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
+                    break;
+                }
+            } else {
+                star_since = None;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node 1's links to nodes 2 and 3 did not settle into a direct voice tree \
+                 (settled links: {settled_links}/2, star: {star})"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     wait_for_tree_voice_forwarding(apps[0].as_ref(), 1, 2).await;
     wait_for_tree_voice_forwarding(apps[0].as_ref(), 1, 3).await;
 

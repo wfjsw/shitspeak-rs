@@ -930,6 +930,12 @@ route_congestion_sample_interval_ms = 500
 # Half-life of the advertised queue delay and link utilization after they fall (clamped to >= 1000 ms).
 route_congestion_decay_half_life_ms = 10000
 # Delivery-capacity cost term; route_capacity_enabled=false is the kill switch.
+# The advertised delivery-rate estimate does not by itself trigger an LSA when
+# its magnitude changes: receivers only test it for presence, and all capacity
+# cost effects follow the utilization gate. An LSA is re-emitted when the
+# estimate appears or disappears or when the utilization gate moves, and any
+# emitted LSA carries the current rate. cost_rerun_throughput_pct therefore no
+# longer applies to the delivery rate (it still governs observed sent throughput).
 route_capacity_enabled = true
 # Utilization percent (1..=99) above which the capacity term applies.
 route_capacity_knee_pct = 70
@@ -944,15 +950,22 @@ route_capacity_max_factor_pct = 400
 # capacity term above covers real capacity.
 route_voice_usage_throughput_term_enabled = false
 # Latency-stretch cap: a voice route whose path latency exceeds
-# max(min_latency * pct / 100, min_latency + extra) is replaced by the
-# minimum-latency route. route_voice_max_stretch_pct = 0 disables the cap
+# max(min_latency * pct / 100, min_latency + extra) is replaced by the cheapest
+# route within the cap (else the minimum-latency route); an active distribution tree over the cap is replaced
+# by the compliant tree even when that costs more. pct = 0 disables the cap
 # (otherwise clamped to 100..=1000); extra delay is clamped to <= 5000 ms.
 route_voice_max_stretch_pct = 150
-route_voice_max_extra_delay_ms = 80
+route_voice_max_extra_delay_ms = 30
 # Next-hop hysteresis: keep the previous voice next hop unless the new best
 # route is cheaper by more than max(this many impairment points, 5%).
-# 0 disables (clamped to <= 100).
+# 0 disables (clamped to <= 100). The hold is refused when the held neighbour's
+# own best first hop to the destination is this node (it would be a 2-node loop),
+# and a relay is never held over a direct best route that is also faster.
 route_voice_switch_margin_points = 3
+# Per-hop penalty: impairment points added to the voice cost of EVERY edge, so
+# a relay must beat the direct path by more than one point per extra hop and
+# cost noise cannot pick needless detours. 0 disables (clamped to 0..=20).
+route_voice_hop_penalty_points = 1.0
 route_transit_messages = true
 ordered_lane_cap = 64
 ordered_pending_window_packets = 1024
