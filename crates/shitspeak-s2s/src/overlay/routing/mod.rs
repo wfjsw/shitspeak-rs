@@ -69,6 +69,10 @@ pub struct RoutingTables {
     #[cfg(test)]
     voice_alternate_searches: Arc<AtomicU64>,
     transit_disabled: HashSet<NodeIdentifier>,
+    /// Voice latency-stretch cap this snapshot's BestEffort / conversational
+    /// table was built with (`None` = off); the distribution-tree builder
+    /// applies the same cap.
+    voice_latency_cap: Option<dijkstra::VoiceLatencyCap>,
 }
 
 impl Default for RoutingTables {
@@ -94,6 +98,7 @@ impl Default for RoutingTables {
             #[cfg(test)]
             voice_alternate_searches: Arc::new(AtomicU64::new(0)),
             transit_disabled: HashSet::new(),
+            voice_latency_cap: None,
         }
     }
 }
@@ -170,6 +175,18 @@ impl RoutingTables {
         mut table: HashMap<NodeIdentifier, RouteEntry>,
         adjacency: HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
     ) {
+        if metric == RoutingMetric::ConversationalQuality {
+            self.voice_latency_cap = dijkstra::VoiceLatencyCap::from_config(cfg);
+            // Voice latency-stretch cap, before the congestion rescue merges
+            // its own (congested-only) destinations in.
+            dijkstra::apply_voice_latency_cap(
+                &mut table,
+                &adjacency,
+                &self.transit_disabled,
+                self_id,
+                cfg,
+            );
+        }
         match dijkstra::best_effort_congestion_rescue_on_graph(graph, self_id, metric, cfg, &table)
         {
             Some(rescue) => {
@@ -192,6 +209,76 @@ impl RoutingTables {
             dijkstra::best_effort_excluded_on_graph(graph, self_id, cfg, &table),
         );
         self.insert_table_with_adjacency(metric, ServiceLevel::BestEffort, table, adjacency);
+    }
+
+    /// Voice next-hop hysteresis. For every destination of the BestEffort /
+    /// ConversationalQuality table whose new best next hop differs from the one
+    /// in the previously published `previous` tables, keep the previous next
+    /// hop when it still has a valid route (over the same filtered adjacency:
+    /// loss exclusion, congestion preference, transit rules) whose cost is
+    /// within `dijkstra::voice_switch_margin_cost` of the new best and whose
+    /// latency respects the stretch cap. Only the kept destinations' entries
+    /// change (to the previous hop's own route); congestion-rescued
+    /// destinations, other tables and the destination set are untouched.
+    /// No-op with `route_voice_switch_margin_points` = 0.
+    pub(crate) fn apply_voice_hysteresis(
+        &mut self,
+        previous: &RoutingTables,
+        self_id: NodeIdentifier,
+        cfg: &OverlayConfig,
+    ) {
+        if cfg.route_voice_switch_margin_points() == 0 {
+            return;
+        }
+        let key = RoutingTableKey::new(
+            RoutingMetric::ConversationalQuality,
+            ServiceLevel::BestEffort,
+        );
+        let (Some(old_table), Some(table), Some(adjacency)) = (
+            previous.tables.get(&key),
+            self.tables.get(&key),
+            self.adjacency.get(&key),
+        ) else {
+            return;
+        };
+        let rescued = self.best_effort_rescue.get(&key.metric);
+        let no_trace = HashSet::new();
+        let mut fastest: Option<HashMap<NodeIdentifier, RouteEntry>> = None;
+        let mut kept = Vec::new();
+        for (dst, best) in table {
+            let Some(old) = old_table.get(dst) else {
+                continue;
+            };
+            if old.next_hop == best.next_hop
+                || rescued.is_some_and(|rescue| rescue.destinations.contains(dst))
+            {
+                continue;
+            }
+            let Some(via_old) =
+                self.lookup_via_first_hop_for_key(self_id, *dst, &key, &no_trace, old.next_hop)
+            else {
+                continue;
+            };
+            if !dijkstra::voice_keep_previous_hop(via_old.cost, best.cost, cfg) {
+                continue;
+            }
+            if cfg.route_voice_max_stretch_pct() != 0 {
+                let fastest = fastest.get_or_insert_with(|| {
+                    dijkstra::min_latency_routes_on(&self.transit_disabled, self_id, adjacency)
+                });
+                let over_cap = fastest
+                    .get(dst)
+                    .and_then(|fastest| dijkstra::voice_latency_cap_us(fastest.latency_us, cfg))
+                    .is_some_and(|cap| via_old.latency_us > cap);
+                if over_cap {
+                    continue;
+                }
+            }
+            kept.push((*dst, via_old));
+        }
+        if let Some(table) = self.tables.get_mut(&key) {
+            table.extend(kept);
+        }
     }
 
     /// Adjacency a path-aware lookup of `dst` searches in table `key`: the
@@ -963,6 +1050,66 @@ impl RoutingTables {
         self.multicast_tree_edges_avoiding(source, dsts, level, metric, &HashSet::new())
     }
 
+    /// Table whose adjacency the distribution tree of `metric` at `level` is
+    /// built over: the first non-empty one of the level's lookup chain.
+    fn tree_table_key(
+        &self,
+        metric: RoutingMetric,
+        level: ServiceLevel,
+    ) -> Option<RoutingTableKey> {
+        Self::metric_lookup_keys(metric, level)
+            .into_iter()
+            .flatten()
+            .find(|key| {
+                self.adjacency
+                    .get(key)
+                    .is_some_and(|adjacency| !adjacency.is_empty())
+            })
+    }
+
+    /// Sum of the path costs of `recipients` that a staged tree is judged by
+    /// (`distribution::stage_candidate`).
+    ///
+    /// The voice tree (BestEffort / conversational) is judged by the cost of
+    /// the paths of the tree actually built (`edges`): its table routes can
+    /// differ from the tree (stretch-capped detours, hysteresis-kept hops).
+    /// Every other tree keeps the table route costs.
+    pub(crate) fn tree_recipient_path_cost(
+        &self,
+        source: NodeIdentifier,
+        edges: &[(NodeIdentifier, NodeIdentifier)],
+        recipients: &[NodeIdentifier],
+        level: ServiceLevel,
+        metric: RoutingMetric,
+    ) -> u64 {
+        let table_cost = || {
+            recipients
+                .iter()
+                .filter_map(|recipient| {
+                    self.lookup_with_metric(*recipient, level, metric)
+                        .map(|route| route.cost)
+                })
+                .fold(0_u64, u64::saturating_add)
+        };
+        if metric != RoutingMetric::ConversationalQuality || level != ServiceLevel::BestEffort {
+            return table_cost();
+        }
+        let Some(adjacency) = self
+            .tree_table_key(metric, level)
+            .and_then(|key| self.adjacency.get(&key))
+        else {
+            return table_cost();
+        };
+        let parent: HashMap<_, _> = edges.iter().map(|(from, to)| (*to, *from)).collect();
+        recipients
+            .iter()
+            .filter_map(|recipient| {
+                dijkstra::tree_path_cost(adjacency, &parent, source, *recipient)
+            })
+            .map(|cost| cost.primary)
+            .fold(0_u64, u64::saturating_add)
+    }
+
     pub(crate) fn multicast_tree_edges_avoiding(
         &self,
         source: NodeIdentifier,
@@ -972,15 +1119,7 @@ impl RoutingTables {
         excluded: &HashSet<(NodeIdentifier, NodeIdentifier)>,
     ) -> Vec<(NodeIdentifier, NodeIdentifier)> {
         let mut edges = HashSet::new();
-        let Some(key) = Self::metric_lookup_keys(metric, level)
-            .into_iter()
-            .flatten()
-            .find(|key| {
-                self.adjacency
-                    .get(key)
-                    .is_some_and(|adjacency| !adjacency.is_empty())
-            })
-        else {
+        let Some(key) = self.tree_table_key(metric, level) else {
             return Vec::new();
         };
         let Some(adjacency) = self.adjacency.get(&key) else {
@@ -1016,6 +1155,23 @@ impl RoutingTables {
                     heap.push(Reverse((next, *neighbor)));
                 }
             }
+        }
+
+        // Voice: hold the tree to the same latency-stretch cap as the table.
+        // Cap off (or any other table) leaves `prev` exactly as searched.
+        if key.metric == RoutingMetric::ConversationalQuality
+            && key.level == ServiceLevel::BestEffort
+            && let Some(cap) = self.voice_latency_cap
+        {
+            prev = dijkstra::voice_capped_tree_parents(
+                &self.transit_disabled,
+                source,
+                adjacency,
+                excluded,
+                dsts,
+                cap,
+                prev,
+            );
         }
 
         for dst in dsts.iter().copied().filter(|dst| *dst != source) {

@@ -46,6 +46,7 @@ pub fn spawn_recomputer(
                     duplicate_detector.clone(),
                     cfg.clone(),
                     dynamic.take(),
+                    tables.load_full(),
                     &shutdown,
                 )
                 .await
@@ -126,10 +127,19 @@ async fn compute_routing_offloaded(
     duplicate_detector: Arc<DuplicateDetector>,
     cfg: OverlayConfig,
     dynamic: Option<DynamicSpf>,
+    previous: Arc<RoutingTables>,
     shutdown: &CancellationToken,
 ) -> Option<RoutingComputation> {
     let computation = spawn_routing_computation(move || {
-        compute_routing(&lsdb, self_id, &duplicate_detector, &cfg, dynamic, || {})
+        compute_routing(
+            &lsdb,
+            self_id,
+            &duplicate_detector,
+            &cfg,
+            dynamic,
+            Some(&*previous),
+            || {},
+        )
     });
     tokio::select! {
         _ = shutdown.cancelled() => None,
@@ -149,6 +159,7 @@ fn compute_routing<F>(
     duplicate_detector: &DuplicateDetector,
     cfg: &OverlayConfig,
     dynamic: Option<DynamicSpf>,
+    previous: Option<&RoutingTables>,
     after_snapshot: F,
 ) -> RoutingComputation
 where
@@ -161,7 +172,7 @@ where
     });
 
     if cfg.routing_dynamic_spf_enabled() {
-        let (dynamic, tables) = match dynamic {
+        let (dynamic, mut tables) = match dynamic {
             Some(mut dynamic) => {
                 let tables = dynamic.update_graph(graph, cfg);
                 (dynamic, tables)
@@ -172,6 +183,9 @@ where
                 (dynamic, tables)
             }
         };
+        if let Some(previous) = previous {
+            tables.apply_voice_hysteresis(previous, self_id, cfg);
+        }
         let bridge_targets = component_bridge_targets(dynamic.graph(), self_id);
         RoutingComputation {
             lsdb_revision,
@@ -181,7 +195,10 @@ where
         }
     } else {
         let bridge_targets = component_bridge_targets(&graph, self_id);
-        let tables = RoutingTables::from_graph(&graph, self_id, cfg);
+        let mut tables = RoutingTables::from_graph(&graph, self_id, cfg);
+        if let Some(previous) = previous {
+            tables.apply_voice_hysteresis(previous, self_id, cfg);
+        }
         RoutingComputation {
             lsdb_revision,
             dynamic: None,
@@ -418,6 +435,7 @@ mod tests {
                 &compute_duplicates,
                 &compute_cfg,
                 None,
+                None,
                 || {
                     let _ = started_tx.send(());
                     compute_release.wait();
@@ -444,7 +462,15 @@ mod tests {
                 .is_empty()
         );
 
-        let current = compute_routing(&lsdb, 1, &duplicate_detector, &cfg, stale.dynamic, || {});
+        let current = compute_routing(
+            &lsdb,
+            1,
+            &duplicate_detector,
+            &cfg,
+            stale.dynamic,
+            None,
+            || {},
+        );
         assert!(lsdb.if_revision(current.lsdb_revision, || {}));
         assert!(
             current
@@ -452,6 +478,86 @@ mod tests {
                 .for_level(ServiceLevel::Reliable)
                 .contains_key(&2)
         );
+    }
+
+    #[test]
+    fn compute_routing_keeps_the_previous_voice_hop_within_the_margin() {
+        // 1 -> 2 through relay 3 (2 x 200 ms RTT) or relay 4 (2 x 160 ms): 4 is
+        // the new best by ~1 point, inside the 3-point margin.
+        let hop = |origin: NodeIdentifier, neighbor: NodeIdentifier, rtt_us: u64| {
+            let mut e = entry(origin, vec![neighbor]);
+            e.links[0].rtt_us = rtt_us;
+            e.links[0].jitter_us = 3_000;
+            e
+        };
+        let mut node1 = entry(1, vec![3, 4]);
+        for (link, rtt_us) in node1.links.iter_mut().zip([200_000, 160_000]) {
+            link.rtt_us = rtt_us;
+            link.jitter_us = 3_000;
+        }
+        let lsdb = build_db(vec![
+            node1,
+            hop(3, 2, 200_000),
+            hop(4, 2, 160_000),
+            entry(2, vec![]),
+        ]);
+        let duplicate_detector = DuplicateDetector::new(1, Duration::from_secs(1));
+        let voice = |tables: &RoutingTables| {
+            tables
+                .lookup_with_metric(
+                    2,
+                    ServiceLevel::BestEffort,
+                    super::super::RoutingMetric::ConversationalQuality,
+                )
+                .map(|route| route.next_hop)
+        };
+        let mut previous = RoutingTables::empty();
+        previous.insert_table(
+            super::super::RoutingMetric::ConversationalQuality,
+            ServiceLevel::BestEffort,
+            HashMap::from([(
+                2,
+                dijkstra::RouteEntry {
+                    next_hop: 3,
+                    cost: 1,
+                    latency_us: 1,
+                },
+            )]),
+        );
+
+        for dynamic_spf in [true, false] {
+            let cfg = OverlayConfig::new(vec![])
+                .with_routing_dynamic_spf_enabled(dynamic_spf)
+                .with_route_voice_usage_throughput_term_enabled(false)
+                .with_route_voice_max_stretch_pct(150)
+                .with_route_voice_max_extra_delay_ms(80)
+                .with_route_voice_switch_margin_points(3);
+            let head = compute_routing(&lsdb, 1, &duplicate_detector, &cfg, None, None, || {});
+            assert_eq!(voice(&head.tables), Some(4), "dynamic={dynamic_spf}");
+
+            let kept = compute_routing(
+                &lsdb,
+                1,
+                &duplicate_detector,
+                &cfg,
+                None,
+                Some(&previous),
+                || {},
+            );
+            assert_eq!(voice(&kept.tables), Some(3), "dynamic={dynamic_spf}");
+
+            let off = cfg.with_route_voice_switch_margin_points(0);
+            let switched = compute_routing(
+                &lsdb,
+                1,
+                &duplicate_detector,
+                &off,
+                None,
+                Some(&previous),
+                || {},
+            );
+            assert_eq!(voice(&switched.tables), Some(4), "dynamic={dynamic_spf}");
+        }
     }
 
     #[test]

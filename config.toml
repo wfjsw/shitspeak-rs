@@ -535,6 +535,24 @@ route_capacity_enabled = true
 route_capacity_knee_pct = 70
 # Upper bound of the capacity cost multiplier, percent (100..=1000).
 route_capacity_max_factor_pct = 400
+# Voice (BestEffort / ConversationalQuality) route stability. Only the
+# ConversationalQuality edge cost is affected; Reliable / ReliableLowLatency
+# cost terms are unchanged.
+# true = legacy: charge the usage-driven throughput impairment (own sent rate
+# below ~24 kB/s costs up to +20 points, so idle links lose to busy ones).
+# false (default) = no throughput impairment in the voice routing cost; the
+# capacity term above covers real capacity.
+route_voice_usage_throughput_term_enabled = false
+# Latency-stretch cap: a voice route whose path latency exceeds
+# max(min_latency * pct / 100, min_latency + extra) is replaced by the
+# minimum-latency route. route_voice_max_stretch_pct = 0 disables the cap
+# (otherwise clamped to 100..=1000); extra delay is clamped to <= 5000 ms.
+route_voice_max_stretch_pct = 150
+route_voice_max_extra_delay_ms = 80
+# Next-hop hysteresis: keep the previous voice next hop unless the new best
+# route is cheaper by more than max(this many impairment points, 5%).
+# 0 disables (clamped to <= 100).
+route_voice_switch_margin_points = 3
 # Whether this node may be used as a transit router for other nodes' S2S
 # overlay data. Local delivery and locally originated messages still work.
 route_transit_messages = true

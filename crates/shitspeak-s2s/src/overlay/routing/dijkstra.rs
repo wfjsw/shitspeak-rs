@@ -210,6 +210,390 @@ pub(crate) fn compute_on_graph(
     route_table_from_tree(&tree, self_id)
 }
 
+/// Cost units per conversational impairment point.
+const VOICE_COST_UNITS_PER_POINT: u64 = 10_000;
+
+/// Largest path latency a voice route may have when the fastest loss-eligible
+/// path to the same destination takes `min_latency_us`:
+/// `max(min * stretch_pct / 100, min + extra_delay)`. `None` when the cap is
+/// off (`route_voice_max_stretch_pct` = 0).
+pub(crate) fn voice_latency_cap_us(min_latency_us: u64, cfg: &OverlayConfig) -> Option<u64> {
+    VoiceLatencyCap::from_config(cfg).map(|cap| cap.cap_us(min_latency_us))
+}
+
+/// The voice latency-stretch cap parameters, snapshotted from the config so a
+/// routing snapshot carries them to the distribution-tree builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VoiceLatencyCap {
+    stretch_pct: u32,
+    extra_delay_ms: u32,
+}
+
+impl VoiceLatencyCap {
+    /// `None` when the cap is off (`route_voice_max_stretch_pct` = 0).
+    pub(crate) fn from_config(cfg: &OverlayConfig) -> Option<Self> {
+        (cfg.route_voice_max_stretch_pct() != 0).then(|| Self {
+            stretch_pct: cfg.route_voice_max_stretch_pct(),
+            extra_delay_ms: cfg.route_voice_max_extra_delay_ms(),
+        })
+    }
+
+    /// See `voice_latency_cap_us`.
+    pub(crate) fn cap_us(self, min_latency_us: u64) -> u64 {
+        let stretched = min_latency_us.saturating_mul(u64::from(self.stretch_pct)) / 100;
+        let padded =
+            min_latency_us.saturating_add(u64::from(self.extra_delay_ms).saturating_mul(1_000));
+        stretched.max(padded)
+    }
+}
+
+/// Cost a previous voice next hop may be worse than the new best route and
+/// still be kept: the larger of `route_voice_switch_margin_points` and 5% of
+/// the best cost. 0 when the hysteresis is off.
+pub(crate) fn voice_switch_margin_cost(best_cost: u64, cfg: &OverlayConfig) -> u64 {
+    let points = u64::from(cfg.route_voice_switch_margin_points());
+    if points == 0 {
+        return 0;
+    }
+    points
+        .saturating_mul(VOICE_COST_UNITS_PER_POINT)
+        .max(best_cost / 20)
+}
+
+/// Whether a previous next hop whose route now costs `old_cost` is kept
+/// against a new best of `best_cost` (the difference is inclusive).
+pub(crate) fn voice_keep_previous_hop(
+    old_cost: u64,
+    best_cost: u64,
+    cfg: &OverlayConfig,
+) -> bool {
+    let margin = voice_switch_margin_cost(best_cost, cfg);
+    margin > 0 && old_cost <= best_cost.saturating_add(margin)
+}
+
+/// Minimum-LATENCY tree over `adj` (the same filtered edges as the cost
+/// table) minus the directed `excluded` edges. The returned tree is over the
+/// latency-first view of the costs: `dist[n].primary` is the path latency and
+/// `dist[n].latency_us` the path's primary cost (ties on latency go to the
+/// cheaper path).
+fn min_latency_tree_on(
+    transit_disabled: &HashSet<NodeIdentifier>,
+    self_id: NodeIdentifier,
+    adj: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+    excluded: &HashSet<(NodeIdentifier, NodeIdentifier)>,
+) -> ShortestPathTree {
+    // `PathCost` orders by `primary` first: swap the two fields so the
+    // existing Dijkstra minimises latency and breaks ties on cost.
+    let swapped: HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>> = adj
+        .iter()
+        .map(|(origin, edges)| {
+            let edges = edges
+                .iter()
+                .filter(|(neighbor, _)| !excluded.contains(&(*origin, *neighbor)))
+                .map(|(neighbor, edge)| {
+                    (
+                        *neighbor,
+                        EdgeCost {
+                            primary: edge.latency_us,
+                            latency_us: edge.primary,
+                        },
+                    )
+                })
+                .collect();
+            (*origin, edges)
+        })
+        .collect();
+    shortest_path_tree_with_transit(transit_disabled, self_id, &swapped)
+}
+
+/// Minimum-LATENCY routes over `adj` (the same filtered edges as the cost
+/// table). `cost` of each entry is the path's primary cost along that
+/// latency-optimal path (ties on latency go to the cheaper path).
+pub(crate) fn min_latency_routes_on(
+    transit_disabled: &HashSet<NodeIdentifier>,
+    self_id: NodeIdentifier,
+    adj: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+) -> HashMap<NodeIdentifier, RouteEntry> {
+    let tree = min_latency_tree_on(transit_disabled, self_id, adj, &HashSet::new());
+    route_table_from_tree(&tree, self_id)
+        .into_iter()
+        .map(|(dst, route)| {
+            (
+                dst,
+                RouteEntry {
+                    next_hop: route.next_hop,
+                    cost: route.latency_us,
+                    latency_us: route.cost,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Cheapest paths from `self_id` that leave through one fixed first hop (the
+/// path-aware "via first hop" lookup for every destination at once).
+struct ViaFirstHop {
+    dist: HashMap<NodeIdentifier, PathCost>,
+    prev: HashMap<NodeIdentifier, NodeIdentifier>,
+}
+
+/// Lazily computed [`ViaFirstHop`] searches of one adjacency, one per first
+/// hop of `self_id`, with the same rules as `RoutingTables`' via-first-hop
+/// lookup (never back through `self_id`, no transit through disabled nodes)
+/// plus the directed `excluded` edges.
+struct FirstHopSearches<'a> {
+    transit_disabled: &'a HashSet<NodeIdentifier>,
+    adj: &'a HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+    excluded: &'a HashSet<(NodeIdentifier, NodeIdentifier)>,
+    self_id: NodeIdentifier,
+    first_hops: Vec<NodeIdentifier>,
+    searches: HashMap<NodeIdentifier, Option<ViaFirstHop>>,
+}
+
+impl<'a> FirstHopSearches<'a> {
+    fn new(
+        transit_disabled: &'a HashSet<NodeIdentifier>,
+        adj: &'a HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+        excluded: &'a HashSet<(NodeIdentifier, NodeIdentifier)>,
+        self_id: NodeIdentifier,
+    ) -> Self {
+        let mut first_hops: Vec<_> = adj
+            .get(&self_id)
+            .into_iter()
+            .flatten()
+            .map(|(neighbor, _)| *neighbor)
+            .filter(|neighbor| *neighbor != self_id)
+            .collect();
+        first_hops.sort_unstable();
+        first_hops.dedup();
+        Self {
+            transit_disabled,
+            adj,
+            excluded,
+            self_id,
+            first_hops,
+            searches: HashMap::new(),
+        }
+    }
+
+    fn search(&mut self, first_hop: NodeIdentifier) -> Option<&ViaFirstHop> {
+        if !self.searches.contains_key(&first_hop) {
+            let search = self.run(first_hop);
+            self.searches.insert(first_hop, search);
+        }
+        self.searches.get(&first_hop).and_then(Option::as_ref)
+    }
+
+    fn run(&self, first_hop: NodeIdentifier) -> Option<ViaFirstHop> {
+        if self.excluded.contains(&(self.self_id, first_hop)) {
+            return None;
+        }
+        let first_edge = self
+            .adj
+            .get(&self.self_id)?
+            .iter()
+            .filter(|(neighbor, _)| *neighbor == first_hop)
+            .map(|(_, edge)| *edge)
+            .min()?;
+        let first_cost = PathCost::ZERO.add(first_edge);
+        let mut dist = HashMap::from([(first_hop, first_cost)]);
+        let mut prev = HashMap::from([(first_hop, self.self_id)]);
+        let mut heap = BinaryHeap::from([Reverse((first_cost, first_hop))]);
+        while let Some(Reverse((cost, node))) = heap.pop() {
+            if dist.get(&node).is_some_and(|known| cost > *known) {
+                continue;
+            }
+            if self.transit_disabled.contains(&node) {
+                continue;
+            }
+            let Some(edges) = self.adj.get(&node) else {
+                continue;
+            };
+            for (neighbor, edge) in edges {
+                if *neighbor == self.self_id || self.excluded.contains(&(node, *neighbor)) {
+                    continue;
+                }
+                let next = cost.add(*edge);
+                if dist.get(neighbor).is_none_or(|known| next < *known) {
+                    dist.insert(*neighbor, next);
+                    prev.insert(*neighbor, node);
+                    heap.push(Reverse((next, *neighbor)));
+                }
+            }
+        }
+        Some(ViaFirstHop { dist, prev })
+    }
+
+    /// The cheapest per-first-hop route to `dst` whose latency is at most
+    /// `cap_us`, as `(first hop, path cost)`. Ties go to the lower node id.
+    fn cheapest_within(
+        &mut self,
+        dst: NodeIdentifier,
+        cap_us: u64,
+    ) -> Option<(NodeIdentifier, PathCost)> {
+        let mut best: Option<(NodeIdentifier, PathCost)> = None;
+        for first_hop in self.first_hops.clone() {
+            let Some(cost) = self
+                .search(first_hop)
+                .and_then(|search| search.dist.get(&dst).copied())
+            else {
+                continue;
+            };
+            if cost.latency_us <= cap_us && best.is_none_or(|(_, known)| cost < known) {
+                best = Some((first_hop, cost));
+            }
+        }
+        best
+    }
+}
+
+/// Latency-stretch cap of the BestEffort/ConversationalQuality table: a route
+/// whose path latency exceeds `voice_latency_cap_us` of the minimum-latency
+/// path to the same destination is replaced by the CHEAPEST route within the
+/// cap: the cheapest of the per-first-hop routes (the path-aware via-first-hop
+/// lookups) whose latency is within it, or the minimum-latency route itself
+/// when that is cheaper (it is always within the cap). All over the same
+/// filtered adjacency, so loss exclusion and the congestion preference still
+/// hold. The destination set never changes.
+pub(crate) fn apply_voice_latency_cap(
+    table: &mut HashMap<NodeIdentifier, RouteEntry>,
+    adj: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+    transit_disabled: &HashSet<NodeIdentifier>,
+    self_id: NodeIdentifier,
+    cfg: &OverlayConfig,
+) {
+    let Some(cap) = VoiceLatencyCap::from_config(cfg) else {
+        return;
+    };
+    if table.is_empty() {
+        return;
+    }
+    let fastest = min_latency_routes_on(transit_disabled, self_id, adj);
+    let no_exclusions = HashSet::new();
+    let mut searches: Option<FirstHopSearches<'_>> = None;
+    for (dst, route) in table.iter_mut() {
+        let Some(fastest) = fastest.get(dst) else {
+            continue;
+        };
+        let cap_us = cap.cap_us(fastest.latency_us);
+        if route.latency_us <= cap_us {
+            continue;
+        }
+        let searches = searches.get_or_insert_with(|| {
+            FirstHopSearches::new(transit_disabled, adj, &no_exclusions, self_id)
+        });
+        *route = match searches.cheapest_within(*dst, cap_us) {
+            Some((next_hop, cost)) if cost.primary < fastest.cost => RouteEntry {
+                next_hop,
+                cost: cost.primary,
+                latency_us: cost.latency_us,
+            },
+            _ => *fastest,
+        };
+    }
+}
+
+/// Cost of the tree path from `source` to `dst` given the tree's `parent` map
+/// (each edge priced at its cheapest parallel entry of `adj`), or `None` when
+/// the chain does not lead to `source`.
+pub(crate) fn tree_path_cost(
+    adj: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+    parent: &HashMap<NodeIdentifier, NodeIdentifier>,
+    source: NodeIdentifier,
+    dst: NodeIdentifier,
+) -> Option<PathCost> {
+    let mut cost = PathCost::ZERO;
+    let mut node = dst;
+    for _ in 0..=parent.len() {
+        if node == source {
+            return Some(cost);
+        }
+        let from = *parent.get(&node)?;
+        let edge = adj
+            .get(&from)?
+            .iter()
+            .filter(|(neighbor, _)| *neighbor == node)
+            .map(|(_, edge)| *edge)
+            .min()?;
+        cost = cost.add(edge);
+        node = from;
+    }
+    None
+}
+
+/// Applies the voice latency-stretch cap to a source-rooted distribution
+/// tree. `parent` is the cost-optimal tree (child -> parent, as built by the
+/// shortest-path search over `adj` minus `excluded`). A recipient whose tree
+/// path is slower than `cap` of its minimum-latency path is re-routed over
+/// the route the unicast table would pick (`apply_voice_latency_cap`: the
+/// cheapest route within the cap, else the minimum-latency route), by
+/// re-parenting the nodes of that path. Re-parenting can move other
+/// recipients' paths, so the check repeats (at most one round per recipient);
+/// if the tree still does not settle, the whole tree falls back to the
+/// minimum-latency tree, which meets the cap everywhere. The result is always
+/// a valid tree over the same reachable set; it is `parent` unchanged when
+/// every recipient is already within the cap.
+pub(crate) fn voice_capped_tree_parents(
+    transit_disabled: &HashSet<NodeIdentifier>,
+    source: NodeIdentifier,
+    adj: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+    excluded: &HashSet<(NodeIdentifier, NodeIdentifier)>,
+    dsts: &[NodeIdentifier],
+    cap: VoiceLatencyCap,
+    mut parent: HashMap<NodeIdentifier, NodeIdentifier>,
+) -> HashMap<NodeIdentifier, NodeIdentifier> {
+    let fastest = min_latency_tree_on(transit_disabled, source, adj, excluded);
+    let mut recipients: Vec<_> = dsts
+        .iter()
+        .copied()
+        .filter(|dst| *dst != source && fastest.dist.contains_key(dst))
+        .collect();
+    recipients.sort_unstable();
+    recipients.dedup();
+    let cap_us = |dst: NodeIdentifier| cap.cap_us(fastest.dist[&dst].primary);
+    let mut searches = FirstHopSearches::new(transit_disabled, adj, excluded, source);
+    for _ in 0..=recipients.len() {
+        let violators: Vec<_> = recipients
+            .iter()
+            .copied()
+            .filter(|dst| {
+                tree_path_cost(adj, &parent, source, *dst)
+                    .is_none_or(|cost| cost.latency_us > cap_us(*dst))
+            })
+            .collect();
+        if violators.is_empty() {
+            return parent;
+        }
+        for dst in violators {
+            let fastest_cost = fastest.dist[&dst].latency_us;
+            let chosen = searches
+                .cheapest_within(dst, cap_us(dst))
+                .filter(|(_, cost)| cost.primary < fastest_cost);
+            let path_prev = match chosen {
+                Some((first_hop, _)) => {
+                    let Some(search) = searches.search(first_hop) else {
+                        continue;
+                    };
+                    &search.prev
+                }
+                None => &fastest.prev,
+            };
+            let mut node = dst;
+            for _ in 0..=path_prev.len() {
+                let Some(from) = path_prev.get(&node).copied() else {
+                    break;
+                };
+                parent.insert(node, from);
+                if from == source {
+                    break;
+                }
+                node = from;
+            }
+        }
+    }
+    fastest.prev
+}
+
 /// Bit of `LinkAdvertised::excluded_levels` for `level`.
 pub(crate) const fn level_bit(level: ServiceLevel) -> u32 {
     match level {
@@ -467,6 +851,14 @@ fn shortest_path_tree_on(
     self_id: NodeIdentifier,
     adj: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
 ) -> ShortestPathTree {
+    shortest_path_tree_with_transit(&graph.transit_disabled, self_id, adj)
+}
+
+fn shortest_path_tree_with_transit(
+    transit_disabled: &HashSet<NodeIdentifier>,
+    self_id: NodeIdentifier,
+    adj: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+) -> ShortestPathTree {
     // Dijkstra from self_id.
     let mut dist: HashMap<NodeIdentifier, PathCost> = HashMap::new();
     let mut prev: HashMap<NodeIdentifier, NodeIdentifier> = HashMap::new();
@@ -478,7 +870,7 @@ fn shortest_path_tree_on(
         if dist.get(&u).is_some_and(|known| d > *known) {
             continue;
         }
-        if u != self_id && graph.transit_disabled.contains(&u) {
+        if u != self_id && transit_disabled.contains(&u) {
             continue;
         }
         let Some(neighbors) = adj.get(&u) else {
@@ -769,15 +1161,27 @@ fn compute_cost(
             apply_packet_loss_penalty(metric_inputs.rtt_us.max(1) as f64, metric_inputs.loss_ppm)
                 .ceil() as u64
         }
-        RoutingMetric::ConversationalQuality => ((conversational_impairment(
-            metric_inputs.rtt_us as f64,
-            metric_inputs.jitter_us as f64,
-            route_throughput_bps as f64,
-            metric_inputs.loss_ppm,
-        ) + VOICE_UTILIZATION_MAX_IMPAIRMENT * utilization * utilization)
-            * 10_000.0)
-            .ceil()
-            .max(1.0) as u64,
+        RoutingMetric::ConversationalQuality => {
+            // The link's own sent rate measures usage, not capacity: an idle
+            // link must not pay the E-model's low-throughput impairment and
+            // lose to a busier one. Capacity is the utilisation term below.
+            // `INFINITY` is above the E-model reference throughput, so it
+            // adds no impairment; the switch restores the legacy cost.
+            let throughput_bps = if cfg.route_voice_usage_throughput_term_enabled() {
+                route_throughput_bps as f64
+            } else {
+                f64::INFINITY
+            };
+            ((conversational_impairment(
+                metric_inputs.rtt_us as f64,
+                metric_inputs.jitter_us as f64,
+                throughput_bps,
+                metric_inputs.loss_ppm,
+            ) + VOICE_UTILIZATION_MAX_IMPAIRMENT * utilization * utilization)
+                * 10_000.0)
+                .ceil()
+                .max(1.0) as u64
+        }
     };
     // Capacity term: a measured, near-saturated link costs more for the
     // stream levels. Zero without an estimate or below the knee, so the cost
@@ -3218,5 +3622,914 @@ mod tests {
         };
         assert_eq!(cost(with_estimate(0)), cost(idle_link(0)));
         assert_eq!(cost(with_estimate(1_000_000)), cost(idle_link(1_000_000)));
+    }
+
+    // ── Voice route stability: usage term (D1), stretch cap (D2), hysteresis (D3) ──
+
+    const CQ: RoutingMetric = RoutingMetric::ConversationalQuality;
+    const BE: ServiceLevel = ServiceLevel::BestEffort;
+
+    /// Voice routing as it behaved before the three fixes.
+    fn legacy_voice_cfg() -> OverlayConfig {
+        cfg()
+            .with_route_voice_usage_throughput_term_enabled(true)
+            .with_route_voice_max_stretch_pct(0)
+            .with_route_voice_switch_margin_points(0)
+    }
+
+    /// Only the usage-throughput fix: no stretch cap, no hysteresis.
+    fn d1_only_voice_cfg() -> OverlayConfig {
+        cfg()
+            .with_route_voice_usage_throughput_term_enabled(false)
+            .with_route_voice_max_stretch_pct(0)
+            .with_route_voice_switch_margin_points(0)
+    }
+
+    /// The shipped defaults, spelled out.
+    fn fixed_voice_cfg() -> OverlayConfig {
+        cfg()
+            .with_route_voice_usage_throughput_term_enabled(false)
+            .with_route_voice_max_stretch_pct(150)
+            .with_route_voice_max_extra_delay_ms(80)
+            .with_route_voice_switch_margin_points(3)
+    }
+
+    fn voice_link(
+        neighbor: NodeIdentifier,
+        rtt_us: u64,
+        loss_ppm: u32,
+        observed_sent_bps: u64,
+    ) -> LinkAdvertised {
+        LinkAdvertised {
+            jitter_us: 3_000,
+            observed_sent_bps,
+            ..lossy_link(neighbor, rtt_us, loss_ppm, 0)
+        }
+    }
+
+    fn voice_route(
+        graph: &RoutingGraph,
+        cfg: &OverlayConfig,
+        dst: NodeIdentifier,
+    ) -> Option<RouteEntry> {
+        super::super::RoutingTables::from_graph(graph, 1, cfg).lookup_with_metric(dst, BE, CQ)
+    }
+
+    /// Grafana evidence: 1 = JP, 2 = WZ, 3 = EU, 4 = LAX, optional 5 = a short
+    /// relay. Direct JP-WZ: RTT 100 ms, jitter 3 ms, `direct_loss_ppm`, sends
+    /// 14 B/s. Detour JP-EU-WZ: 256 ms + 193 ms, JP-EU busy, EU-WZ at 3.9 kB/s.
+    /// 1-4-3-2 is the US detour.
+    fn jp_wz_graph(direct_loss_ppm: u32, with_short_relay: bool) -> RoutingGraph {
+        let mut jp = vec![
+            voice_link(2, 100_000, direct_loss_ppm, 14),
+            voice_link(3, 256_000, 0, 30_000),
+            voice_link(4, 110_000, 0, 30_000),
+        ];
+        let mut entries = vec![
+            lsa_with_links(2, vec![voice_link(1, 100_000, 0, 14)]),
+            lsa_with_links(3, vec![voice_link(2, 193_000, 0, 3_900)]),
+            lsa_with_links(4, vec![voice_link(3, 140_000, 0, 30_000)]),
+        ];
+        if with_short_relay {
+            jp.push(voice_link(5, 60_000, 0, 30_000));
+            entries.push(lsa_with_links(5, vec![voice_link(2, 70_000, 0, 30_000)]));
+        }
+        entries.push(lsa_with_links(1, jp));
+        RoutingGraph::from_entries(&entries)
+    }
+
+    #[test]
+    fn voice_usage_throughput_term_sends_idle_direct_link_around_the_world() {
+        let graph = jp_wz_graph(0, false);
+
+        // Legacy: the idle direct link (14 B/s, +20 points) loses to the EU
+        // detour even though the detour is ~2.5x the delay.
+        let legacy = voice_route(&graph, &legacy_voice_cfg(), 2).expect("legacy route");
+        assert_eq!(legacy.next_hop, 3, "legacy cost model detours via EU");
+        assert!(
+            (168_000..=168_700).contains(&legacy.cost),
+            "legacy 1-3-2 cost {}",
+            legacy.cost
+        );
+
+        // Fix D1 alone: no throughput impairment, the direct link wins at
+        // 0.024 * 70 ms = 1.68 points.
+        let fixed = voice_route(&graph, &d1_only_voice_cfg(), 2).expect("route");
+        assert_eq!(fixed.next_hop, 2);
+        assert!((fixed.cost as i64 - 16_800).abs() <= 2, "{}", fixed.cost);
+        assert_eq!(fixed.latency_us, 70_000);
+        assert_eq!(voice_route(&graph, &fixed_voice_cfg(), 2).unwrap().next_hop, 2);
+    }
+
+    #[test]
+    fn voice_edge_cost_ignores_own_sent_rate_unless_the_legacy_switch_is_on() {
+        let cost = |sent_bps: u64, level: ServiceLevel, metric: RoutingMetric, cfg: &OverlayConfig| {
+            compute_on_graph(
+                &direct_only_graph(voice_link(2, 100_000, 0, sent_bps)),
+                1,
+                level,
+                metric,
+                cfg,
+            )[&2]
+                .cost
+        };
+        let sent = [0, 14, 3_900, 23_999, 24_000, 1_000_000];
+        let legacy = legacy_voice_cfg();
+        let fixed = d1_only_voice_cfg();
+
+        let fixed_costs: Vec<u64> = sent.iter().map(|s| cost(*s, BE, CQ, &fixed)).collect();
+        assert!(
+            fixed_costs.windows(2).all(|pair| pair[0] == pair[1]),
+            "no throughput term by default: {fixed_costs:?}"
+        );
+
+        // Switch on: exactly the legacy formula, monotone in the sent rate and
+        // flat from the 24 kB/s reference up.
+        for s in sent {
+            let expected = ((conversational_impairment(100_000.0, 3_000.0, s as f64, 0)) * 10_000.0)
+                .ceil()
+                .max(1.0) as u64;
+            assert_eq!(cost(s, BE, CQ, &legacy), expected, "{s} B/s");
+        }
+        let legacy_costs: Vec<u64> = sent.iter().map(|s| cost(*s, BE, CQ, &legacy)).collect();
+        assert!(legacy_costs[0] > legacy_costs[2] && legacy_costs[2] > legacy_costs[3]);
+        assert_eq!(legacy_costs[4], legacy_costs[5]);
+        assert!(legacy_costs[0] > fixed_costs[0]);
+
+        // Only the ConversationalQuality edge cost moves; Reliable and RLL
+        // keep their own throughput/jitter terms.
+        for (level, metric) in [
+            (ServiceLevel::Reliable, RoutingMetric::ReliableCost),
+            (
+                ServiceLevel::ReliableLowLatency,
+                RoutingMetric::ReliableLowLatencyCost,
+            ),
+            (BE, RoutingMetric::BestEffortCost),
+        ] {
+            for s in sent {
+                assert_eq!(
+                    cost(s, level, metric, &legacy),
+                    cost(s, level, metric, &fixed),
+                    "{metric:?} at {s} B/s"
+                );
+            }
+        }
+        assert!(
+            cost(0, ServiceLevel::Reliable, RoutingMetric::ReliableCost, &fixed)
+                > cost(
+                    1_000_000,
+                    ServiceLevel::Reliable,
+                    RoutingMetric::ReliableCost,
+                    &fixed
+                ),
+            "the Reliable throughput term is untouched"
+        );
+    }
+
+    #[test]
+    fn voice_two_percent_loss_on_direct_link_is_held_by_the_stretch_cap() {
+        let graph = jp_wz_graph(20_000, false);
+
+        // Without a cap, ~2% apparent loss (8.6 points) pushes voice to the EU
+        // detour (6.3 points) at 264.5 ms instead of 70 ms.
+        let uncapped = voice_route(&graph, &d1_only_voice_cfg(), 2).expect("route");
+        assert_eq!(uncapped.next_hop, 3);
+        assert_eq!(uncapped.latency_us, 264_500);
+
+        // Cap = max(70 * 150%, 70 + 80) = 150 ms: the US/EU detours (264.5 ms,
+        // 281.5 ms) are over it, so the minimum-latency (direct) route is used.
+        let capped = voice_route(&graph, &fixed_voice_cfg(), 2).expect("route");
+        assert_eq!(capped.next_hop, 2);
+        assert_eq!(capped.latency_us, 70_000);
+        let loss_points = 95.0 * 2.0 / (2.0 + 20.0);
+        let expected = ((0.024 * 70.0 + loss_points) * 10_000.0) as i64;
+        assert!(
+            (capped.cost as i64 - expected).abs() <= 2,
+            "cost of the min-latency path is its own cost, got {}",
+            capped.cost
+        );
+    }
+
+    #[test]
+    fn voice_stretch_cap_still_allows_a_short_alternative() {
+        // 1-5-2 is 60 + 70 = 130 ms RTT (105 ms effective): within the 150 ms
+        // cap and far cheaper than the lossy direct link.
+        let graph = jp_wz_graph(20_000, true);
+        let route = voice_route(&graph, &fixed_voice_cfg(), 2).expect("route");
+        assert_eq!(route.next_hop, 5);
+        assert_eq!(route.latency_us, 105_000);
+    }
+
+    #[test]
+    fn voice_latency_cap_arithmetic() {
+        let cfg = cfg()
+            .with_route_voice_max_stretch_pct(150)
+            .with_route_voice_max_extra_delay_ms(80);
+        // min 100 ms: max(150, 180) ms.
+        assert_eq!(voice_latency_cap_us(100_000, &cfg), Some(180_000));
+        // min 400 ms: max(600, 480) ms.
+        assert_eq!(voice_latency_cap_us(400_000, &cfg), Some(600_000));
+        // Crossover at 160 ms: both bounds are 240 ms.
+        assert_eq!(voice_latency_cap_us(160_000, &cfg), Some(240_000));
+        // Extra delay 0: the percentage alone.
+        assert_eq!(
+            voice_latency_cap_us(100_000, &cfg.clone().with_route_voice_max_extra_delay_ms(0)),
+            Some(150_000)
+        );
+        // Stretch 0 disables the cap.
+        assert_eq!(
+            voice_latency_cap_us(100_000, &cfg.clone().with_route_voice_max_stretch_pct(0)),
+            None
+        );
+        // No overflow.
+        assert_eq!(voice_latency_cap_us(u64::MAX, &cfg), Some(u64::MAX));
+    }
+
+    /// Direct JP-WZ (100 ms RTT, 5% loss) against a relay whose two hops have
+    /// RTT `relay_hop_rtt_us` and `relay_hop2_rtt_us`.
+    fn cap_boundary_graph(relay_hop_rtt_us: u64, relay_hop2_rtt_us: u64) -> RoutingGraph {
+        RoutingGraph::from_entries(&[
+            lsa_with_links(
+                1,
+                vec![
+                    voice_link(2, 100_000, 50_000, 30_000),
+                    voice_link(3, relay_hop_rtt_us, 0, 30_000),
+                ],
+            ),
+            lsa_with_links(3, vec![voice_link(2, relay_hop2_rtt_us, 0, 30_000)]),
+            lsa_with_links(2, vec![]),
+        ])
+    }
+
+    #[test]
+    fn voice_stretch_cap_boundary_exactly_at_cap_is_allowed_and_above_is_rejected() {
+        // Minimum latency 70 ms (direct): cap = max(105, 150) = 150 ms.
+        // Relay latency = (rtt1 + rtt2) / 2 + 2 * 20 ms.
+        let at_cap = cap_boundary_graph(110_000, 110_000);
+        let route = voice_route(&at_cap, &fixed_voice_cfg(), 2).expect("route");
+        assert_eq!(route.latency_us, 150_000);
+        assert_eq!(route.next_hop, 3, "exactly at the cap is allowed");
+
+        let above = cap_boundary_graph(112_000, 110_000);
+        let route = voice_route(&above, &fixed_voice_cfg(), 2).expect("route");
+        assert_eq!(route.next_hop, 2, "151 ms is over the cap");
+        assert_eq!(route.latency_us, 70_000);
+
+        // stretch 0 disables the cap: the same graph takes the relay again.
+        let off = fixed_voice_cfg().with_route_voice_max_stretch_pct(0);
+        let route = voice_route(&above, &off, 2).expect("route");
+        assert_eq!(route.next_hop, 3);
+        assert_eq!(route.latency_us, 151_000);
+
+        // A larger extra allowance admits it.
+        let wider = fixed_voice_cfg().with_route_voice_max_extra_delay_ms(81);
+        assert_eq!(voice_route(&above, &wider, 2).unwrap().next_hop, 3);
+    }
+
+    #[test]
+    fn voice_stretch_cap_keeps_the_destination_set_and_the_congestion_rescue() {
+        // Node 2 is reachable only over a BestEffort-congested edge: the
+        // congestion rescue still gives it a route with the cap enabled.
+        let load = LinkLoad::default().with_congested_levels(level_bit(BE));
+        let graph = direct_only_graph(loaded_link(2, 10_000, load));
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &fixed_voice_cfg());
+        assert_eq!(
+            tables.lookup_with_metric(2, BE, CQ).map(|r| r.next_hop),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn voice_switch_margin_is_the_larger_of_points_and_five_percent() {
+        let cfg = cfg().with_route_voice_switch_margin_points(3);
+        assert_eq!(voice_switch_margin_cost(100_000, &cfg), 30_000);
+        assert_eq!(voice_switch_margin_cost(600_000, &cfg), 30_000);
+        assert_eq!(voice_switch_margin_cost(1_000_000, &cfg), 50_000);
+        let off = cfg.clone().with_route_voice_switch_margin_points(0);
+        assert_eq!(voice_switch_margin_cost(1_000_000, &off), 0);
+
+        // Within the margin keeps (inclusive), above it switches.
+        assert!(voice_keep_previous_hop(130_000, 100_000, &cfg));
+        assert!(!voice_keep_previous_hop(130_001, 100_000, &cfg));
+        assert!(voice_keep_previous_hop(1_050_000, 1_000_000, &cfg));
+        assert!(!voice_keep_previous_hop(1_050_001, 1_000_000, &cfg));
+        // Disabled: never keep, even when the costs are equal.
+        assert!(!voice_keep_previous_hop(100_000, 100_000, &off));
+    }
+
+    /// Node 1 reaches node 2 through relay 3 (two hops of `rtt3_us`) or relay 4
+    /// (two hops of `rtt4_us`).
+    fn two_relay_graph(rtt3_us: u64, rtt4_us: u64) -> RoutingGraph {
+        two_relay_graph_with(
+            [
+                voice_link(3, rtt3_us, 0, 30_000),
+                voice_link(2, rtt3_us, 0, 30_000),
+            ],
+            [
+                voice_link(4, rtt4_us, 0, 30_000),
+                voice_link(2, rtt4_us, 0, 30_000),
+            ],
+        )
+    }
+
+    fn two_relay_graph_with(via3: [LinkAdvertised; 2], via4: [LinkAdvertised; 2]) -> RoutingGraph {
+        let [first3, second3] = via3;
+        let [first4, second4] = via4;
+        RoutingGraph::from_entries(&[
+            lsa_with_links(1, vec![first3, first4]),
+            lsa_with_links(3, vec![second3]),
+            lsa_with_links(4, vec![second4]),
+            lsa_with_links(2, vec![]),
+        ])
+    }
+
+    /// A previously published voice table that routes node 2 via `next_hop`.
+    fn previous_voice_tables(next_hop: NodeIdentifier) -> super::super::RoutingTables {
+        let mut previous = super::super::RoutingTables::empty();
+        previous.insert_table(
+            CQ,
+            BE,
+            HashMap::from([(
+                2,
+                RouteEntry {
+                    next_hop,
+                    cost: 1,
+                    latency_us: 1,
+                },
+            )]),
+        );
+        previous
+    }
+
+    /// Hysteresis only: no stretch cap.
+    fn hysteresis_cfg() -> OverlayConfig {
+        fixed_voice_cfg().with_route_voice_max_stretch_pct(0)
+    }
+
+    fn route_with_previous(
+        graph: &RoutingGraph,
+        cfg: &OverlayConfig,
+        previous_hop: NodeIdentifier,
+    ) -> RouteEntry {
+        let mut tables = super::super::RoutingTables::from_graph(graph, 1, cfg);
+        tables.apply_voice_hysteresis(&previous_voice_tables(previous_hop), 1, cfg);
+        tables.lookup_with_metric(2, BE, CQ).expect("route")
+    }
+
+    fn via_cost(graph: &RoutingGraph, cfg: &OverlayConfig, hop: NodeIdentifier) -> RouteEntry {
+        super::super::RoutingTables::from_graph(graph, 1, cfg)
+            .lookup_via_first_hop_with_metric(1, 2, BE, CQ, &HashSet::new(), hop)
+            .expect("via route")
+    }
+
+    #[test]
+    fn voice_hysteresis_keeps_the_previous_hop_within_the_margin() {
+        let cfg = hysteresis_cfg();
+        // via 3: 2 x 200 ms RTT (5.76 points), via 4: 2 x 160 ms (4.80): the new
+        // best (4) is better by ~0.96 points, inside the 3-point margin.
+        let graph = two_relay_graph(200_000, 160_000);
+        let head = super::super::RoutingTables::from_graph(&graph, 1, &cfg)
+            .lookup_with_metric(2, BE, CQ)
+            .expect("route");
+        assert_eq!(head.next_hop, 4, "HEAD picks the new best");
+        let old = via_cost(&graph, &cfg, 3);
+        let gap = old.cost - head.cost;
+        assert!(gap > 0 && gap <= voice_switch_margin_cost(head.cost, &cfg), "{gap}");
+
+        let kept = route_with_previous(&graph, &cfg, 3);
+        assert_eq!(kept.next_hop, 3);
+        assert_eq!(kept.cost, old.cost, "the kept route carries its own cost");
+        assert_eq!(kept.latency_us, old.latency_us);
+    }
+
+    #[test]
+    fn voice_hysteresis_switches_when_the_new_best_is_better_by_more_than_the_margin() {
+        let cfg = hysteresis_cfg();
+        // via 4 at 2 x 40 ms (1.92 points) against via 3 at 2 x 200 ms (5.76):
+        // 3.84 points better, over the 3-point margin.
+        let graph = two_relay_graph(200_000, 40_000);
+        let head = via_cost(&graph, &cfg, 4);
+        let old = via_cost(&graph, &cfg, 3);
+        assert!(old.cost - head.cost > voice_switch_margin_cost(head.cost, &cfg));
+        assert_eq!(route_with_previous(&graph, &cfg, 3).next_hop, 4);
+    }
+
+    #[test]
+    fn voice_hysteresis_never_keeps_an_invalid_previous_hop() {
+        let cfg = hysteresis_cfg();
+        // Previous hop 3 would be inside the margin, but its first edge is
+        // excluded for BestEffort now.
+        let mut first = voice_link(3, 200_000, 0, 30_000);
+        first.excluded_levels = level_bit(BE);
+        let graph = two_relay_graph_with(
+            [first, voice_link(2, 200_000, 0, 30_000)],
+            [
+                voice_link(4, 160_000, 0, 30_000),
+                voice_link(2, 160_000, 0, 30_000),
+            ],
+        );
+        assert_eq!(route_with_previous(&graph, &cfg, 3).next_hop, 4);
+
+        // Same with the excluded edge past the first hop (3 -> 2): the new best
+        // is 4 either way, and the old hop has no valid path at all.
+        let mut second = voice_link(2, 200_000, 0, 30_000);
+        second.excluded_levels = level_bit(BE);
+        let graph = two_relay_graph_with(
+            [voice_link(3, 200_000, 0, 30_000), second],
+            [
+                voice_link(4, 160_000, 0, 30_000),
+                voice_link(2, 160_000, 0, 30_000),
+            ],
+        );
+        assert_eq!(route_with_previous(&graph, &cfg, 3).next_hop, 4);
+
+        // A previous hop that is not a neighbour any more.
+        let graph = two_relay_graph(200_000, 160_000);
+        assert_eq!(route_with_previous(&graph, &cfg, 9).next_hop, 4);
+    }
+
+    #[test]
+    fn voice_hysteresis_margin_zero_is_the_head_behaviour() {
+        let off = hysteresis_cfg().with_route_voice_switch_margin_points(0);
+        let graph = two_relay_graph(200_000, 160_000);
+        assert_eq!(route_with_previous(&graph, &off, 3).next_hop, 4);
+    }
+
+    #[test]
+    fn voice_hysteresis_leaves_other_destinations_and_tables_alone() {
+        let cfg = hysteresis_cfg();
+        let graph = two_relay_graph(200_000, 160_000);
+        let fresh = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        let mut tables = fresh.clone();
+
+        // Previous hop equal to the new best: unchanged. Destination missing
+        // from the previous table: unchanged. Previous-only destination: not
+        // resurrected.
+        let mut previous = previous_voice_tables(4);
+        let mut table = previous.for_metric_level(CQ, BE).clone();
+        table.insert(
+            77,
+            RouteEntry {
+                next_hop: 3,
+                cost: 1,
+                latency_us: 1,
+            },
+        );
+        previous.insert_table(CQ, BE, table);
+        tables.apply_voice_hysteresis(&previous, 1, &cfg);
+        for metric in ALL_METRICS {
+            for level in ALL_LEVELS {
+                assert_eq!(
+                    tables.for_metric_level(metric, level),
+                    fresh.for_metric_level(metric, level),
+                    "{metric:?}/{level:?}"
+                );
+            }
+        }
+
+        // Keeping a previous hop only rewrites the voice (CQ, BestEffort) table.
+        let mut kept = fresh.clone();
+        kept.apply_voice_hysteresis(&previous_voice_tables(3), 1, &cfg);
+        assert_eq!(kept.for_metric_level(CQ, BE)[&2].next_hop, 3);
+        for metric in ALL_METRICS {
+            for level in ALL_LEVELS {
+                if (metric, level) != (CQ, BE) {
+                    assert_eq!(
+                        kept.for_metric_level(metric, level),
+                        fresh.for_metric_level(metric, level),
+                        "{metric:?}/{level:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voice_hysteresis_cannot_hold_a_route_over_the_stretch_cap() {
+        // via 3: 2 x 300 ms RTT, no loss (8.16 points, 340 ms). via 4:
+        // 2 x 40 ms with ~1.17% loss on the first hop (7.16 points, 80 ms).
+        // 4 is better by ~1 point, inside the margin, but 3 is over the cap
+        // max(1.5 * 80, 80 + 80) = 160 ms.
+        let graph = two_relay_graph_with(
+            [
+                voice_link(3, 300_000, 0, 30_000),
+                voice_link(2, 300_000, 0, 30_000),
+            ],
+            [
+                voice_link(4, 40_000, 11_676, 30_000),
+                voice_link(2, 40_000, 0, 30_000),
+            ],
+        );
+        let no_cap = hysteresis_cfg();
+        let head = super::super::RoutingTables::from_graph(&graph, 1, &no_cap)
+            .lookup_with_metric(2, BE, CQ)
+            .expect("route");
+        assert_eq!(head.next_hop, 4);
+        let old = via_cost(&graph, &no_cap, 3);
+        assert!(old.cost - head.cost <= voice_switch_margin_cost(head.cost, &no_cap));
+        assert_eq!(route_with_previous(&graph, &no_cap, 3).next_hop, 3);
+
+        let with_cap = fixed_voice_cfg();
+        assert!(old.latency_us > voice_latency_cap_us(80_000, &with_cap).unwrap());
+        assert_eq!(route_with_previous(&graph, &with_cap, 3).next_hop, 4);
+    }
+
+    /// Deterministic pseudo-random graph of nodes 1..=`nodes`.
+    fn random_voice_graph(seed: u64, nodes: NodeIdentifier) -> RoutingGraph {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+        let mut next = move |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        let mut entries = Vec::new();
+        for origin in 1..=nodes {
+            let mut links = Vec::new();
+            for neighbor in 1..=nodes {
+                if neighbor == origin || next(10) >= 6 {
+                    continue;
+                }
+                links.push(LinkAdvertised {
+                    jitter_us: next(9) * 1_000,
+                    observed_sent_bps: [0, 14, 3_900, 50_000][next(4) as usize],
+                    ..lossy_link(
+                        neighbor,
+                        (5 + next(400)) * 2_000,
+                        (next(4) * 10_000) as u32,
+                        0,
+                    )
+                });
+            }
+            entries.push(lsa_with_links(origin, links));
+        }
+        RoutingGraph::from_entries(&entries)
+    }
+
+    #[test]
+    fn voice_switches_off_reproduce_head_tables_on_random_graphs() {
+        let legacy = legacy_voice_cfg();
+        for seed in 0..40 {
+            let graph = random_voice_graph(seed, 7);
+            let mut tables = super::super::RoutingTables::from_graph(&graph, 1, &legacy);
+            for metric in ALL_METRICS {
+                for level in ALL_LEVELS {
+                    assert_eq!(
+                        tables.for_metric_level(metric, level),
+                        &compute_on_graph(&graph, 1, level, metric, &legacy),
+                        "seed {seed} {metric:?}/{level:?}"
+                    );
+                }
+            }
+            // Hysteresis with the margin off is a no-op, whatever was published.
+            let before = tables.clone();
+            let previous =
+                super::super::RoutingTables::from_graph(&random_voice_graph(seed + 1_000, 7), 1, &legacy);
+            tables.apply_voice_hysteresis(&previous, 1, &legacy);
+            for metric in ALL_METRICS {
+                for level in ALL_LEVELS {
+                    assert_eq!(
+                        tables.for_metric_level(metric, level),
+                        before.for_metric_level(metric, level),
+                        "seed {seed} {metric:?}/{level:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voice_fixes_only_touch_the_voice_table_on_random_graphs() {
+        let legacy = legacy_voice_cfg();
+        let fixed = fixed_voice_cfg();
+        for seed in 0..40 {
+            let graph = random_voice_graph(seed, 7);
+            let old = super::super::RoutingTables::from_graph(&graph, 1, &legacy);
+            let new = super::super::RoutingTables::from_graph(&graph, 1, &fixed);
+            for metric in ALL_METRICS {
+                for level in ALL_LEVELS {
+                    if metric == CQ {
+                        // ConversationalQuality edge costs change, but not
+                        // which destinations are reachable.
+                        let keys = |tables: &super::super::RoutingTables| {
+                            let mut keys: Vec<_> =
+                                tables.for_metric_level(metric, level).keys().copied().collect();
+                            keys.sort_unstable();
+                            keys
+                        };
+                        assert_eq!(keys(&old), keys(&new), "seed {seed} {level:?}");
+                    } else {
+                        assert_eq!(
+                            old.for_metric_level(metric, level),
+                            new.for_metric_level(metric, level),
+                            "seed {seed} {metric:?}/{level:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Minimum path latency to every node over the BestEffort voice
+    /// adjacency, by Bellman-Ford (independent of the production Dijkstra).
+    fn brute_force_min_latency(
+        graph: &RoutingGraph,
+        cfg: &OverlayConfig,
+    ) -> HashMap<NodeIdentifier, u64> {
+        let adjacency = adjacency_for(graph, BE, CQ, cfg);
+        let mut best = HashMap::from([(1, 0u64)]);
+        for _ in 0..graph.active_len() {
+            for (origin, edges) in &adjacency {
+                let Some(base) = best.get(origin).copied() else {
+                    continue;
+                };
+                if *origin != 1 && graph.transit_disabled(*origin) {
+                    continue;
+                }
+                for (neighbor, edge) in edges {
+                    let candidate = base + edge.latency_us;
+                    if best.get(neighbor).is_none_or(|known| candidate < *known) {
+                        best.insert(*neighbor, candidate);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn voice_stretch_cap_holds_on_random_graphs() {
+        let capped = fixed_voice_cfg().with_route_voice_switch_margin_points(0);
+        let uncapped = capped.clone().with_route_voice_max_stretch_pct(0);
+        for seed in 0..40 {
+            let graph = random_voice_graph(seed, 7);
+            let min_latency = brute_force_min_latency(&graph, &capped);
+            let with_cap = super::super::RoutingTables::from_graph(&graph, 1, &capped);
+            let without = super::super::RoutingTables::from_graph(&graph, 1, &uncapped);
+            let table = with_cap.for_metric_level(CQ, BE);
+            assert_eq!(table.len(), without.for_metric_level(CQ, BE).len());
+            for (dst, route) in table {
+                let cap = voice_latency_cap_us(min_latency[dst], &capped).expect("cap on");
+                assert!(
+                    route.latency_us <= cap,
+                    "seed {seed} dst {dst}: {} over cap {cap}",
+                    route.latency_us
+                );
+                let raw = &without.for_metric_level(CQ, BE)[dst];
+                if raw.latency_us <= cap {
+                    assert_eq!(route, raw, "seed {seed} dst {dst}: within the cap nothing changes");
+                } else {
+                    // Over the cap: the cheapest route within the cap, among
+                    // the per-first-hop routes and the minimum-latency route.
+                    let adjacency = adjacency_for(&graph, BE, CQ, &capped);
+                    let fastest = min_latency_routes_on(&graph.transit_disabled, 1, &adjacency);
+                    let mut expected_cost = fastest[dst].cost;
+                    for hop in 2..=7 {
+                        if let Some(via) = without.lookup_via_first_hop_at_level(
+                            1,
+                            *dst,
+                            BE,
+                            CQ,
+                            &HashSet::new(),
+                            hop,
+                        ) && via.latency_us <= cap
+                        {
+                            expected_cost = expected_cost.min(via.cost);
+                        }
+                    }
+                    assert_eq!(
+                        route.cost, expected_cost,
+                        "seed {seed} dst {dst}: over the cap the cheapest route within it is used"
+                    );
+                }
+            }
+        }
+    }
+
+    // ── Voice cap: cheapest route within the cap (B) and the distribution tree (A) ──
+
+    /// Node 1 reaches node 2 directly (70 ms, 9% loss), through node 3
+    /// (2 x 70 ms, 2.5% loss on the first hop) or through node 4 (2 x 140 ms,
+    /// clean). Cost order: via 4 (6.7 points) < via 3 (13.9) < direct (31).
+    fn cap_choice_graph() -> RoutingGraph {
+        RoutingGraph::from_entries(&[
+            lsa_with_links(
+                1,
+                vec![
+                    voice_link(2, 100_000, 90_000, 30_000),
+                    voice_link(3, 100_000, 25_000, 30_000),
+                    voice_link(4, 240_000, 0, 30_000),
+                ],
+            ),
+            lsa_with_links(3, vec![voice_link(2, 100_000, 0, 30_000)]),
+            lsa_with_links(4, vec![voice_link(2, 240_000, 0, 30_000)]),
+            lsa_with_links(2, vec![]),
+        ])
+    }
+
+    #[test]
+    fn voice_cap_picks_the_cheapest_route_within_the_cap_not_the_fastest() {
+        let graph = cap_choice_graph();
+        let d1_only = d1_only_voice_cfg();
+        let uncapped = voice_route(&graph, &d1_only, 2).expect("route");
+        let via_3 = via_cost(&graph, &d1_only, 3);
+        let direct = via_cost(&graph, &d1_only, 2);
+        assert_eq!((uncapped.next_hop, uncapped.latency_us), (4, 280_000));
+        assert_eq!(via_3.latency_us, 140_000);
+        assert_eq!(direct.latency_us, 70_000);
+        assert!(
+            uncapped.cost < via_3.cost && via_3.cost < direct.cost,
+            "{} {} {}",
+            uncapped.cost,
+            via_3.cost,
+            direct.cost
+        );
+
+        // Cap = max(1.5 * 70, 70 + 80) = 150 ms: via 4 (280 ms) is over it, and
+        // via 3 (140 ms, 14 points) beats the 9%-loss direct link (31 points).
+        let capped = voice_route(&graph, &fixed_voice_cfg(), 2).expect("route");
+        assert_eq!(capped.next_hop, 3, "the cap must not pick the lossy fastest path");
+        assert_eq!(capped, via_3);
+    }
+
+    fn sorted_tree(
+        graph: &RoutingGraph,
+        cfg: &OverlayConfig,
+        recipients: &[NodeIdentifier],
+        excluded: &[(NodeIdentifier, NodeIdentifier)],
+    ) -> Vec<(NodeIdentifier, NodeIdentifier)> {
+        super::super::RoutingTables::from_graph(graph, 1, cfg).multicast_tree_edges_avoiding(
+            1,
+            recipients,
+            BE,
+            CQ,
+            &excluded.iter().copied().collect(),
+        )
+    }
+
+    #[test]
+    fn voice_tree_applies_the_stretch_cap_and_the_cheapest_route_within_it() {
+        let graph = cap_choice_graph();
+        // The cap off is the HEAD tree: the cost optimum through node 4.
+        let off = fixed_voice_cfg().with_route_voice_max_stretch_pct(0);
+        assert_eq!(sorted_tree(&graph, &off, &[2], &[]), vec![(1, 4), (4, 2)]);
+        assert_eq!(
+            sorted_tree(&graph, &off, &[2, 3, 4], &[]),
+            vec![(1, 3), (1, 4), (4, 2)]
+        );
+
+        // Cap on: recipient 2 is served by the cheapest path within 150 ms
+        // (through 3), exactly like its unicast route.
+        let on = fixed_voice_cfg();
+        assert_eq!(sorted_tree(&graph, &on, &[2], &[]), vec![(1, 3), (3, 2)]);
+        assert_eq!(
+            sorted_tree(&graph, &on, &[2, 3, 4], &[]),
+            vec![(1, 3), (1, 4), (3, 2)]
+        );
+        assert_eq!(voice_route(&graph, &on, 2).unwrap().next_hop, 3);
+    }
+
+    #[test]
+    fn voice_tree_cap_never_uses_an_excluded_edge() {
+        let graph = cap_choice_graph();
+        // The failed-edge exclusion removes (1, 3): the only path within the
+        // cap is the direct link, the 280 ms path through 4 stays over it.
+        assert_eq!(
+            sorted_tree(&graph, &fixed_voice_cfg(), &[2], &[(1, 3)]),
+            vec![(1, 2)]
+        );
+        // With (1, 2) failed instead, via 3 is both within the cap and cheaper.
+        assert_eq!(
+            sorted_tree(&graph, &fixed_voice_cfg(), &[2], &[(1, 2)]),
+            vec![(1, 3), (3, 2)]
+        );
+    }
+
+    #[test]
+    fn voice_tree_cap_never_uses_a_loss_excluded_edge() {
+        // The 70 ms direct link is loss-excluded for BestEffort: the cap is
+        // measured against the fastest *eligible* path, so 4 (280 ms, clean)
+        // is the minimum-latency path and the tree must go through it, never
+        // over the excluded direct link.
+        let mut direct = voice_link(2, 100_000, 90_000, 30_000);
+        direct.excluded_levels = level_bit(BE);
+        let graph = RoutingGraph::from_entries(&[
+            lsa_with_links(1, vec![direct, voice_link(4, 240_000, 0, 30_000)]),
+            lsa_with_links(4, vec![voice_link(2, 240_000, 0, 30_000)]),
+            lsa_with_links(2, vec![]),
+        ]);
+        assert_eq!(
+            sorted_tree(&graph, &fixed_voice_cfg(), &[2], &[]),
+            vec![(1, 4), (4, 2)]
+        );
+    }
+
+    /// Latency of every node of `edges` along the tree, asserting it is a
+    /// tree (one parent per node, every chain reaches node 1).
+    fn tree_latencies(
+        adjacency: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
+        edges: &[(NodeIdentifier, NodeIdentifier)],
+    ) -> HashMap<NodeIdentifier, u64> {
+        let mut parent = HashMap::new();
+        for (from, to) in edges {
+            assert!(
+                parent.insert(*to, *from).is_none(),
+                "node {to} has two parents in {edges:?}"
+            );
+        }
+        let mut out = HashMap::from([(1, 0)]);
+        for node in parent.keys() {
+            let (mut latency, mut current) = (0, *node);
+            for _ in 0..=edges.len() {
+                if current == 1 {
+                    break;
+                }
+                let from = *parent
+                    .get(&current)
+                    .unwrap_or_else(|| panic!("{current} is detached in {edges:?}"));
+                latency += adjacency[&from]
+                    .iter()
+                    .filter(|(neighbor, _)| *neighbor == current)
+                    .map(|(_, edge)| edge.latency_us)
+                    .min()
+                    .expect("tree edge is in the adjacency");
+                current = from;
+            }
+            assert_eq!(current, 1, "cycle in {edges:?}");
+            out.insert(*node, latency);
+        }
+        out
+    }
+
+    #[test]
+    fn voice_tree_cap_holds_on_random_graphs() {
+        let capped = fixed_voice_cfg();
+        let uncapped = capped.clone().with_route_voice_max_stretch_pct(0);
+        let mut changed = 0;
+        for seed in 0..60 {
+            let graph = random_voice_graph(seed, 7);
+            let min_latency = brute_force_min_latency(&graph, &capped);
+            let adjacency = adjacency_for(&graph, BE, CQ, &capped);
+            let tables = super::super::RoutingTables::from_graph(&graph, 1, &capped);
+            let mut dsts: Vec<_> = tables.for_metric_level(CQ, BE).keys().copied().collect();
+            dsts.sort_unstable();
+            let raw = sorted_tree(&graph, &uncapped, &dsts, &[]);
+            let tree = sorted_tree(&graph, &capped, &dsts, &[]);
+            let latencies = tree_latencies(&adjacency, &tree);
+            let raw_latencies = tree_latencies(&adjacency, &raw);
+            let within = |latencies: &HashMap<NodeIdentifier, u64>| {
+                dsts.iter().all(|dst| {
+                    voice_latency_cap_us(min_latency[dst], &capped)
+                        .is_some_and(|cap| latencies[dst] <= cap)
+                })
+            };
+            assert!(within(&latencies), "seed {seed}: {tree:?} over the cap");
+            if within(&raw_latencies) {
+                assert_eq!(tree, raw, "seed {seed}: a compliant tree is the HEAD tree");
+            } else {
+                changed += 1;
+            }
+        }
+        assert!(changed >= 5, "the graphs must exercise the cap, got {changed}");
+    }
+
+    /// Hysteresis keeps hop 3 in the table while the tree goes through 4: the
+    /// recipient path cost must be the cost of the tree paths.
+    #[test]
+    fn voice_tree_recipient_path_cost_is_the_cost_of_the_tree_paths() {
+        let cfg = hysteresis_cfg();
+        let graph = two_relay_graph(200_000, 160_000);
+        let mut tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
+        tables.apply_voice_hysteresis(&previous_voice_tables(3), 1, &cfg);
+        let kept = tables.lookup_with_metric(2, BE, CQ).expect("route");
+        let best = via_cost(&graph, &cfg, 4);
+        assert_eq!(kept.next_hop, 3);
+        assert!(kept.cost > best.cost);
+
+        let edges = tables.multicast_tree_edges(1, &[2], BE, CQ);
+        assert_eq!(edges, vec![(1, 4), (4, 2)]);
+        assert_eq!(tables.tree_recipient_path_cost(1, &edges, &[2], BE, CQ), best.cost);
+
+        // Capped: the tree detours to the cheapest route within the cap and
+        // its cost is that route's cost (the capped table agrees).
+        let graph = cap_choice_graph();
+        let capped = fixed_voice_cfg();
+        let tables = super::super::RoutingTables::from_graph(&graph, 1, &capped);
+        let edges = tables.multicast_tree_edges(1, &[2, 4], BE, CQ);
+        let direct_4 = tables.lookup_with_metric(4, BE, CQ).expect("route to 4").cost;
+        let expected = via_cost(&graph, &capped, 3).cost + direct_4;
+        assert_eq!(tables.tree_recipient_path_cost(1, &edges, &[2, 4], BE, CQ), expected);
+
+        // Everything but voice keeps the table lookups.
+        for (level, metric) in [
+            (ServiceLevel::Reliable, RoutingMetric::ReliableCost),
+            (BE, RoutingMetric::BestEffortCost),
+        ] {
+            let edges = tables.multicast_tree_edges(1, &[2], level, metric);
+            assert_eq!(
+                tables.tree_recipient_path_cost(1, &edges, &[2], level, metric),
+                tables.lookup_with_metric(2, level, metric).unwrap().cost
+            );
+        }
     }
 }

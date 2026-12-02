@@ -502,6 +502,53 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_routing_tables_apply_the_voice_stretch_cap_like_the_full_path() {
+        let cfg = cfg()
+            .with_route_voice_usage_throughput_term_enabled(false)
+            .with_route_voice_max_stretch_pct(150)
+            .with_route_voice_max_extra_delay_ms(80)
+            .with_route_voice_switch_margin_points(3);
+        let ca = RoutingMetric::ConversationalQuality;
+        let be = ServiceLevel::BestEffort;
+        let jp_wz = |loss_ppm: u32| LinkAdvertised {
+            loss_ppm,
+            probe_loss_ppm: loss_ppm,
+            ..link(2, 100_000)
+        };
+        // JP (1) -> WZ (2) direct, or through EU (3): 256 ms + 193 ms RTT.
+        let db = build_db(vec![
+            entry(1, vec![jp_wz(0), link(3, 256_000)]),
+            entry(2, vec![link(1, 100_000)]),
+            entry(3, vec![link(2, 193_000)]),
+        ]);
+        let mut engine = DynamicSpf::rebuild(&db, 1, &cfg);
+        assert_eq!(
+            engine.routing_tables(&cfg).lookup_with_metric(2, be, ca).map(|r| r.next_hop),
+            Some(2)
+        );
+
+        // ~2% apparent loss on the direct link: the raw cost-optimal route
+        // switches to EU (264.5 ms against a 70 ms direct path), the cap
+        // keeps the minimum-latency direct route, on the dynamic path and on
+        // the full rebuild alike.
+        let mut node1 = entry(1, vec![jp_wz(20_000), link(3, 256_000)]);
+        node1.seq = 2;
+        db.admit(node1);
+        let dynamic = engine.update(&db, db.drain_dirty_origins(), &cfg);
+        let full = RoutingTables::from_graph(&RoutingGraph::from_lsdb(&db), 1, &cfg);
+        assert_eq!(dynamic.lookup_with_metric(2, be, ca).map(|r| r.next_hop), Some(2));
+        assert_eq!(dynamic.lookup_with_metric(2, be, ca).map(|r| r.latency_us), Some(70_000));
+        assert_eq!(dynamic.for_metric_level(ca, be), full.for_metric_level(ca, be));
+
+        // The cap off exposes the raw route through EU.
+        let off = cfg.clone().with_route_voice_max_stretch_pct(0);
+        assert_eq!(
+            engine.routing_tables(&off).lookup_with_metric(2, be, ca).map(|r| r.next_hop),
+            Some(3)
+        );
+    }
+
+    #[test]
     fn dynamic_spf_matches_full_for_transit_disabled_change() {
         let cfg = cfg();
         let mut node2 = entry(2, vec![link(1, 10), link(3, 10)]);

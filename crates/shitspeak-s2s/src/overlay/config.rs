@@ -122,6 +122,17 @@ pub struct OverlayConfig {
     route_capacity_knee_pct: u32,
     route_capacity_max_factor_pct: u32,
 
+    // ── Voice (BestEffort / ConversationalQuality) route stability ──
+    /// Legacy switch: true = the ConversationalQuality edge cost keeps the
+    /// throughput impairment term driven by the link's own sent rate.
+    route_voice_usage_throughput_term_enabled: bool,
+    /// Latency-stretch cap, percent of the minimum-latency path (0 = off).
+    route_voice_max_stretch_pct: u32,
+    /// Latency-stretch cap, absolute extra milliseconds over the minimum.
+    route_voice_max_extra_delay_ms: u32,
+    /// Next-hop hysteresis margin in impairment points (0 = off).
+    route_voice_switch_margin_points: u32,
+
     // ── Cost-change re-emit thresholds ──
     cost_rerun_rtt_pct: f64, // re-emit when RTT shifts >= this fraction
     cost_rerun_throughput_pct: f64, // re-emit when throughput shifts >= this fraction
@@ -229,6 +240,11 @@ impl OverlayConfig {
             route_capacity_enabled: true,
             route_capacity_knee_pct: 70,
             route_capacity_max_factor_pct: 400,
+
+            route_voice_usage_throughput_term_enabled: false,
+            route_voice_max_stretch_pct: 150,
+            route_voice_max_extra_delay_ms: 80,
+            route_voice_switch_margin_points: 3,
 
             cost_rerun_rtt_pct: 0.25,
             cost_rerun_throughput_pct: 0.50,
@@ -397,6 +413,25 @@ impl OverlayConfig {
     /// Upper bound of the capacity cost multiplier.
     pub fn route_capacity_max_factor(&self) -> f64 {
         f64::from(self.route_capacity_max_factor_pct) / 100.0
+    }
+    /// Legacy kill switch: true restores the usage-driven throughput term in
+    /// the ConversationalQuality edge cost.
+    pub fn route_voice_usage_throughput_term_enabled(&self) -> bool {
+        self.route_voice_usage_throughput_term_enabled
+    }
+    /// Voice latency-stretch cap as a percentage of the minimum path latency
+    /// (0 disables the cap).
+    pub fn route_voice_max_stretch_pct(&self) -> u32 {
+        self.route_voice_max_stretch_pct
+    }
+    /// Voice latency-stretch cap as extra milliseconds over the minimum path
+    /// latency.
+    pub fn route_voice_max_extra_delay_ms(&self) -> u32 {
+        self.route_voice_max_extra_delay_ms
+    }
+    /// Voice next-hop hysteresis margin in impairment points (0 disables).
+    pub fn route_voice_switch_margin_points(&self) -> u32 {
+        self.route_voice_switch_margin_points
     }
     pub fn cost_rerun_rtt_pct(&self) -> f64 {
         self.cost_rerun_rtt_pct
@@ -650,6 +685,22 @@ impl OverlayConfig {
         self.route_capacity_max_factor_pct = pct.clamp(100, 1_000);
         self
     }
+    pub fn with_route_voice_usage_throughput_term_enabled(mut self, enabled: bool) -> Self {
+        self.route_voice_usage_throughput_term_enabled = enabled;
+        self
+    }
+    pub fn with_route_voice_max_stretch_pct(mut self, pct: u32) -> Self {
+        self.route_voice_max_stretch_pct = if pct == 0 { 0 } else { pct.clamp(100, 1_000) };
+        self
+    }
+    pub fn with_route_voice_max_extra_delay_ms(mut self, ms: u32) -> Self {
+        self.route_voice_max_extra_delay_ms = ms.min(5_000);
+        self
+    }
+    pub fn with_route_voice_switch_margin_points(mut self, points: u32) -> Self {
+        self.route_voice_switch_margin_points = points.min(100);
+        self
+    }
     pub fn with_cost_rerun_min_interval(mut self, d: Duration) -> Self {
         self.cost_rerun_min_interval = d;
         self
@@ -867,6 +918,18 @@ pub struct OverlayTuning {
     route_capacity_knee_pct: u32,
     #[serde(default = "default_route_capacity_max_factor_pct")]
     route_capacity_max_factor_pct: u32,
+    /// Legacy switch: true = usage-driven throughput term in the voice edge cost.
+    #[serde(default = "default_route_voice_usage_throughput_term_enabled")]
+    route_voice_usage_throughput_term_enabled: bool,
+    /// Voice latency-stretch cap, percent of the minimum-latency path (0 = off).
+    #[serde(default = "default_route_voice_max_stretch_pct")]
+    route_voice_max_stretch_pct: u32,
+    /// Voice latency-stretch cap, absolute extra ms over the minimum.
+    #[serde(default = "default_route_voice_max_extra_delay_ms")]
+    route_voice_max_extra_delay_ms: u32,
+    /// Voice next-hop hysteresis margin, impairment points (0 = off).
+    #[serde(default = "default_route_voice_switch_margin_points")]
+    route_voice_switch_margin_points: u32,
 
     #[serde(default = "default_cost_rerun_min_interval_ms")]
     pub cost_rerun_min_interval_ms: u64,
@@ -951,6 +1014,11 @@ impl Default for OverlayTuning {
             route_capacity_enabled: default_route_capacity_enabled(),
             route_capacity_knee_pct: default_route_capacity_knee_pct(),
             route_capacity_max_factor_pct: default_route_capacity_max_factor_pct(),
+            route_voice_usage_throughput_term_enabled:
+                default_route_voice_usage_throughput_term_enabled(),
+            route_voice_max_stretch_pct: default_route_voice_max_stretch_pct(),
+            route_voice_max_extra_delay_ms: default_route_voice_max_extra_delay_ms(),
+            route_voice_switch_margin_points: default_route_voice_switch_margin_points(),
             cost_rerun_min_interval_ms: default_cost_rerun_min_interval_ms(),
             cost_rerun_loss_ppm: default_cost_rerun_loss_ppm(),
             ordered_lane_cap: default_ordered_lane_cap(),
@@ -1035,6 +1103,12 @@ impl OverlayTuning {
             .with_route_capacity_enabled(self.route_capacity_enabled)
             .with_route_capacity_knee_pct(self.route_capacity_knee_pct)
             .with_route_capacity_max_factor_pct(self.route_capacity_max_factor_pct)
+            .with_route_voice_usage_throughput_term_enabled(
+                self.route_voice_usage_throughput_term_enabled,
+            )
+            .with_route_voice_max_stretch_pct(self.route_voice_max_stretch_pct)
+            .with_route_voice_max_extra_delay_ms(self.route_voice_max_extra_delay_ms)
+            .with_route_voice_switch_margin_points(self.route_voice_switch_margin_points)
             .with_ordered_lane_cap(
                 NonZeroUsize::new(self.ordered_lane_cap)
                     .unwrap_or_else(|| NonZeroUsize::new(default_ordered_lane_cap()).unwrap()),
@@ -1175,6 +1249,18 @@ fn default_route_capacity_knee_pct() -> u32 {
 }
 fn default_route_capacity_max_factor_pct() -> u32 {
     400
+}
+fn default_route_voice_usage_throughput_term_enabled() -> bool {
+    false
+}
+fn default_route_voice_max_stretch_pct() -> u32 {
+    150
+}
+fn default_route_voice_max_extra_delay_ms() -> u32 {
+    80
+}
+fn default_route_voice_switch_margin_points() -> u32 {
+    3
 }
 
 fn default_ordered_lane_cap() -> usize {
@@ -1393,6 +1479,86 @@ mod tests {
             .with_route_capacity_max_factor_pct(50_000);
         assert_eq!(clamped.route_capacity_knee_ppm(), 990_000);
         assert_eq!(clamped.route_capacity_max_factor(), 10.0);
+    }
+
+    #[test]
+    fn overlay_tuning_voice_route_stability_defaults_overrides_and_clamps() {
+        // Defaults: usage throughput term off, stretch cap 150% / +80 ms,
+        // hysteresis margin 3 impairment points. Both construction paths agree.
+        let applied = OverlayTuning::default().apply(OverlayConfig::new(vec![]));
+        for cfg in [&applied, &OverlayConfig::new(vec![])] {
+            assert!(!cfg.route_voice_usage_throughput_term_enabled());
+            assert_eq!(cfg.route_voice_max_stretch_pct(), 150);
+            assert_eq!(cfg.route_voice_max_extra_delay_ms(), 80);
+            assert_eq!(cfg.route_voice_switch_margin_points(), 3);
+        }
+
+        // A tuning file without the keys keeps the defaults.
+        let parsed: OverlayTuning = serde_json::from_str("{}").expect("empty tuning parses");
+        let cfg = parsed.apply(OverlayConfig::new(vec![]));
+        assert!(!cfg.route_voice_usage_throughput_term_enabled());
+        assert_eq!(cfg.route_voice_max_stretch_pct(), 150);
+        assert_eq!(cfg.route_voice_max_extra_delay_ms(), 80);
+        assert_eq!(cfg.route_voice_switch_margin_points(), 3);
+
+        // Overrides, including the kill switches (true / 0 / 0 / 0).
+        let parsed: OverlayTuning = serde_json::from_str(
+            r#"{"route_voice_usage_throughput_term_enabled": true,
+                "route_voice_max_stretch_pct": 0,
+                "route_voice_max_extra_delay_ms": 0,
+                "route_voice_switch_margin_points": 0}"#,
+        )
+        .expect("voice stability keys parse");
+        let cfg = parsed.apply(OverlayConfig::new(vec![]));
+        assert!(cfg.route_voice_usage_throughput_term_enabled());
+        assert_eq!(cfg.route_voice_max_stretch_pct(), 0);
+        assert_eq!(cfg.route_voice_max_extra_delay_ms(), 0);
+        assert_eq!(cfg.route_voice_switch_margin_points(), 0);
+
+        let tuning = OverlayTuning {
+            route_voice_max_stretch_pct: 300,
+            route_voice_max_extra_delay_ms: 120,
+            route_voice_switch_margin_points: 5,
+            ..OverlayTuning::default()
+        };
+        let cfg = tuning.apply(OverlayConfig::new(vec![]));
+        assert_eq!(cfg.route_voice_max_stretch_pct(), 300);
+        assert_eq!(cfg.route_voice_max_extra_delay_ms(), 120);
+        assert_eq!(cfg.route_voice_switch_margin_points(), 5);
+
+        // Clamps: stretch 0 (off) or 100..=1000 %, extra delay <= 5000 ms,
+        // margin <= 100 points.
+        let base = OverlayConfig::new(vec![]);
+        assert_eq!(
+            base.clone().with_route_voice_max_stretch_pct(0).route_voice_max_stretch_pct(),
+            0
+        );
+        assert_eq!(
+            base.clone().with_route_voice_max_stretch_pct(1).route_voice_max_stretch_pct(),
+            100
+        );
+        assert_eq!(
+            base.clone()
+                .with_route_voice_max_stretch_pct(50_000)
+                .route_voice_max_stretch_pct(),
+            1_000
+        );
+        assert_eq!(
+            base.clone()
+                .with_route_voice_max_extra_delay_ms(u32::MAX)
+                .route_voice_max_extra_delay_ms(),
+            5_000
+        );
+        assert_eq!(
+            base.clone()
+                .with_route_voice_switch_margin_points(u32::MAX)
+                .route_voice_switch_margin_points(),
+            100
+        );
+        assert!(
+            base.with_route_voice_usage_throughput_term_enabled(true)
+                .route_voice_usage_throughput_term_enabled()
+        );
     }
 
     #[test]

@@ -2076,14 +2076,14 @@ impl OverlayNetwork {
                         .await;
                 }
             };
-            let recipient_path_cost = tree_dsts
-                .iter()
-                .filter_map(|recipient| {
-                    routing
-                        .lookup_with_metric(*recipient, level, routing_metric)
-                        .map(|route| route.cost)
-                })
-                .fold(0_u64, u64::saturating_add);
+            let tree_edges: Vec<_> = state.edges().collect();
+            let recipient_path_cost = routing.tree_recipient_path_cost(
+                self.inner.self_id,
+                &tree_edges,
+                &tree_dsts,
+                level,
+                routing_metric,
+            );
             let key = distribution::TreeKey {
                 version: distribution::tree_version(
                     self.inner.self_id,
