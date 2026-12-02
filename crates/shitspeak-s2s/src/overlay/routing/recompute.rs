@@ -602,11 +602,15 @@ mod tests {
 
         tokio::task::yield_now().await;
         tokio::time::advance(VOICE_ALTERNATE_PRECOMPUTE_DEBOUNCE).await;
-        for _ in 0..1000 {
+        // The alternates are computed on a blocking-pool thread, so waiting
+        // for them needs real time: a bare `yield_now` loop finishes in
+        // microseconds and races the thread's start-up.
+        for _ in 0..2000 {
             if current_observer.has_precomputed_voice_alternate(10, 2) {
                 break;
             }
             tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
         }
 
         assert_eq!(stale_observer.voice_alternate_searches(), 0);
