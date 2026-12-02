@@ -24,6 +24,7 @@ use tracing::{debug, warn};
 use super::super::adaptive_queue::AdaptiveQueueBudget;
 use super::super::compression::{maybe_compress_frame_payload, validate_and_decode_payload};
 use super::super::connection::{ActiveStream, OutboundFrame, PeerState, QuicV2SessionSender};
+use super::super::delivery_rate::DeliveryRateConfig;
 use super::super::duplicate_identity::DuplicateIdentityEvidence;
 use super::super::frame::{FrameType, build_frame, encode_frame_to_bytes};
 use super::super::identity::parse_peer_cn;
@@ -955,7 +956,8 @@ async fn install_quic_v2_session(
     .with_keepalive_policy(KeepalivePolicy::from_config(
         inner.cfg(),
         TransportKind::Quic,
-    ));
+    ))
+    .with_delivery_rate(DeliveryRateConfig::from_config(inner.cfg()));
     let active = ActiveStream::new_quic_v2(remote_addr, sender.clone(), closed.clone(), is_dialer)
         .with_close_code(close_code.clone())
         .with_activity(cfg.activity());

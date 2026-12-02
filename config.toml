@@ -287,7 +287,7 @@ delivery_rate_enabled = true
 # Sampling interval in ms (0 disables) and max-filter window in seconds (clamped to >= 5).
 delivery_rate_sample_interval_ms = 1000
 delivery_rate_window_secs = 30
-# Samples and bytes/sec a window needs before an estimate is published.
+# Valid samples inside the current window (and bytes/sec) needed before an estimate is published.
 delivery_rate_min_samples = 3
 delivery_rate_min_bytes_per_sec = 8192
 # Maximum write deadline for TCP/QUIC streams. KCP uses its native
@@ -527,7 +527,7 @@ route_congestion_delay_ms_reliable = 2000
 route_congestion_sheds_best_effort = 10
 # How often the origin samples congestion evidence (clamped to >= 100 ms).
 route_congestion_sample_interval_ms = 500
-# Half-life of the advertised queue delay after it falls (clamped to >= 1000 ms).
+# Half-life of the advertised queue delay and link utilization after they fall (clamped to >= 1000 ms).
 route_congestion_decay_half_life_ms = 10000
 # Delivery-capacity cost term; route_capacity_enabled=false is the kill switch.
 route_capacity_enabled = true

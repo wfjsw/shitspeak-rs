@@ -1730,6 +1730,12 @@ pub struct LinkMetrics {
     unmatched_probe_pongs: u64,
     consecutive_probe_losses: u32,
     kcp_runtime: Option<KcpRuntimeMetricsSnapshot>,
+    /// Windowed-max passive delivery rate in bytes/sec over the live sessions
+    /// of this transport; 0 = no estimate.
+    delivery_rate_bps: u64,
+    /// Valid / application-limited delivery samples summed over fresh sessions.
+    delivery_valid_samples: u64,
+    delivery_app_limited_samples: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2074,6 +2080,20 @@ impl LinkMetrics {
         (self.wire_sent_bytes as f64) / self.window.as_secs_f64()
     }
 
+    /// Windowed-max delivery rate in bytes/sec measured passively on this
+    /// transport while the sender was backlogged; 0 = no estimate.
+    pub fn delivery_rate_bps(&self) -> u64 {
+        self.delivery_rate_bps
+    }
+
+    pub fn delivery_valid_samples(&self) -> u64 {
+        self.delivery_valid_samples
+    }
+
+    pub fn delivery_app_limited_samples(&self) -> u64 {
+        self.delivery_app_limited_samples
+    }
+
     pub fn l1_compression_sent_ratio(&self) -> Option<f64> {
         compression_ratio(self.l1_encoded_sent_bytes, self.l1_uncompressed_sent_bytes)
     }
@@ -2403,6 +2423,25 @@ impl RttFloor {
     }
 }
 
+/// A delivery-rate publication older than this is a stalled sampler, not a
+/// capacity: it stops contributing to the link's estimate.
+const DELIVERY_RATE_PUBLISH_MAX_AGE: Duration = Duration::from_secs(10);
+
+/// What one stream pump last published about its session's delivery rate.
+#[derive(Debug, Clone, Copy)]
+struct DeliverySession {
+    estimate: Option<u64>,
+    published_at: Instant,
+    valid: u64,
+    app_limited: u64,
+}
+
+impl DeliverySession {
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.published_at) <= DELIVERY_RATE_PUBLISH_MAX_AGE
+    }
+}
+
 #[derive(Debug)]
 struct LinkInner {
     rtt_us: Option<f64>,
@@ -2432,6 +2471,9 @@ struct LinkInner {
     route_data: LossRing,
     unmatched_probe_pongs: u64,
     kcp_runtime: Option<KcpRuntimeMetricsSnapshot>,
+    /// Per-session delivery-rate publications keyed by session id; tiny (one
+    /// entry per live session of this transport).
+    delivery: Vec<(u64, DeliverySession)>,
 }
 
 impl LinkInner {
@@ -2464,7 +2506,18 @@ impl LinkInner {
             route_data: LossRing::new(Instant::now()),
             unmatched_probe_pongs: 0,
             kcp_runtime: None,
+            delivery: Vec::new(),
         }
+    }
+
+    /// Max estimate over the sessions whose last publication is still fresh.
+    fn delivery_rate_bps(&self, now: Instant) -> u64 {
+        self.delivery
+            .iter()
+            .filter(|(_, session)| session.is_fresh(now))
+            .filter_map(|(_, session)| session.estimate)
+            .max()
+            .unwrap_or(0)
     }
 
     fn record_probe_loss_sample(&mut self, lost: bool, alpha: f64) {
@@ -2942,6 +2995,71 @@ impl PeerMetrics {
         entry.last_update = Some(Instant::now());
     }
 
+    /// Publish one stream session's passive delivery-rate state (upsert by
+    /// session id). Called by the pump on every delivery tick; entries not
+    /// refreshed for twice the max age belong to dead sessions and are pruned.
+    pub(crate) fn publish_delivery_rate(
+        &self,
+        transport: TransportKind,
+        session: u64,
+        estimate: Option<u64>,
+        valid: u64,
+        app_limited: u64,
+    ) {
+        self.publish_delivery_rate_at(
+            transport,
+            session,
+            estimate,
+            valid,
+            app_limited,
+            Instant::now(),
+        );
+    }
+
+    fn publish_delivery_rate_at(
+        &self,
+        transport: TransportKind,
+        session: u64,
+        estimate: Option<u64>,
+        valid: u64,
+        app_limited: u64,
+        now: Instant,
+    ) {
+        let mut g = self.inner.lock();
+        let entry = g
+            .entry(transport)
+            .or_insert_with(|| LinkInner::new(self.window));
+        let prune_age = DELIVERY_RATE_PUBLISH_MAX_AGE * 2;
+        entry.delivery.retain(|(id, published)| {
+            *id != session && now.saturating_duration_since(published.published_at) <= prune_age
+        });
+        entry.delivery.push((
+            session,
+            DeliverySession {
+                estimate,
+                published_at: now,
+                valid,
+                app_limited,
+            },
+        ));
+    }
+
+    /// Drop a session's publication (its pump exited). Never creates a link.
+    pub(crate) fn clear_delivery_rate_session(&self, transport: TransportKind, session: u64) {
+        if let Some(entry) = self.inner.lock().get_mut(&transport) {
+            entry.delivery.retain(|(id, _)| *id != session);
+        }
+    }
+
+    /// Best fresh delivery-rate estimate on `transport` in bytes/sec; 0 when no
+    /// live session has one.
+    pub(crate) fn delivery_rate_bps(&self, transport: TransportKind, now: Instant) -> u64 {
+        self.inner
+            .lock()
+            .get(&transport)
+            .map_or(0, |entry| entry.delivery_rate_bps(now))
+    }
+
     pub(crate) fn snapshot_per_transport(&self) -> TransportMetricsSnapshot {
         let g = self.inner.lock();
         #[cfg(test)]
@@ -3064,6 +3182,19 @@ impl PeerMetrics {
                     unmatched_probe_pongs: inner.unmatched_probe_pongs,
                     consecutive_probe_losses: inner.consecutive_probe_losses,
                     kcp_runtime: inner.kcp_runtime.clone(),
+                    delivery_rate_bps: inner.delivery_rate_bps(now),
+                    delivery_valid_samples: inner
+                        .delivery
+                        .iter()
+                        .filter(|(_, session)| session.is_fresh(now))
+                        .map(|(_, session)| session.valid)
+                        .sum(),
+                    delivery_app_limited_samples: inner
+                        .delivery
+                        .iter()
+                        .filter(|(_, session)| session.is_fresh(now))
+                        .map(|(_, session)| session.app_limited)
+                        .sum(),
                 };
                 (*t, m)
             })
@@ -4865,5 +4996,121 @@ mod tests {
         assert_eq!(tcp.l1_compression_sent_ratio(), Some(0.4));
         assert_eq!(tcp.l1_compression_recv_ratio(), Some(0.5));
         assert_eq!(tcp.l1_compression_total_ratio(), Some(1_400.0 / 3_000.0));
+    }
+
+    #[test]
+    fn delivery_rate_takes_max_over_live_sessions() {
+        let m = PeerMetrics::new(Duration::from_secs(60), MetricsTuning::default());
+        let now = Instant::now();
+        assert_eq!(m.delivery_rate_bps(TransportKind::Tcp, now), 0);
+
+        m.publish_delivery_rate(TransportKind::Tcp, 1, Some(1_000_000), 5, 2);
+        m.publish_delivery_rate(TransportKind::Tcp, 2, Some(3_000_000), 4, 1);
+        // A session without an estimate contributes nothing to the maximum.
+        m.publish_delivery_rate(TransportKind::Tcp, 3, None, 1, 0);
+        m.publish_delivery_rate(TransportKind::Quic, 9, Some(500_000), 3, 0);
+
+        let now = Instant::now();
+        assert_eq!(m.delivery_rate_bps(TransportKind::Tcp, now), 3_000_000);
+        assert_eq!(m.delivery_rate_bps(TransportKind::Quic, now), 500_000);
+        assert_eq!(m.delivery_rate_bps(TransportKind::Kcp, now), 0);
+        assert_eq!(m.delivery_rate_bps(TransportKind::Udp, now), 0);
+
+        let snapshot = m.snapshot_per_transport_at(now);
+        let tcp = snapshot.get(&TransportKind::Tcp).expect("tcp link");
+        assert_eq!(tcp.delivery_rate_bps(), 3_000_000);
+        assert_eq!(tcp.delivery_valid_samples(), 10);
+        assert_eq!(tcp.delivery_app_limited_samples(), 3);
+        let quic = snapshot.get(&TransportKind::Quic).expect("quic link");
+        assert_eq!(quic.delivery_rate_bps(), 500_000);
+
+        // Republishing a session replaces its entry.
+        m.publish_delivery_rate(TransportKind::Tcp, 2, Some(100_000), 6, 1);
+        assert_eq!(
+            m.delivery_rate_bps(TransportKind::Tcp, Instant::now()),
+            1_000_000
+        );
+    }
+
+    #[test]
+    fn cleared_session_stops_contributing() {
+        let m = PeerMetrics::new(Duration::from_secs(60), MetricsTuning::default());
+        m.publish_delivery_rate(TransportKind::Tcp, 1, Some(3_000_000), 4, 1);
+        m.publish_delivery_rate(TransportKind::Tcp, 2, Some(1_000_000), 2, 0);
+        assert_eq!(
+            m.delivery_rate_bps(TransportKind::Tcp, Instant::now()),
+            3_000_000
+        );
+
+        m.clear_delivery_rate_session(TransportKind::Tcp, 1);
+        assert_eq!(
+            m.delivery_rate_bps(TransportKind::Tcp, Instant::now()),
+            1_000_000
+        );
+        let snapshot = m.snapshot_per_transport_at(Instant::now());
+        let tcp = snapshot.get(&TransportKind::Tcp).expect("tcp link");
+        assert_eq!(tcp.delivery_rate_bps(), 1_000_000);
+        assert_eq!(tcp.delivery_valid_samples(), 2);
+        assert_eq!(tcp.delivery_app_limited_samples(), 0);
+
+        // Clearing an unknown session or a transport without a link is a no-op
+        // and must not create a link entry.
+        m.clear_delivery_rate_session(TransportKind::Tcp, 77);
+        m.clear_delivery_rate_session(TransportKind::Kcp, 1);
+        assert!(
+            m.snapshot_per_transport_at(Instant::now())
+                .get(&TransportKind::Kcp)
+                .is_none()
+        );
+
+        m.clear_delivery_rate_session(TransportKind::Tcp, 2);
+        assert_eq!(m.delivery_rate_bps(TransportKind::Tcp, Instant::now()), 0);
+        let snapshot = m.snapshot_per_transport_at(Instant::now());
+        let tcp = snapshot.get(&TransportKind::Tcp).expect("tcp link");
+        assert_eq!(tcp.delivery_rate_bps(), 0);
+        assert_eq!(tcp.delivery_valid_samples(), 0);
+    }
+
+    #[test]
+    fn stale_publication_is_ignored_after_ten_seconds() {
+        let m = PeerMetrics::new(Duration::from_secs(60), MetricsTuning::default());
+        let base = Instant::now();
+        m.publish_delivery_rate_at(TransportKind::Tcp, 1, Some(2_000_000), 4, 1, base);
+
+        assert_eq!(
+            m.delivery_rate_bps(TransportKind::Tcp, base + Duration::from_secs(10)),
+            2_000_000,
+            "exactly the max age still counts"
+        );
+        assert_eq!(
+            m.delivery_rate_bps(TransportKind::Tcp, base + Duration::from_secs(11)),
+            0,
+            "a publication older than 10 s is a dead sampler, not a capacity"
+        );
+        let snapshot = m.snapshot_per_transport_at(base + Duration::from_secs(11));
+        let tcp = snapshot.get(&TransportKind::Tcp).expect("tcp link");
+        assert_eq!(tcp.delivery_rate_bps(), 0);
+        assert_eq!(tcp.delivery_valid_samples(), 0);
+
+        // A fresh publication from another session wins; entries older than
+        // twice the max age are pruned on publish.
+        m.publish_delivery_rate_at(
+            TransportKind::Tcp,
+            2,
+            Some(700_000),
+            1,
+            0,
+            base + Duration::from_secs(25),
+        );
+        assert_eq!(
+            m.delivery_rate_bps(TransportKind::Tcp, base + Duration::from_secs(25)),
+            700_000
+        );
+        let sessions = m
+            .inner
+            .lock()
+            .get(&TransportKind::Tcp)
+            .map(|link| link.delivery.len());
+        assert_eq!(sessions, Some(1), "the 25 s old session was pruned");
     }
 }

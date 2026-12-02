@@ -720,6 +720,29 @@ fn has_confident_excessive_loss(loss_ppm: u32, loss_sample_count: u64, max_loss_
     route_loss_is_confident(loss_sample_count) && loss_ppm >= max_loss_ppm
 }
 
+/// Maximum impairment (R-points, before the x10_000 cost scaling) that a fully
+/// saturated link adds to the conversational metric.
+const VOICE_UTILIZATION_MAX_IMPAIRMENT: f64 = 8.0;
+
+/// How far past the capacity knee the link's measured utilization is, in
+/// `[0, 1]`. 0 when the capacity term is off, when the origin has no delivery
+/// estimate for the link, or at or below the knee: idle and unmeasured links
+/// are never penalised.
+fn utilization_excess(link: &LinkAdvertised, cfg: &OverlayConfig) -> f64 {
+    if !cfg.route_capacity_enabled()
+        || link.load.delivery_rate_bps() == 0
+        || link.load.utilization_ppm() == 0
+    {
+        return 0.0;
+    }
+    let u = f64::from(link.load.utilization_ppm().min(1_000_000));
+    let knee = f64::from(cfg.route_capacity_knee_ppm());
+    if u <= knee {
+        return 0.0;
+    }
+    ((u - knee) / (1_000_000.0 - knee)).clamp(0.0, 1.0)
+}
+
 fn compute_cost(
     link: &LinkAdvertised,
     metric: RoutingMetric,
@@ -728,7 +751,8 @@ fn compute_cost(
 ) -> EdgeCost {
     let route_throughput_bps =
         confidence_weighted_throughput_bps(link.observed_sent_bps, link.throughput_confidence_ppm);
-    let primary = match metric {
+    let utilization = utilization_excess(link, cfg);
+    let mut primary = match metric {
         RoutingMetric::ReliableCost => compute_reliable_cost(
             metric_inputs.rtt_us,
             route_throughput_bps,
@@ -745,15 +769,28 @@ fn compute_cost(
             apply_packet_loss_penalty(metric_inputs.rtt_us.max(1) as f64, metric_inputs.loss_ppm)
                 .ceil() as u64
         }
-        RoutingMetric::ConversationalQuality => (conversational_impairment(
+        RoutingMetric::ConversationalQuality => ((conversational_impairment(
             metric_inputs.rtt_us as f64,
             metric_inputs.jitter_us as f64,
             route_throughput_bps as f64,
             metric_inputs.loss_ppm,
-        ) * 10_000.0)
+        ) + VOICE_UTILIZATION_MAX_IMPAIRMENT * utilization * utilization)
+            * 10_000.0)
             .ceil()
             .max(1.0) as u64,
     };
+    // Capacity term: a measured, near-saturated link costs more for the
+    // stream levels. Zero without an estimate or below the knee, so the cost
+    // is then exactly what it was without this term. BestEffortCost ignores it.
+    if utilization > 0.0
+        && matches!(
+            metric,
+            RoutingMetric::ReliableCost | RoutingMetric::ReliableLowLatencyCost
+        )
+    {
+        let factor = 1.0 + (cfg.route_capacity_max_factor() - 1.0) * utilization * utilization;
+        primary = (primary as f64 * factor).ceil() as u64;
+    }
     let latency_us = match metric {
         RoutingMetric::ReliableCost
         | RoutingMetric::ReliableLowLatencyCost
@@ -2917,7 +2954,9 @@ mod tests {
                 );
             }
         }
-        // Utilization and delivery rate alone are not routing inputs here.
+        // Utilization and delivery rate are inert while the capacity term is
+        // off (with it on, see the `utilization_*` tests).
+        let capacity_off = cfg().with_route_capacity_enabled(false);
         let rate_only = LinkLoad::default()
             .with_delivery_rate_bps(5_000_000)
             .with_utilization_ppm(900_000);
@@ -2925,8 +2964,8 @@ mod tests {
         for level in ALL_LEVELS {
             for metric in ALL_METRICS {
                 assert_eq!(
-                    compute_on_graph(&rate_graph, 1, level, metric, &honor_on),
-                    compute_on_graph(&graph, 1, level, metric, &honor_on),
+                    compute_on_graph(&rate_graph, 1, level, metric, &capacity_off),
+                    compute_on_graph(&graph, 1, level, metric, &capacity_off),
                     "{level:?}/{metric:?}"
                 );
             }
@@ -2935,5 +2974,249 @@ mod tests {
             primary_table(&graph, ServiceLevel::BestEffort, &honor_on)[&2].latency_us,
             10_000
         );
+    }
+
+    /// A measured delivery-rate estimate (5 MB/s) at `utilization_ppm`.
+    fn utilized(utilization_ppm: u32) -> LinkLoad {
+        LinkLoad::default()
+            .with_delivery_rate_bps(5_000_000)
+            .with_utilization_ppm(utilization_ppm)
+    }
+
+    /// Single-hop route cost of `load` under `level`/`metric`.
+    fn single_hop_cost(
+        load: LinkLoad,
+        level: ServiceLevel,
+        metric: RoutingMetric,
+        cfg: &OverlayConfig,
+    ) -> u64 {
+        compute_on_graph(
+            &direct_only_graph(loaded_link(2, 10_000, load)),
+            1,
+            level,
+            metric,
+            cfg,
+        )[&2]
+            .cost
+    }
+
+    #[test]
+    fn utilization_below_knee_leaves_cost_unchanged() {
+        let cfg = cfg();
+        let clean = direct_and_alternate_graph(plain_link(2, 10_000));
+        // Default knee is 70%: anything at or below it has no effect.
+        for ppm in [1, 300_000, 650_000, 700_000] {
+            let loaded = direct_and_alternate_graph(loaded_link(2, 10_000, utilized(ppm)));
+            for level in ALL_LEVELS {
+                for metric in ALL_METRICS {
+                    assert_eq!(
+                        compute_on_graph(&loaded, 1, level, metric, &cfg),
+                        compute_on_graph(&clean, 1, level, metric, &cfg),
+                        "{level:?}/{metric:?} at {ppm} ppm"
+                    );
+                }
+            }
+        }
+        // Just above the knee the Reliable cost does start to move.
+        assert!(
+            single_hop_cost(
+                utilized(800_000),
+                ServiceLevel::Reliable,
+                RoutingMetric::ReliableCost,
+                &cfg
+            ) > single_hop_cost(
+                LinkLoad::default(),
+                ServiceLevel::Reliable,
+                RoutingMetric::ReliableCost,
+                &cfg
+            )
+        );
+    }
+
+    #[test]
+    fn saturated_reliable_link_loses_to_longer_idle_alternate() {
+        let build = |direct_load: LinkLoad| {
+            RoutingGraph::from_entries(&[
+                lsa_with_links(
+                    1,
+                    vec![loaded_link(2, 20_000, direct_load), plain_link(3, 30_000)],
+                ),
+                lsa_with_links(2, vec![plain_link(1, 20_000), plain_link(3, 30_000)]),
+                lsa_with_links(3, vec![plain_link(1, 30_000), plain_link(2, 30_000)]),
+            ])
+        };
+        let saturated = build(utilized(950_000));
+
+        let on = cfg();
+        for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
+            assert_eq!(
+                primary_table(&saturated, level, &on)[&2].next_hop,
+                3,
+                "{level:?}: saturated direct edge must lose to the idle two-hop path"
+            );
+            assert_eq!(
+                primary_table(&build(LinkLoad::default()), level, &on)[&2].next_hop,
+                2,
+                "{level:?}: without load the direct edge wins"
+            );
+        }
+
+        let off = cfg().with_route_capacity_enabled(false);
+        for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
+            assert_eq!(
+                primary_table(&saturated, level, &off)[&2].next_hop,
+                2,
+                "{level:?}: capacity off keeps the direct edge"
+            );
+        }
+    }
+
+    #[test]
+    fn no_delivery_estimate_is_neutral() {
+        let cfg = cfg();
+        let clean = direct_and_alternate_graph(plain_link(2, 10_000));
+        let loads = [
+            // Utilization without an estimate (rate 0).
+            LinkLoad::default().with_utilization_ppm(900_000),
+            LinkLoad::default().with_utilization_ppm(1_000_000),
+            // An estimate with no measured utilization.
+            LinkLoad::default().with_delivery_rate_bps(5_000_000),
+        ];
+        for load in loads {
+            let loaded = direct_and_alternate_graph(loaded_link(2, 10_000, load));
+            for level in ALL_LEVELS {
+                for metric in ALL_METRICS {
+                    assert_eq!(
+                        compute_on_graph(&loaded, 1, level, metric, &cfg),
+                        compute_on_graph(&clean, 1, level, metric, &cfg),
+                        "{level:?}/{metric:?}: no estimate must be neutral"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capacity_off_ignores_utilization() {
+        let off = cfg().with_route_capacity_enabled(false);
+        let clean = direct_and_alternate_graph(plain_link(2, 10_000));
+        let loaded = direct_and_alternate_graph(loaded_link(2, 10_000, utilized(1_000_000)));
+        for level in ALL_LEVELS {
+            for metric in ALL_METRICS {
+                assert_eq!(
+                    compute_on_graph(&loaded, 1, level, metric, &off),
+                    compute_on_graph(&clean, 1, level, metric, &off),
+                    "{level:?}/{metric:?} must equal the no-load HEAD result with capacity off"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rll_cost_scales_like_reliable() {
+        let cfg = cfg();
+        for (level, metric) in [
+            (ServiceLevel::Reliable, RoutingMetric::ReliableCost),
+            (
+                ServiceLevel::ReliableLowLatency,
+                RoutingMetric::ReliableLowLatencyCost,
+            ),
+        ] {
+            let idle = single_hop_cost(LinkLoad::default(), level, metric, &cfg);
+            let saturated = single_hop_cost(utilized(1_000_000), level, metric, &cfg);
+            // Fully saturated: 1 + (4.0 - 1) * 1 = 4x.
+            assert_eq!(saturated, idle * 4, "{metric:?}");
+
+            // Halfway between the knee and 100%: x = 0.5 -> 1 + 3 * 0.25.
+            let half = single_hop_cost(utilized(850_000), level, metric, &cfg);
+            let expected = (idle as f64 * 1.75).ceil() as u64;
+            assert!(half.abs_diff(expected) <= 1, "{metric:?}: {half} vs {expected}");
+
+            // The factor is bounded by route_capacity_max_factor.
+            let bounded = cfg.clone().with_route_capacity_max_factor_pct(200);
+            let capped = single_hop_cost(utilized(1_000_000), level, metric, &bounded);
+            assert_eq!(capped, idle * 2, "{metric:?} capped at 2x");
+            // Utilization above 100% does not exceed the bound.
+            let over = single_hop_cost(utilized(u32::MAX), level, metric, &cfg);
+            assert_eq!(over, saturated, "{metric:?} clamps utilization to 1.0");
+        }
+    }
+
+    #[test]
+    fn voice_impairment_rises_with_utilization_but_is_bounded_by_eight_points() {
+        let cfg = cfg();
+        let level = ServiceLevel::BestEffort;
+        let metric = RoutingMetric::ConversationalQuality;
+        let idle = single_hop_cost(LinkLoad::default(), level, metric, &cfg);
+
+        let saturated = single_hop_cost(utilized(1_000_000), level, metric, &cfg);
+        let delta = saturated as i64 - idle as i64;
+        assert!(
+            (delta - 80_000).abs() <= 1,
+            "8 impairment points * 10_000, got {delta}"
+        );
+
+        // x = 0.5 -> 8 * 0.25 = 2 points.
+        let half = single_hop_cost(utilized(850_000), level, metric, &cfg);
+        assert!(((half as i64 - idle as i64) - 20_000).abs() <= 1);
+        assert!(idle < half && half < saturated, "monotone in utilization");
+
+        // Never more than 8 points, whatever the advertised value.
+        let over = single_hop_cost(utilized(u32::MAX), level, metric, &cfg);
+        assert_eq!(over, saturated);
+        // Below the knee: nothing.
+        assert_eq!(single_hop_cost(utilized(650_000), level, metric, &cfg), idle);
+        // The capacity switch is honoured.
+        let off = cfg.clone().with_route_capacity_enabled(false);
+        assert_eq!(
+            single_hop_cost(utilized(1_000_000), level, metric, &off),
+            single_hop_cost(LinkLoad::default(), level, metric, &off)
+        );
+    }
+
+    #[test]
+    fn best_effort_cost_ignores_utilization() {
+        let cfg = cfg();
+        for level in ALL_LEVELS {
+            assert_eq!(
+                single_hop_cost(
+                    utilized(1_000_000),
+                    level,
+                    RoutingMetric::BestEffortCost,
+                    &cfg
+                ),
+                single_hop_cost(LinkLoad::default(), level, RoutingMetric::BestEffortCost, &cfg),
+                "{level:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_idle_throughput_term_is_unchanged_by_capacity() {
+        // Finding F1: the throughput penalty keys on observed_sent_bps, not on
+        // the delivery estimate; an idle link keeps its legacy surcharge.
+        let cfg = cfg();
+        let idle_link = |observed_sent_bps: u64| LinkAdvertised {
+            observed_sent_bps,
+            ..plain_link(2, 10_000)
+        };
+        let cost = |link: LinkAdvertised| {
+            compute_on_graph(
+                &direct_only_graph(link),
+                1,
+                ServiceLevel::Reliable,
+                RoutingMetric::ReliableCost,
+                &cfg,
+            )[&2]
+                .cost
+        };
+        assert!(cost(idle_link(0)) > cost(idle_link(1_000_000)));
+        // A below-knee estimate does not alter either side of that gap.
+        let with_estimate = |observed_sent_bps: u64| LinkAdvertised {
+            load: utilized(500_000),
+            ..idle_link(observed_sent_bps)
+        };
+        assert_eq!(cost(with_estimate(0)), cost(idle_link(0)));
+        assert_eq!(cost(with_estimate(1_000_000)), cost(idle_link(1_000_000)));
     }
 }

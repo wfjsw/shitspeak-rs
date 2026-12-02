@@ -41,6 +41,7 @@ use super::compression::{
 };
 use super::config::TransportConfig;
 use super::connection::{ActiveStream, OutboundFrame, PeerState};
+use super::delivery_rate::{DeliveryObservation, DeliveryRateConfig, DeliveryRateEstimator};
 use super::duplicate_identity::DuplicateIdentityEvidence;
 use super::frame::{FrameType, build_frame, stream_codec};
 use super::manager::InboundDispatch;
@@ -313,6 +314,9 @@ pub(crate) struct StreamPumpConfig {
     /// Data activity of the whole session, shared by clones (QUIC v2 lanes).
     activity: Arc<SessionActivity>,
     keepalive: KeepalivePolicy,
+    /// Passive delivery-rate sampling; disabled unless a construction site
+    /// opts in with [`Self::with_delivery_rate`].
+    delivery_rate: DeliveryRateConfig,
 }
 
 impl StreamPumpConfig {
@@ -348,11 +352,17 @@ impl StreamPumpConfig {
             dial_started_at: None,
             activity: SessionActivity::new(),
             keepalive: KeepalivePolicy::disabled(),
+            delivery_rate: DeliveryRateConfig::disabled(),
         }
     }
 
     pub(crate) fn with_keepalive_policy(mut self, policy: KeepalivePolicy) -> Self {
         self.keepalive = policy;
+        self
+    }
+
+    pub(crate) fn with_delivery_rate(mut self, config: DeliveryRateConfig) -> Self {
+        self.delivery_rate = config;
         self
     }
 
@@ -663,6 +673,48 @@ fn sample_final_native_transport_metrics(
     }
 }
 
+static DELIVERY_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Process-unique id of one pump's delivery-rate publication.
+fn next_delivery_session_id() -> u64 {
+    DELIVERY_SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Read the transport's delivered-byte counter, feed the estimator and publish
+/// its current state. QUIC counters carry no backlog flag: the stream handoff
+/// lane having bytes queued stands in (unknown counts as not backlogged).
+/// Costs one native counter read per call: a `getsockopt(TCP_INFO)` syscall for
+/// TCP, a short connection-state lock for QUIC.
+fn sample_delivery_rate(
+    sampler: &mut BoxedNativeLossSampler,
+    est: &mut DeliveryRateEstimator,
+    peer: &PeerState,
+    transport: TransportKind,
+    session: u64,
+    now: Instant,
+) {
+    let Some(counters) = sampler.sample_delivery() else {
+        return;
+    };
+    let backlogged = counters
+        .backlogged()
+        .unwrap_or_else(|| peer.stream_handoff_depth_bytes(transport) > 0);
+    est.observe(
+        now,
+        DeliveryObservation {
+            delivered_bytes: counters.delivered_bytes(),
+            backlogged,
+        },
+    );
+    peer.metrics().publish_delivery_rate(
+        transport,
+        session,
+        est.estimate(now),
+        est.valid_samples(),
+        est.app_limited_samples(),
+    );
+}
+
 async fn run_pump<S>(
     stream: S,
     cfg: StreamPumpConfig,
@@ -694,6 +746,20 @@ async fn run_pump<S>(
     } else {
         MaybeInterval::Disabled
     };
+    // Passive delivery-rate sampling: a timer (and sampler calls) only exist
+    // when this pump owns a native sampler that can deliver counters (QUIC,
+    // Linux TCP) and the feature is enabled with a non-zero interval.
+    let mut delivery_tick = if native_sampler
+        .as_ref()
+        .is_some_and(|sampler| sampler.supports_delivery())
+        && cfg.delivery_rate.enabled()
+    {
+        MaybeInterval::maybe(cfg.delivery_rate.sample_interval())
+    } else {
+        MaybeInterval::Disabled
+    };
+    let mut delivery = DeliveryRateEstimator::new(cfg.delivery_rate);
+    let delivery_session = next_delivery_session_id();
     let mut pending = PendingPings::new(cfg.max_pending_pings);
     let level_for_metrics = cfg.transport.service_level();
     let mut outbound_compression = AdaptiveCompressionState::new(cfg.compression.clone());
@@ -1016,6 +1082,19 @@ async fn run_pump<S>(
                 }
             }
 
+            _ = delivery_tick.tick() => {
+                if let Some(sampler) = native_sampler.as_mut() {
+                    sample_delivery_rate(
+                        sampler,
+                        &mut delivery,
+                        &peer,
+                        cfg.transport,
+                        delivery_session,
+                        Instant::now(),
+                    );
+                }
+            }
+
             maybe_out = rx.recv() => {
                 let Some(out) = maybe_out else { break };
                 let first = match prepare_stream_data_frame(
@@ -1062,6 +1141,10 @@ async fn run_pump<S>(
     if let Some(sampler) = native_sampler.as_mut() {
         sample_final_native_transport_metrics(sampler, cfg.transport, &peer);
     }
+    // This session's capacity evidence dies with it: a replacement session
+    // starts its own estimator and must not inherit the old peak.
+    peer.metrics()
+        .clear_delivery_rate_session(cfg.transport, delivery_session);
     closed.cancel();
     peer.notify_outbound_dispatch();
     trace!(peer=%peer.node_id(), transport=?cfg.transport, "stream pump exiting");
@@ -2047,7 +2130,9 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
 
     use super::super::metrics::MetricsTuning;
-    use super::super::native_stats::{KcpRuntimeSample, NativeLossSample, NativeLossSampler};
+    use super::super::native_stats::{
+        DeliveryCounters, KcpRuntimeSample, NativeLossSample, NativeLossSampler,
+    };
 
     fn policy_test_config() -> TransportConfig {
         TransportConfig::new("ca.pem".into(), "cert.pem".into(), "key.pem".into())
@@ -2683,5 +2768,415 @@ mod tests {
         });
         sample_final_native_transport_metrics(&mut ordinary_close, TransportKind::Kcp, &peer);
         assert!(!peer.kcp_best_effort_recovery_pending());
+    }
+
+    /// Scripted cumulative delivery counters; `None` once the script runs out.
+    struct ScriptedDeliverySampler {
+        script: VecDeque<DeliveryCounters>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedDeliverySampler {
+        fn boxed(script: Vec<DeliveryCounters>) -> (BoxedNativeLossSampler, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let sampler: BoxedNativeLossSampler = Box::new(Self {
+                script: script.into(),
+                calls: calls.clone(),
+            });
+            (sampler, calls)
+        }
+    }
+
+    impl NativeLossSampler for ScriptedDeliverySampler {
+        fn sample(&mut self) -> Option<NativeLossSample> {
+            None
+        }
+
+        fn sample_delivery(&mut self) -> Option<DeliveryCounters> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.script.pop_front()
+        }
+    }
+
+    /// Four cumulative samples at 1 MB/s, one per second.
+    fn steady_script(backlogged: Option<bool>) -> Vec<DeliveryCounters> {
+        (0..4u64)
+            .map(|k| DeliveryCounters::new(k * 1_000_000, backlogged))
+            .collect()
+    }
+
+    fn run_delivery_samples(
+        sampler: &mut BoxedNativeLossSampler,
+        peer: &PeerState,
+        transport: TransportKind,
+        session: u64,
+        count: u64,
+    ) -> Vec<u64> {
+        let mut est = DeliveryRateEstimator::new(DeliveryRateConfig::new(
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+            3,
+            8192,
+        ));
+        let t0 = Instant::now();
+        (0..count)
+            .map(|k| {
+                sample_delivery_rate(
+                    sampler,
+                    &mut est,
+                    peer,
+                    transport,
+                    session,
+                    t0 + Duration::from_secs(k),
+                );
+                peer.metrics()
+                    .delivery_rate_bps(transport, Instant::now())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sample_delivery_rate_publishes_estimate_after_min_samples() {
+        let peer = test_peer();
+        let (mut sampler, calls) = ScriptedDeliverySampler::boxed(steady_script(Some(true)));
+        let published = run_delivery_samples(&mut sampler, &peer, TransportKind::Tcp, 7, 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // Seed, then valid samples 1 and 2 are below min_samples (3).
+        assert_eq!(published, vec![0, 0, 0, 1_000_000]);
+        assert_eq!(
+            peer.metrics()
+                .delivery_rate_bps(TransportKind::Quic, Instant::now()),
+            0,
+            "only the sampled transport is published"
+        );
+    }
+
+    #[test]
+    fn idle_sender_publishes_no_estimate() {
+        let peer = test_peer();
+        let (mut sampler, calls) = ScriptedDeliverySampler::boxed(steady_script(Some(false)));
+        let published = run_delivery_samples(&mut sampler, &peer, TransportKind::Tcp, 7, 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(published, vec![0, 0, 0, 0]);
+        let snapshot = peer.metrics().snapshot_per_transport();
+        let tcp = snapshot.get(&TransportKind::Tcp).expect("published link");
+        assert_eq!(tcp.delivery_valid_samples(), 0);
+        assert_eq!(tcp.delivery_app_limited_samples(), 3);
+    }
+
+    #[test]
+    fn unknown_backlog_falls_back_to_stream_handoff_depth() {
+        let addr: SocketAddr = "198.51.100.7:50000".parse().unwrap();
+        let live_quic_stream = |queue: bool| {
+            let peer = test_peer();
+            let budget = AdaptiveQueueBudget::new(1024 * 1024);
+            let (tx, rx) = AdaptiveQueueSender::new(budget.split(1024 * 1024));
+            peer.install_stream(ActiveStream::new(
+                TransportKind::Quic,
+                Some(addr),
+                tx.clone(),
+                CancellationToken::new(),
+                true,
+            ));
+            if queue {
+                tx.try_send(OutboundFrame::new(
+                    ServiceLevel::Reliable,
+                    MessageClass::Regular,
+                    Bytes::from(vec![0u8; 100]),
+                ))
+                .expect("queue a frame");
+            }
+            (peer, tx, rx)
+        };
+
+        // QUIC counters never say whether the sender is backlogged; a queued
+        // handoff lane does.
+        let (backlogged_peer, _tx_a, _rx_a) = live_quic_stream(true);
+        let (mut sampler, _) = ScriptedDeliverySampler::boxed(steady_script(None));
+        let published =
+            run_delivery_samples(&mut sampler, &backlogged_peer, TransportKind::Quic, 3, 4);
+        assert_eq!(published, vec![0, 0, 0, 1_000_000]);
+
+        // An empty handoff lane (or no live stream) means not backlogged.
+        let (idle_peer, _tx_b, _rx_b) = live_quic_stream(false);
+        let (mut sampler, _) = ScriptedDeliverySampler::boxed(steady_script(None));
+        let published = run_delivery_samples(&mut sampler, &idle_peer, TransportKind::Quic, 3, 4);
+        assert_eq!(published, vec![0, 0, 0, 0]);
+
+        let no_stream_peer = test_peer();
+        let (mut sampler, _) = ScriptedDeliverySampler::boxed(steady_script(None));
+        let published =
+            run_delivery_samples(&mut sampler, &no_stream_peer, TransportKind::Quic, 3, 4);
+        assert_eq!(published, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn sampler_without_delivery_counters_publishes_nothing() {
+        // KCP, UDP and non-Linux TCP samplers keep the default `None`.
+        let peer = test_peer();
+        let mut sampler: BoxedNativeLossSampler = Box::new(KcpRuntimeTestSampler {
+            no_progress_closes: 0,
+            rtt: None,
+        });
+        let published = run_delivery_samples(&mut sampler, &peer, TransportKind::Kcp, 1, 5);
+        assert_eq!(published, vec![0; 5]);
+        assert!(
+            peer.metrics()
+                .snapshot_per_transport()
+                .get(&TransportKind::Kcp)
+                .is_none(),
+            "no estimate and no sampler counters must not even create a link entry"
+        );
+    }
+
+    #[test]
+    fn pump_exit_clears_delivery_session() {
+        let peer = test_peer();
+        peer.metrics()
+            .publish_delivery_rate(TransportKind::Tcp, 5, Some(2_000_000), 4, 0);
+        peer.metrics()
+            .publish_delivery_rate(TransportKind::Tcp, 6, Some(1_000_000), 4, 0);
+        assert_eq!(
+            peer.metrics()
+                .delivery_rate_bps(TransportKind::Tcp, Instant::now()),
+            2_000_000
+        );
+
+        peer.metrics()
+            .clear_delivery_rate_session(TransportKind::Tcp, 5);
+        assert_eq!(
+            peer.metrics()
+                .delivery_rate_bps(TransportKind::Tcp, Instant::now()),
+            1_000_000,
+            "only this session's entry is cleared"
+        );
+        peer.metrics()
+            .clear_delivery_rate_session(TransportKind::Tcp, 6);
+        assert_eq!(
+            peer.metrics()
+                .delivery_rate_bps(TransportKind::Tcp, Instant::now()),
+            0
+        );
+    }
+
+    struct PumpHarness {
+        closed: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+        // Held so neither end of the pump's channels closes under it.
+        _guards: (
+            DuplexStream,
+            AdaptiveQueueSender<OutboundFrame>,
+            Vec<Box<dyn std::any::Any + Send>>,
+        ),
+    }
+
+    fn start_pump(
+        cfg: StreamPumpConfig,
+        peer: &Arc<PeerState>,
+        sampler: BoxedNativeLossSampler,
+    ) -> PumpHarness {
+        let (client, server) = duplex(64 * 1024);
+        let budget = AdaptiveQueueBudget::new(3 * 1024 * 1024);
+        let (control_tx, control_rx) = AdaptiveQueueSender::new(budget.split(1024 * 1024));
+        let (high_tx, high_rx) = AdaptiveQueueSender::new(budget.split(1024 * 1024));
+        let (regular_tx, regular_rx) = AdaptiveQueueSender::new(budget.split(1024 * 1024));
+        let inbound = InboundDispatch::new(control_tx, high_tx, regular_tx);
+        let out_budget = AdaptiveQueueBudget::new(1024 * 1024);
+        let (out_tx, out_rx) = AdaptiveQueueSender::new(out_budget.split(1024 * 1024));
+        let closed = CancellationToken::new();
+        let task = tokio::spawn(run_pump(
+            client,
+            cfg,
+            peer.clone(),
+            inbound,
+            out_rx,
+            closed.clone(),
+            Some(sampler),
+            StreamLanePolicy::legacy(),
+        ));
+        PumpHarness {
+            closed,
+            task,
+            _guards: (
+                server,
+                out_tx,
+                vec![
+                    Box::new(control_rx),
+                    Box::new(high_rx),
+                    Box::new(regular_rx),
+                ],
+            ),
+        }
+    }
+
+    impl PumpHarness {
+        async fn stop(self) {
+            self.closed.cancel();
+            tokio::time::timeout(Duration::from_secs(5), self.task)
+                .await
+                .expect("pump exits after cancellation")
+                .expect("pump task");
+        }
+    }
+
+    /// Cumulative counters that always advance 10 MB per call while backlogged.
+    struct SteadyDeliverySampler {
+        delivered: u64,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl NativeLossSampler for SteadyDeliverySampler {
+        fn sample(&mut self) -> Option<NativeLossSample> {
+            None
+        }
+
+        fn supports_delivery(&self) -> bool {
+            true
+        }
+
+        fn sample_delivery(&mut self) -> Option<DeliveryCounters> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.delivered += 10_000_000;
+            Some(DeliveryCounters::new(self.delivered, Some(true)))
+        }
+    }
+
+    #[tokio::test]
+    async fn live_pump_publishes_then_clears_its_delivery_session_on_exit() {
+        let peer = test_peer();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cfg = test_stream_cfg().with_delivery_rate(DeliveryRateConfig::new(
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            1,
+            8192,
+        ));
+        let pump = start_pump(
+            cfg,
+            &peer,
+            Box::new(SteadyDeliverySampler {
+                delivered: 0,
+                calls: calls.clone(),
+            }),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while peer
+            .metrics()
+            .delivery_rate_bps(TransportKind::Tcp, Instant::now())
+            == 0
+        {
+            assert!(Instant::now() < deadline, "no delivery estimate published");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+
+        pump.stop().await;
+        assert_eq!(
+            peer.metrics()
+                .delivery_rate_bps(TransportKind::Tcp, Instant::now()),
+            0,
+            "the exited pump's session must stop contributing"
+        );
+        let snapshot = peer.metrics().snapshot_per_transport();
+        let tcp = snapshot.get(&TransportKind::Tcp).expect("tcp link");
+        assert_eq!(tcp.delivery_rate_bps(), 0);
+        assert_eq!(tcp.delivery_valid_samples(), 0);
+    }
+
+    #[tokio::test]
+    async fn disabled_delivery_rate_never_arms_a_timer_or_calls_the_sampler() {
+        let base = policy_test_config();
+        let disabled_configs = [
+            // Kill switch off with a live interval.
+            DeliveryRateConfig::from_config(
+                &base
+                    .clone()
+                    .with_delivery_rate_enabled(false)
+                    .with_delivery_rate_sample_interval(Duration::from_millis(5)),
+            ),
+            // Enabled but interval zero.
+            DeliveryRateConfig::from_config(
+                &base
+                    .clone()
+                    .with_delivery_rate_enabled(true)
+                    .with_delivery_rate_sample_interval(Duration::ZERO),
+            ),
+            // The pump default when no construction site opted in.
+            DeliveryRateConfig::disabled(),
+        ];
+        for delivery in disabled_configs {
+            let peer = test_peer();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let cfg = test_stream_cfg().with_delivery_rate(delivery);
+            let pump = start_pump(
+                cfg,
+                &peer,
+                Box::new(SteadyDeliverySampler {
+                    delivered: 0,
+                    calls: calls.clone(),
+                }),
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            pump.stop().await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "sampling must be completely off for {delivery:?}"
+            );
+            if let Some(tcp) = peer
+                .metrics()
+                .snapshot_per_transport()
+                .get(&TransportKind::Tcp)
+            {
+                assert_eq!(tcp.delivery_valid_samples(), 0);
+                assert_eq!(tcp.delivery_app_limited_samples(), 0);
+            }
+        }
+    }
+
+    /// Would hand out counters if asked, but does not claim delivery support
+    /// (the `supports_delivery` default), like the KCP and Windows TCP samplers.
+    struct UnsupportedDeliverySampler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl NativeLossSampler for UnsupportedDeliverySampler {
+        fn sample(&mut self) -> Option<NativeLossSample> {
+            None
+        }
+
+        fn sample_delivery(&mut self) -> Option<DeliveryCounters> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Some(DeliveryCounters::new(1_000_000, Some(true)))
+        }
+    }
+
+    #[tokio::test]
+    async fn sampler_without_delivery_support_never_arms_the_delivery_timer() {
+        let peer = test_peer();
+        let calls = Arc::new(AtomicUsize::new(0));
+        // A live interval, the feature on: only the sampler's own say-so is
+        // missing.
+        let cfg = test_stream_cfg().with_delivery_rate(DeliveryRateConfig::new(
+            Duration::from_secs(30),
+            Duration::from_millis(5),
+            1,
+            8192,
+        ));
+        let pump = start_pump(
+            cfg,
+            &peer,
+            Box::new(UnsupportedDeliverySampler {
+                calls: calls.clone(),
+            }),
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        pump.stop().await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the delivery timer must not fire for a sampler that cannot deliver counters"
+        );
     }
 }

@@ -1117,6 +1117,19 @@ impl QuicV2SessionSender {
         (sender.depth_bytes(), sender.capacity_bytes())
     }
 
+    /// Bytes queued in the three stream handoff lanes (the datagram lane is not
+    /// stream backlog).
+    fn stream_depth_bytes(&self) -> usize {
+        [
+            MessageClass::Control,
+            MessageClass::HighPriority,
+            MessageClass::Regular,
+        ]
+        .into_iter()
+        .map(|class| self.stream_depth_capacity(class).0)
+        .fold(0usize, usize::saturating_add)
+    }
+
     fn aggregate_depth_capacity(&self) -> (usize, usize) {
         let senders = [&self.control, &self.high_priority, &self.regular];
         let depth = senders
@@ -1288,6 +1301,17 @@ impl SessionSender {
 
     pub(crate) fn depth_bytes(&self) -> usize {
         self.aggregate_depth_capacity().0
+    }
+
+    /// Bytes queued for a reliable stream: the whole queue for a legacy
+    /// single-lane session, the three stream lanes (never the datagram lane)
+    /// for QUIC v2, nothing for the UDP latest-wins lane.
+    pub(crate) fn stream_depth_bytes(&self) -> usize {
+        match self {
+            Self::Legacy(sender) => sender.depth_bytes(),
+            Self::LatestWins(_) => 0,
+            Self::QuicV2(sender) => sender.stream_depth_bytes(),
+        }
     }
 
     pub(crate) fn capacity_bytes(&self) -> usize {
@@ -2737,6 +2761,16 @@ impl PeerState {
         })
     }
 
+    /// Bytes waiting in the stream handoff lanes of the newest live session on
+    /// `transport`; 0 without a live session (unknown counts as not backlogged).
+    pub(crate) fn stream_handoff_depth_bytes(&self, transport: TransportKind) -> usize {
+        self.streams
+            .lock()
+            .newest_live(transport)
+            .map(|stream| stream.sender.stream_depth_bytes())
+            .unwrap_or(0)
+    }
+
     pub(crate) fn record_expired_outbound_drop(
         &self,
         stage: ExpiredOutboundDropStage,
@@ -4032,6 +4066,116 @@ mod tests {
         assert!(
             depth < frame_bytes * 2,
             "expired frames must be purged at enqueue while the drain is stalled: depth={depth} frame_bytes={frame_bytes}"
+        );
+    }
+
+    #[test]
+    fn stream_depth_bytes_counts_only_stream_lanes() {
+        // QuicV2: datagram-lane frames are not stream backlog.
+        let (sender, _receivers) = QuicV2SessionSender::new(64 * 1024, 64 * 1024, 256 * 1024, 1200);
+        let quic = SessionSender::QuicV2(sender);
+        assert_eq!(quic.stream_depth_bytes(), 0);
+        quic.try_send(OutboundFrame::new(
+            ServiceLevel::BestEffort,
+            MessageClass::Regular,
+            Bytes::from(vec![0u8; 100]),
+        ))
+        .expect("datagram enqueue");
+        assert!(quic.depth_bytes() > 0);
+        assert_eq!(
+            quic.stream_depth_bytes(),
+            0,
+            "a queued datagram is not stream backlog"
+        );
+
+        let mut expected = 0;
+        for class in [
+            MessageClass::Control,
+            MessageClass::HighPriority,
+            MessageClass::Regular,
+        ] {
+            quic.try_send(OutboundFrame::new(
+                ServiceLevel::Reliable,
+                class,
+                Bytes::from(vec![0u8; 100]),
+            ))
+            .expect("stream enqueue");
+            let lane = quic
+                .depth_capacity_for_path(DeliveryPath::QuicStream, ServiceLevel::Reliable, class)
+                .0;
+            assert!(lane > 0, "{class:?} lane holds the frame");
+            expected += lane;
+            assert_eq!(quic.stream_depth_bytes(), expected);
+        }
+        assert!(quic.depth_bytes() > quic.stream_depth_bytes());
+
+        // Legacy: the whole queue is the stream queue.
+        let budget = AdaptiveQueueBudget::new(1024 * 1024);
+        let (tx, _rx) = AdaptiveQueueSender::new(budget.split(1024 * 1024));
+        let legacy = SessionSender::Legacy(tx.clone());
+        assert_eq!(legacy.stream_depth_bytes(), 0);
+        legacy
+            .try_send(OutboundFrame::new(
+                ServiceLevel::Reliable,
+                MessageClass::Regular,
+                Bytes::from(vec![0u8; 100]),
+            ))
+            .expect("legacy enqueue");
+        assert!(tx.depth_bytes() > 0);
+        assert_eq!(legacy.stream_depth_bytes(), tx.depth_bytes());
+
+        // LatestWins (UDP data lane) has no stream.
+        let (lw_tx, _lw_rx) = crate::latest_wins_queue::latest_wins_queue_unbounded();
+        let latest_wins = SessionSender::LatestWins(lw_tx);
+        latest_wins
+            .try_send(OutboundFrame::new(
+                ServiceLevel::BestEffort,
+                MessageClass::Regular,
+                Bytes::from(vec![0u8; 100]),
+            ))
+            .expect("latest-wins enqueue");
+        assert!(latest_wins.depth_bytes() > 0);
+        assert_eq!(latest_wins.stream_depth_bytes(), 0);
+    }
+
+    #[test]
+    fn peer_stream_handoff_depth_reads_newest_live_stream() {
+        let peer = peer_for_address_tests();
+        assert_eq!(peer.stream_handoff_depth_bytes(TransportKind::Tcp), 0);
+
+        let addr: SocketAddr = "198.51.100.7:50000".parse().unwrap();
+        let budget = AdaptiveQueueBudget::new(1024 * 1024);
+        let (tx, _rx) = AdaptiveQueueSender::new(budget.split(1024 * 1024));
+        let closed = CancellationToken::new();
+        peer.install_stream(ActiveStream::new(
+            TransportKind::Tcp,
+            Some(addr),
+            tx.clone(),
+            closed.clone(),
+            true,
+        ));
+        assert_eq!(peer.stream_handoff_depth_bytes(TransportKind::Tcp), 0);
+
+        tx.try_send(OutboundFrame::new(
+            ServiceLevel::Reliable,
+            MessageClass::Regular,
+            Bytes::from(vec![0u8; 100]),
+        ))
+        .expect("enqueue");
+        let queued = tx.depth_bytes();
+        assert!(queued > 0);
+        assert_eq!(peer.stream_handoff_depth_bytes(TransportKind::Tcp), queued);
+        assert_eq!(
+            peer.stream_handoff_depth_bytes(TransportKind::Quic),
+            0,
+            "another transport's lane is not this transport's backlog"
+        );
+
+        closed.cancel();
+        assert_eq!(
+            peer.stream_handoff_depth_bytes(TransportKind::Tcp),
+            0,
+            "a dead session reads as not backlogged"
         );
     }
 

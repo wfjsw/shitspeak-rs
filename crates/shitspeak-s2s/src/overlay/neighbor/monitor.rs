@@ -424,6 +424,62 @@ fn packet_loss_snapshot(st: &mut NeighborState, now: Instant, window: Duration) 
     (ppm, total as u64, lost as u64)
 }
 
+/// Best passive delivery-rate estimate over a peer's stream transports and the
+/// link utilization it implies, as `(rate_bytes_per_sec, utilization_ppm)`.
+///
+/// Each candidate is `(delivery_rate_bps, wire_sent_bps)` of one transport. The
+/// candidate with the largest non-zero estimate wins, and utilization is that
+/// same transport's wire-level sent rate over its estimate, clamped to 100%
+/// (payload `observed_sent_bps` is deliberately not used: the estimate counts
+/// transport bytes). A ratio clearly above 1 (over
+/// [`UTILIZATION_IMPLAUSIBLE_RATIO`]) shows the estimate is too low, not that
+/// the link is saturated: such a neighbor advertises utilization 0. No
+/// estimate gives `(0, 0)`, which receivers treat as "no capacity
+/// information".
+fn best_delivery_rate(candidates: impl Iterator<Item = (u64, f64)>) -> (u64, u32) {
+    let mut best: Option<(u64, f64)> = None;
+    for (rate, wire_sent_bps) in candidates {
+        if rate == 0 {
+            continue;
+        }
+        if best.is_none_or(|(best_rate, _)| rate > best_rate) {
+            best = Some((rate, wire_sent_bps));
+        }
+    }
+    let Some((rate, wire_sent_bps)) = best else {
+        return (0, 0);
+    };
+    let ratio = wire_sent_bps / rate as f64;
+    let ppm = if ratio.is_nan() || ratio > UTILIZATION_IMPLAUSIBLE_RATIO {
+        0.0
+    } else {
+        (ratio * 1_000_000.0).clamp(0.0, 1_000_000.0)
+    };
+    (rate, ppm as u32)
+}
+
+/// Wire-sent / estimate ratio above which the estimate is considered too low
+/// to judge utilization by: the link demonstrably carries more than it was
+/// measured to deliver. Ratios between 1 and this value clamp to 100%.
+const UTILIZATION_IMPLAUSIBLE_RATIO: f64 = 1.25;
+
+/// Delivery rate and utilization of one neighbor from its transports, as
+/// `(rate_bytes_per_sec, utilization_ppm)`.
+///
+/// Each item is `(transport, delivery_rate_bps, wire_sent_bps, observed_sent_bps)`.
+/// Only stream transports can carry an estimate; the numerator of the
+/// utilization is the wire-level sent rate, the payload `observed_sent_bps` is
+/// deliberately ignored (see [`best_delivery_rate`]).
+fn neighbor_delivery_load(
+    transports: impl Iterator<Item = (TransportKind, u64, f64, f64)>,
+) -> (u64, u32) {
+    best_delivery_rate(
+        transports
+            .filter(|(kind, ..)| kind.is_stream())
+            .map(|(_, rate_bps, wire_sent_bps, _observed_sent_bps)| (rate_bps, wire_sent_bps)),
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct EffectiveLossCandidate {
     transport: TransportKind,
@@ -636,6 +692,9 @@ impl NeighborMonitor {
             let mut best_reliable_loss = None;
             let mut best_any_loss = None;
             let mut transport_metrics = Vec::new();
+            let mut delivery_candidates: Vec<(TransportKind, u64, f64, f64)> = Vec::new();
+            // Passive delivery-rate estimates per stream transport (0 = none).
+            let link_load = self.transport.link_load(*nid).unwrap_or_default();
             let kinds = self.transport.advertisable_transport_kinds(*nid);
             let (
                 rtt_us,
@@ -683,6 +742,12 @@ impl NeighborMonitor {
                                 None => m.jitter_us(),
                             });
                         }
+                        delivery_candidates.push((
+                            *k,
+                            link_load.delivery_rate_bps(*k),
+                            m.wire_sent_bps(),
+                            m.observed_sent_bps(),
+                        ));
                         total_recv_bps += m.observed_recv_bps();
                         total_sent_bps += m.observed_sent_bps();
                         confidence_ppm = confidence_ppm.max(m.throughput_confidence_ppm());
@@ -713,6 +778,8 @@ impl NeighborMonitor {
                     })
                     .filter(|metric| metric.rtt_us() > 0)
                     .map_or((0, 0), |metric| (metric.rtt_us(), metric.jitter_us()));
+            let (delivery_rate_bps, utilization_ppm) =
+                neighbor_delivery_load(delivery_candidates.into_iter());
             let throughput_bps = observed_recv_bps.max(observed_sent_bps);
             let transports_mask = transports_to_mask(&kinds);
             st.transports_mask = transports_mask;
@@ -735,7 +802,9 @@ impl NeighborMonitor {
                 datagram_rtt_us,
                 datagram_jitter_us,
                 excluded_levels: 0,
-                load: LinkLoad::default(),
+                load: LinkLoad::default()
+                    .with_delivery_rate_bps(delivery_rate_bps)
+                    .with_utilization_ppm(utilization_ppm),
                 transport_metrics,
             });
         }
@@ -1948,5 +2017,122 @@ mod tests {
 
         // No datagram lane snapshots at all => (0, 0) sentinel.
         assert_eq!(NeighborMonitor::datagram_lane_loss(&[], peer), (0, 0));
+    }
+
+    #[test]
+    fn best_delivery_rate_picks_max_transport_and_utilization_uses_wire_sent() {
+        // The transport with the best estimate wins and its own wire_sent_bps is
+        // the numerator; the other transport's 100% utilization is ignored.
+        let candidates = [(1_000_000u64, 500_000.0f64), (400_000, 400_000.0)];
+        assert_eq!(
+            best_delivery_rate(candidates.into_iter()),
+            (1_000_000, 500_000)
+        );
+        // Order independent.
+        assert_eq!(
+            best_delivery_rate(candidates.into_iter().rev()),
+            (1_000_000, 500_000)
+        );
+
+        // Sent a little above the estimate (up to 1.25x) clamps to 100%.
+        assert_eq!(
+            best_delivery_rate([(1_000_000u64, 1_200_000.0f64)].into_iter()),
+            (1_000_000, 1_000_000)
+        );
+        assert_eq!(
+            best_delivery_rate([(1_000_000u64, 1_250_000.0f64)].into_iter()),
+            (1_000_000, 1_000_000)
+        );
+        // Sent clearly above the estimate means the estimate is too low (the
+        // link carries more than it was measured to): advertise no
+        // utilization at all rather than a saturated link.
+        assert_eq!(
+            best_delivery_rate([(1_000_000u64, 1_260_000.0f64)].into_iter()),
+            (1_000_000, 0)
+        );
+        assert_eq!(
+            best_delivery_rate([(1_000_000u64, 3_000_000.0f64)].into_iter()),
+            (1_000_000, 0)
+        );
+        assert_eq!(
+            best_delivery_rate([(1_000_000u64, f64::INFINITY)].into_iter()),
+            (1_000_000, 0)
+        );
+
+        // No estimate: neutral zeros, whatever is being sent.
+        assert_eq!(best_delivery_rate(std::iter::empty()), (0, 0));
+        assert_eq!(
+            best_delivery_rate([(0u64, 900_000.0f64), (0, 1.0)].into_iter()),
+            (0, 0)
+        );
+
+        // An idle link with an estimate reports 0 utilization, not a negative
+        // or NaN one.
+        assert_eq!(
+            best_delivery_rate([(2_000_000u64, 0.0f64)].into_iter()),
+            (2_000_000, 0)
+        );
+        assert_eq!(
+            best_delivery_rate([(2_000_000u64, -5.0f64)].into_iter()),
+            (2_000_000, 0)
+        );
+        assert_eq!(
+            best_delivery_rate([(2_000_000u64, f64::NAN)].into_iter()),
+            (2_000_000, 0)
+        );
+    }
+
+    /// (transport, delivery_rate_bps, wire_sent_bps, observed_sent_bps)
+    type Candidate = (TransportKind, u64, f64, f64);
+
+    #[test]
+    fn neighbor_delivery_load_uses_stream_transports_and_wire_sent() {
+        // The numerator is the wire-level sent rate, never the payload
+        // (observed) rate: 500 kB/s of 1 MB/s, not 50 kB/s or 900 kB/s.
+        let tcp: Candidate = (TransportKind::Tcp, 1_000_000, 500_000.0, 50_000.0);
+        assert_eq!(
+            neighbor_delivery_load([tcp].into_iter()),
+            (1_000_000, 500_000)
+        );
+        let tcp: Candidate = (TransportKind::Tcp, 1_000_000, 100_000.0, 900_000.0);
+        assert_eq!(
+            neighbor_delivery_load([tcp].into_iter()),
+            (1_000_000, 100_000)
+        );
+
+        // Only stream transports contribute: a datagram transport's (bogus)
+        // estimate must not win even when it is the largest.
+        let candidates: [Candidate; 2] = [
+            (TransportKind::Udp, 9_000_000, 1_000_000.0, 1_000_000.0),
+            (TransportKind::Tcp, 1_000_000, 500_000.0, 500_000.0),
+        ];
+        assert_eq!(
+            neighbor_delivery_load(candidates.into_iter()),
+            (1_000_000, 500_000)
+        );
+        assert_eq!(
+            neighbor_delivery_load(candidates.into_iter().rev()),
+            (1_000_000, 500_000)
+        );
+
+        // QUIC and TCP compete on their estimates; the winner's own wire rate
+        // is the numerator.
+        let candidates: [Candidate; 2] = [
+            (TransportKind::Tcp, 1_000_000, 900_000.0, 0.0),
+            (TransportKind::Quic, 2_000_000, 400_000.0, 0.0),
+        ];
+        assert_eq!(
+            neighbor_delivery_load(candidates.into_iter()),
+            (2_000_000, 200_000)
+        );
+
+        // A datagram-only neighbor and an empty one carry no capacity data.
+        let udp_only: Candidate = (TransportKind::Udp, 9_000_000, 1_000_000.0, 1_000_000.0);
+        assert_eq!(neighbor_delivery_load([udp_only].into_iter()), (0, 0));
+        assert_eq!(neighbor_delivery_load(std::iter::empty()), (0, 0));
+
+        // An implausible wire/estimate ratio is no utilization.
+        let tcp: Candidate = (TransportKind::Tcp, 1_000_000, 3_000_000.0, 0.0);
+        assert_eq!(neighbor_delivery_load([tcp].into_iter()), (1_000_000, 0));
     }
 }

@@ -63,6 +63,7 @@ mod adaptive_queue;
 mod compression;
 mod config;
 mod connection;
+mod delivery_rate;
 mod duplicate_identity;
 mod endpoint;
 mod error;

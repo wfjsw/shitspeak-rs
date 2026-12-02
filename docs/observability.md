@@ -67,8 +67,20 @@ Per advertised link, labelled like the other `shitspeak_s2s_link_*` series
 | `shitspeak_s2s_link_datagram_queue_delay_us` | | Advertised datagram-lane queueing delay. |
 | `shitspeak_s2s_link_stream_queue_delay_us` | | Advertised stream-lane queueing delay. |
 | `shitspeak_s2s_link_congested` | `level=best_effort\|reliable_low_latency\|reliable` | 1 while the origin has latched congestion for that service level. |
-| `shitspeak_s2s_link_delivery_rate_bps` | | Advertised delivery rate. |
-| `shitspeak_s2s_link_utilization_ppm` | | Advertised link utilization. |
+| `shitspeak_s2s_link_delivery_rate_bps` | | Advertised passive delivery-rate estimate in bytes/sec (windowed max over the best stream transport; 0 = no estimate). |
+| `shitspeak_s2s_link_utilization_ppm` | | Advertised utilization: wire-level sent rate of that transport over the estimate, clamped to 1 000 000 ppm; 0 when that ratio is above 1.25 (the estimate is too low to judge by) and when there is no estimate. It rises at once and falls by `route_congestion_decay_half_life_ms` decay. Receivers apply the capacity cost term only above `route_capacity_knee_pct` (default 70%) and only when the estimate is non-zero. |
+
+### Direct delivery-rate metrics
+
+Local, per direct peer and transport (labels `source`, `peer`, `transport`). The
+estimate is measured passively from acknowledged bytes (TCP on Linux) or sent
+minus lost bytes (QUIC) over intervals where the sender was backlogged; there are
+no probes. KCP, UDP datagrams and non-Linux TCP never produce an estimate.
+
+| Metric | Extra labels | Meaning |
+| --- | --- | --- |
+| `shitspeak_s2s_direct_metric_delivery_rate_bps` | | Windowed-max delivery rate in bytes/sec. Absent while there is no estimate (an idle link never has one). |
+| `shitspeak_s2s_direct_metric_delivery_samples` | `result=valid\|app_limited` | Samples used for the estimate, and samples discarded because the sender was not backlogged at both ends of the interval. |
 
 ### Direct-link Hello and LSDB sync metrics
 

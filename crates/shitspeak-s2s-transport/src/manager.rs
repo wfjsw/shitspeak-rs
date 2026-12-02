@@ -2294,15 +2294,21 @@ impl ConnectionManager {
             .into_iter()
             .filter_map(|transport| peer.datagram_lane_standing_delay(transport))
             .collect();
-        // `delivery_rates_bps` stays empty until the delivery-rate estimator lands.
-        Some(LinkLoadSnapshot {
+        let mut load = LinkLoadSnapshot {
             has_datagram_lane: !lanes.is_empty(),
             datagram_standing_delay: lanes.into_iter().max().unwrap_or_default(),
             datagram_sheds: peer.datagram_lane_shed_count(now),
             stream_standing_delay: peer.stream_standing_delay(),
             has_stream_lane: peer.live_kinds().iter().any(|kind| kind.is_stream()),
             ..LinkLoadSnapshot::default()
-        })
+        };
+        // Passive delivery rate per stream transport (0 = no estimate). UDP has
+        // no delivery counters; KCP never publishes one.
+        let metrics = peer.metrics();
+        for transport in [TransportKind::Tcp, TransportKind::Kcp, TransportKind::Quic] {
+            load.delivery_rates_bps[transport] = metrics.delivery_rate_bps(transport, now);
+        }
+        Some(load)
     }
 
     /// `link_load` of every live peer, sorted by node id.
@@ -6603,6 +6609,35 @@ mod tests {
         assert_eq!(populated.delivery_rate_bps(TransportKind::Quic), 123_456);
         assert_eq!(populated.delivery_rate_bps(TransportKind::Tcp), 0);
         assert_ne!(populated, LinkLoadSnapshot::default());
+    }
+
+    #[tokio::test]
+    async fn link_load_reports_best_delivery_rate_per_transport() {
+        let (transport, _receivers) =
+            ConnectionManager::test_with_live_streams(1, 2, &[TransportKind::Udp]);
+        let peer = transport.inner.get_peer(2).expect("peer");
+        // Two TCP sessions: the best live estimate wins; a session without an
+        // estimate contributes nothing.
+        peer.metrics()
+            .publish_delivery_rate(TransportKind::Tcp, 1, Some(2_000_000), 5, 0);
+        peer.metrics()
+            .publish_delivery_rate(TransportKind::Tcp, 2, Some(3_000_000), 5, 0);
+        peer.metrics()
+            .publish_delivery_rate(TransportKind::Tcp, 3, None, 1, 0);
+        peer.metrics()
+            .publish_delivery_rate(TransportKind::Quic, 9, Some(700_000), 5, 0);
+
+        let load = transport.link_load(2).expect("live peer");
+        assert_eq!(load.delivery_rate_bps(TransportKind::Tcp), 3_000_000);
+        assert_eq!(load.delivery_rate_bps(TransportKind::Quic), 700_000);
+        assert_eq!(load.delivery_rate_bps(TransportKind::Udp), 0);
+        assert_eq!(load.delivery_rate_bps(TransportKind::Kcp), 0);
+
+        // A cleared session stops contributing.
+        peer.metrics()
+            .clear_delivery_rate_session(TransportKind::Tcp, 2);
+        let load = transport.link_load(2).expect("live peer");
+        assert_eq!(load.delivery_rate_bps(TransportKind::Tcp), 2_000_000);
     }
 
     #[test]

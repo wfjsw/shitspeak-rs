@@ -239,6 +239,10 @@ pub(crate) struct TransportMetric {
     data_health_failures: u64,
     estimated_throughput_bps: f64,
     samples: u64,
+    /// Passive windowed-max delivery rate in bytes/sec (0 = no estimate).
+    delivery_rate_bps: u64,
+    delivery_valid_samples: u64,
+    delivery_app_limited_samples: u64,
     last_update_age_ms: Option<u128>,
     kcp_runtime: Option<KcpRuntimeMetric>,
 }
@@ -643,6 +647,9 @@ pub(crate) fn build_topology_snapshot(
                 data_health_failures: metric.data_health_failures(),
                 estimated_throughput_bps: metric.estimated_throughput_bps(),
                 samples: metric.samples(),
+                delivery_rate_bps: metric.delivery_rate_bps(),
+                delivery_valid_samples: metric.delivery_valid_samples(),
+                delivery_app_limited_samples: metric.delivery_app_limited_samples(),
                 last_update_age_ms: metric
                     .last_update()
                     .map(|ts| now.duration_since(ts).as_millis()),
@@ -1151,6 +1158,16 @@ impl<'a> PrometheusWriter<'a> {
         self.header(
             "shitspeak_s2s_direct_metric_compression_ratio",
             "Local direct peer compression ratio.",
+            "gauge",
+        );
+        self.header(
+            "shitspeak_s2s_direct_metric_delivery_rate_bps",
+            "Local direct peer passive windowed-max delivery rate in bytes per second; absent without an estimate.",
+            "gauge",
+        );
+        self.header(
+            "shitspeak_s2s_direct_metric_delivery_samples",
+            "Local direct peer delivery-rate samples by result (valid or app_limited).",
             "gauge",
         );
         self.header(
@@ -2388,6 +2405,25 @@ fn samples_from_snapshot(snapshot: &TopologySnapshot) -> Vec<PrometheusSample> {
                     value,
                 ));
             }
+        }
+        if metric.delivery_rate_bps > 0 {
+            out.push(sample_with_base(
+                "shitspeak_s2s_direct_metric_delivery_rate_bps",
+                &base,
+                metric.delivery_rate_bps as f64,
+            ));
+        }
+        for (result, count) in [
+            ("valid", metric.delivery_valid_samples),
+            ("app_limited", metric.delivery_app_limited_samples),
+        ] {
+            let mut labels = base.clone();
+            labels.push(("result", result));
+            out.push(sample(
+                "shitspeak_s2s_direct_metric_delivery_samples",
+                labels,
+                count as f64,
+            ));
         }
         if let Some(age) = metric.last_update_age_ms {
             out.push(sample_with_base(
@@ -3776,6 +3812,105 @@ mod tests {
     }
 
     #[test]
+    fn prometheus_exports_delivery_rate_direct_metric() {
+        let metric = |transport: &'static str, rate: u64, valid: u64, app_limited: u64| {
+            TransportMetric {
+                peer: 2,
+                transport,
+                rtt_us: 1_500.0,
+                jitter_us: 250.0,
+                recv_bps: 1_000.0,
+                sent_bps: 2_000.0,
+                wire_recv_bps: 1_100.0,
+                wire_sent_bps: 2_100.0,
+                compression_recv_ratio: None,
+                compression_sent_ratio: None,
+                compression_total_ratio: None,
+                packet_loss_ppm: 0,
+                route_loss_ppm: 0,
+                probe_loss_ppm: 0,
+                probe_loss_ewma_ppm: 0,
+                native_loss_ppm: 0,
+                native_loss_ewma_ppm: 0,
+                data_health_ppm: 0,
+                loss_sample_count: 0,
+                probe_packets: 0,
+                lost_probe_packets: 0,
+                unmatched_probe_pongs: 0,
+                native_loss_samples: 0,
+                native_lost_samples: 0,
+                data_health_samples: 0,
+                data_health_failures: 0,
+                estimated_throughput_bps: 0.0,
+                samples: 0,
+                delivery_rate_bps: rate,
+                delivery_valid_samples: valid,
+                delivery_app_limited_samples: app_limited,
+                last_update_age_ms: None,
+                kcp_runtime: None,
+            }
+        };
+        let snapshot = TopologySnapshot {
+            local_node: 1,
+            generated_at_unix_ms: 1,
+            nodes: Vec::new(),
+            links: Vec::new(),
+            routes: Vec::new(),
+            duplicate_nodes: Vec::new(),
+            local_metrics: vec![
+                metric("tcp", 2_000_000, 12, 5),
+                // No estimate yet: the rate gauge must be absent, the counts not.
+                metric("quic", 0, 0, 3),
+            ],
+            outbound_queues: Vec::new(),
+            inbound_queues: Vec::new(),
+            expired_outbound_drops: Vec::new(),
+            transport_health_exclusions: Vec::new(),
+            datagram_path_health: Vec::new(),
+            datagram_lane_congestion: Vec::new(),
+            delivery_path_selections: Vec::new(),
+            voice_transport_bindings: Vec::new(),
+            voice_transport_binding_events: Vec::new(),
+            voice_transport_challengers: Vec::new(),
+            quic_lanes: Vec::new(),
+            quic_datagram_drops: Vec::new(),
+            quic_protocol_events: Vec::new(),
+            quic_protocol_errors: Vec::new(),
+            quic_sessions: Vec::new(),
+            debug_packet_io: Vec::new(),
+        };
+
+        let mut rendered = String::new();
+        PrometheusWriter::new(&mut rendered).render(&snapshot);
+
+        for metric in [
+            "shitspeak_s2s_direct_metric_delivery_rate_bps",
+            "shitspeak_s2s_direct_metric_delivery_samples",
+        ] {
+            assert!(
+                rendered.contains(&format!("# TYPE {metric} gauge
+")),
+                "{metric} header"
+            );
+        }
+        for expected in [
+            "shitspeak_s2s_direct_metric_delivery_rate_bps{source=\"1\",peer=\"2\",transport=\"tcp\"} 2000000",
+            "shitspeak_s2s_direct_metric_delivery_samples{source=\"1\",peer=\"2\",transport=\"tcp\",result=\"valid\"} 12",
+            "shitspeak_s2s_direct_metric_delivery_samples{source=\"1\",peer=\"2\",transport=\"tcp\",result=\"app_limited\"} 5",
+            "shitspeak_s2s_direct_metric_delivery_samples{source=\"1\",peer=\"2\",transport=\"quic\",result=\"valid\"} 0",
+            "shitspeak_s2s_direct_metric_delivery_samples{source=\"1\",peer=\"2\",transport=\"quic\",result=\"app_limited\"} 3",
+        ] {
+            assert!(rendered.contains(expected), "missing {expected}");
+        }
+        assert!(
+            !rendered.contains(
+                "shitspeak_s2s_direct_metric_delivery_rate_bps{source=\"1\",peer=\"2\",transport=\"quic\"}"
+            ),
+            "no estimate => no rate sample"
+        );
+    }
+
+    #[test]
     fn prometheus_exposition_escapes_labels_and_renders_topology_samples() {
         let snapshot = TopologySnapshot {
             local_node: 1,
@@ -3919,6 +4054,9 @@ mod tests {
                 data_health_failures: 3,
                 estimated_throughput_bps: 50_000.0,
                 samples: 9,
+                delivery_rate_bps: 0,
+                delivery_valid_samples: 0,
+                delivery_app_limited_samples: 0,
                 last_update_age_ms: Some(1234),
                 kcp_runtime: None,
             }],

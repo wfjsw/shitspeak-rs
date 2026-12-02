@@ -134,8 +134,48 @@ impl RawNativeCounters {
     }
 }
 
+/// Cumulative bytes the transport reports as delivered to the peer, and, when
+/// the transport can tell, whether its sender still held unsent data (the link,
+/// not the application, was the limit). `None` backlog means "ask the caller".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeliveryCounters {
+    delivered_bytes: u64,
+    backlogged: Option<bool>,
+}
+
+impl DeliveryCounters {
+    pub(crate) fn new(delivered_bytes: u64, backlogged: Option<bool>) -> Self {
+        Self {
+            delivered_bytes,
+            backlogged,
+        }
+    }
+
+    pub(crate) fn delivered_bytes(&self) -> u64 {
+        self.delivered_bytes
+    }
+
+    pub(crate) fn backlogged(&self) -> Option<bool> {
+        self.backlogged
+    }
+}
+
 pub(crate) trait NativeLossSampler: Send + 'static {
     fn sample(&mut self) -> Option<NativeLossSample>;
+
+    /// Whether `sample_delivery` can ever return counters. The stream pump arms
+    /// its delivery-rate timer only for samplers that say so: KCP, UDP and
+    /// non-Linux TCP keep this default (false) and never produce an estimate,
+    /// so they must not pay a wake-up per sample interval.
+    fn supports_delivery(&self) -> bool {
+        false
+    }
+
+    /// Cumulative delivered-byte counters for the passive delivery-rate
+    /// estimator. Only samplers whose `supports_delivery` is true are asked.
+    fn sample_delivery(&mut self) -> Option<DeliveryCounters> {
+        None
+    }
 
     fn sample_rtt(&mut self) -> Option<Duration> {
         None
@@ -178,6 +218,16 @@ pub(crate) fn quic_path_counters(path: &quinn::PathStats) -> RawNativeCounters {
     RawNativeCounters::new(path.sent_packets, path.lost_packets)
 }
 
+/// QUIC delivered bytes: UDP payload bytes sent minus bytes declared lost
+/// (includes QUIC framing). A loss burst can make the difference shrink; it
+/// saturates at zero. The backlog is not known here.
+pub(crate) fn quic_delivery_counters(stats: &quinn::ConnectionStats) -> DeliveryCounters {
+    DeliveryCounters::new(
+        stats.udp_tx.bytes.saturating_sub(stats.path.lost_bytes),
+        None,
+    )
+}
+
 #[derive(Debug)]
 struct QuicNativeLossSampler {
     conn: quinn::Connection,
@@ -197,6 +247,14 @@ impl NativeLossSampler for QuicNativeLossSampler {
     fn sample(&mut self) -> Option<NativeLossSample> {
         let stats = self.conn.stats();
         delta_from_counters(&mut self.previous, quic_path_counters(&stats.path))
+    }
+
+    fn supports_delivery(&self) -> bool {
+        true
+    }
+
+    fn sample_delivery(&mut self) -> Option<DeliveryCounters> {
+        Some(quic_delivery_counters(&self.conn.stats()))
     }
 }
 
@@ -249,7 +307,10 @@ mod tcp_platform {
 
     use tokio::net::TcpStream;
 
-    use super::{NativeLossSample, NativeLossSampler, RawNativeCounters, delta_from_counters};
+    use super::{
+        DeliveryCounters, NativeLossSample, NativeLossSampler, RawNativeCounters,
+        delta_from_counters,
+    };
 
     #[derive(Debug)]
     pub(super) struct TcpNativeLossSampler {
@@ -270,6 +331,14 @@ mod tcp_platform {
         fn sample(&mut self) -> Option<NativeLossSample> {
             let current = linux_tcp_counters(self.fd)?;
             delta_from_counters(&mut self.previous, current)
+        }
+
+        fn supports_delivery(&self) -> bool {
+            true
+        }
+
+        fn sample_delivery(&mut self) -> Option<DeliveryCounters> {
+            tcp_delivery_counters(&linux_tcp_info(self.fd)?)
         }
     }
 
@@ -332,7 +401,7 @@ mod tcp_platform {
         tcpi_snd_wnd: u32,
     }
 
-    fn linux_tcp_counters(fd: RawFd) -> Option<RawNativeCounters> {
+    fn linux_tcp_info(fd: RawFd) -> Option<LinuxTcpInfo> {
         let mut info = LinuxTcpInfo::default();
         let mut len = mem::size_of::<LinuxTcpInfo>() as libc::socklen_t;
         let rc = unsafe {
@@ -347,6 +416,24 @@ mod tcp_platform {
         if rc != 0 {
             return None;
         }
+        Some(info)
+    }
+
+    /// Bytes acked by the peer plus whether the kernel still holds unsent data
+    /// (cwnd, pacing or the peer's window limit the rate, not the application).
+    /// `None` until something has been acked.
+    fn tcp_delivery_counters(info: &LinuxTcpInfo) -> Option<DeliveryCounters> {
+        if info.tcpi_bytes_acked == 0 {
+            return None;
+        }
+        Some(DeliveryCounters::new(
+            info.tcpi_bytes_acked,
+            Some(info.tcpi_notsent_bytes > 0),
+        ))
+    }
+
+    fn linux_tcp_counters(fd: RawFd) -> Option<RawNativeCounters> {
+        let info = linux_tcp_info(fd)?;
         if info.tcpi_segs_out > 0 {
             return Some(RawNativeCounters::new(
                 u64::from(info.tcpi_segs_out),
@@ -360,6 +447,44 @@ mod tcp_platform {
             info.tcpi_bytes_sent,
             info.tcpi_bytes_retrans,
         ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn tcp_delivery_counters_use_bytes_acked_and_notsent() {
+            let mut info = LinuxTcpInfo::default();
+            info.tcpi_bytes_acked = 10_000;
+            info.tcpi_notsent_bytes = 1;
+            assert_eq!(
+                tcp_delivery_counters(&info),
+                Some(DeliveryCounters::new(10_000, Some(true)))
+            );
+
+            info.tcpi_notsent_bytes = 0;
+            assert_eq!(
+                tcp_delivery_counters(&info),
+                Some(DeliveryCounters::new(10_000, Some(false)))
+            );
+
+            info.tcpi_bytes_acked = 0;
+            info.tcpi_notsent_bytes = 7;
+            assert_eq!(tcp_delivery_counters(&info), None);
+        }
+
+        #[tokio::test]
+        async fn linux_tcp_sampler_supports_delivery() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let client = TcpStream::connect(listener.local_addr().expect("local addr"))
+                .await
+                .expect("connect loopback");
+            let sampler = TcpNativeLossSampler::from_stream(&client).expect("tcp sampler");
+            assert!(sampler.supports_delivery());
+        }
     }
 }
 
@@ -495,5 +620,23 @@ mod tests {
         path.sent_packets = 123;
         path.lost_packets = 7;
         assert_eq!(quic_path_counters(&path), RawNativeCounters::new(123, 7));
+    }
+
+    #[test]
+    fn quic_delivery_counters_are_udp_tx_bytes_minus_lost_bytes() {
+        let mut stats = quinn::ConnectionStats::default();
+        stats.udp_tx.bytes = 10_000;
+        stats.path.lost_bytes = 1_500;
+        let counters = quic_delivery_counters(&stats);
+        assert_eq!(counters.delivered_bytes(), 8_500);
+        assert_eq!(
+            counters.backlogged(),
+            None,
+            "QUIC backlog is judged from the stream handoff lane, not the counters"
+        );
+
+        // A loss burst larger than everything sent so far saturates at zero.
+        stats.path.lost_bytes = 20_000;
+        assert_eq!(quic_delivery_counters(&stats).delivered_bytes(), 0);
     }
 }

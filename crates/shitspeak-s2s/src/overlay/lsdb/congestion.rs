@@ -13,7 +13,8 @@
 //!
 //! The advertised delays rise at once and fall by half-life decay; below a
 //! floor they report 0. That smoothing is the hold of the continuous cost
-//! term; the latch holds the discrete term.
+//! term; the latch holds the discrete term. The advertised link utilization
+//! (capacity term) is held the same way, see `advertise_utilization`.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -101,6 +102,10 @@ struct PeerCongestion {
     levels: [LevelLatch; 3],
     datagram_adv_us: f64,
     stream_adv_us: f64,
+    /// Held (decaying) advertised utilization in ppm, and when it was last
+    /// advanced.
+    util_adv_ppm: f64,
+    util_at: Option<Instant>,
     /// (bits, datagram bucket, stream bucket) at the last pass that was
     /// reported as a change.
     reported: (u32, u64, u64),
@@ -170,6 +175,44 @@ impl CongestionTable {
         self.peers
             .get(&peer)
             .map_or((0, 0), PeerCongestion::advertised_delays_us)
+    }
+
+    /// Advertised utilization of `peer` in ppm for the raw reading `raw_ppm`
+    /// taken at `now`. It rises at once and falls by half-life decay
+    /// (`route_congestion_decay_half_life`), like the advertised delays: an
+    /// edge that saturates, loses its flows and reads idle is not restored
+    /// (and refilled) in the same breath. `None` means there is no capacity
+    /// information (no estimate, or the capacity term is off): 0 at once and
+    /// the held value is forgotten.
+    ///
+    /// Unlike the delays, the decay step is not capped: the held value decays
+    /// in real time however rarely the emitter builds a snapshot, and the raw
+    /// reading is always re-applied on top.
+    pub(crate) fn advertise_utilization(
+        &mut self,
+        peer: NodeIdentifier,
+        now: Instant,
+        raw_ppm: Option<u32>,
+        cfg: &OverlayConfig,
+    ) -> u32 {
+        let state = self.peers.entry(peer).or_default();
+        let Some(raw_ppm) = raw_ppm else {
+            state.util_adv_ppm = 0.0;
+            state.util_at = None;
+            return 0;
+        };
+        let dt = state
+            .util_at
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        state.util_at = Some(now);
+        let half_life = cfg.route_congestion_decay_half_life().as_secs_f64();
+        let decay = if half_life > 0.0 {
+            0.5f64.powf(dt.as_secs_f64() / half_life)
+        } else {
+            0.0
+        };
+        state.util_adv_ppm = f64::from(raw_ppm).max(state.util_adv_ppm * decay);
+        state.util_adv_ppm as u32
     }
 
     #[cfg(test)]
@@ -586,6 +629,104 @@ mod tests {
         advertised(&mut table, base, 62_000, datagram(80, 0), &cfg);
         let (d, _) = advertised(&mut table, base, 122_000, idle, &cfg);
         assert!((56_000..=57_000).contains(&d), "capped step: {d}");
+    }
+
+    /// Advertised utilization of peer A after a pass at `t_ms`.
+    fn util(
+        table: &mut CongestionTable,
+        base: Instant,
+        t_ms: u64,
+        raw_ppm: Option<u32>,
+        cfg: &OverlayConfig,
+    ) -> u32 {
+        table.advertise_utilization(A, at(base, t_ms), raw_ppm, cfg)
+    }
+
+    #[test]
+    fn advertised_utilization_rises_at_once_and_decays_by_half_life() {
+        let cfg = cfg();
+        let base = Instant::now();
+        let mut table = CongestionTable::new();
+
+        // The first reading and any rise pass through unchanged.
+        assert_eq!(util(&mut table, base, 0, Some(200_000), &cfg), 200_000);
+        assert_eq!(util(&mut table, base, 1_000, Some(950_000), &cfg), 950_000);
+
+        // The link falls to 20% because flows moved off it. The advertised
+        // value must not follow at once (that is the oscillation): it halves
+        // every 10 s towards the raw reading.
+        let u = util(&mut table, base, 6_000, Some(200_000), &cfg);
+        assert!((671_000..=672_500).contains(&u), "after 5 s: {u}");
+        let u = util(&mut table, base, 11_000, Some(200_000), &cfg);
+        assert!((474_500..=476_000).contains(&u), "after 10 s: {u}");
+        let u = util(&mut table, base, 16_000, Some(200_000), &cfg);
+        assert!((335_000..=336_500).contains(&u), "after 15 s: {u}");
+
+        // Once the decayed value meets the raw reading, the reading rules.
+        util(&mut table, base, 21_000, Some(200_000), &cfg);
+        util(&mut table, base, 26_000, Some(200_000), &cfg);
+        assert_eq!(util(&mut table, base, 31_000, Some(200_000), &cfg), 200_000);
+
+        // A rise is immediate from wherever the value is.
+        assert_eq!(util(&mut table, base, 32_000, Some(700_000), &cfg), 700_000);
+    }
+
+    #[test]
+    fn advertised_utilization_decay_has_no_step_cap_and_uses_the_configured_half_life() {
+        let cfg = cfg();
+        let base = Instant::now();
+        let mut table = CongestionTable::new();
+        assert_eq!(util(&mut table, base, 0, Some(800_000), &cfg), 800_000);
+        // A single pass 20 s later (two half-lives) reads a quarter.
+        let u = util(&mut table, base, 20_000, Some(0), &cfg);
+        assert!((199_000..=200_001).contains(&u), "after 20 s: {u}");
+
+        let slow = OverlayConfig::new(vec![])
+            .with_route_congestion_decay_half_life(Duration::from_secs(20));
+        let mut table = CongestionTable::new();
+        assert_eq!(util(&mut table, base, 0, Some(800_000), &slow), 800_000);
+        let u = util(&mut table, base, 20_000, Some(0), &slow);
+        assert!((399_000..=400_001).contains(&u), "after 20 s at 20 s half-life: {u}");
+    }
+
+    #[test]
+    fn advertised_utilization_is_zero_at_once_without_an_estimate() {
+        let cfg = cfg();
+        let base = Instant::now();
+        let mut table = CongestionTable::new();
+        assert_eq!(util(&mut table, base, 0, Some(950_000), &cfg), 950_000);
+
+        // No capacity information (estimate gone, or capacity off): 0 now,
+        // never a decaying phantom penalty.
+        assert_eq!(util(&mut table, base, 1_000, None, &cfg), 0);
+        // The held value was dropped with it: a later low reading is not
+        // propped up by the old peak.
+        assert_eq!(util(&mut table, base, 2_000, Some(100_000), &cfg), 100_000);
+
+        // Hysteresis works again from the new peak.
+        assert_eq!(util(&mut table, base, 3_000, Some(900_000), &cfg), 900_000);
+        let u = util(&mut table, base, 8_000, Some(100_000), &cfg);
+        assert!((635_000..=637_500).contains(&u), "after 5 s: {u}");
+        assert_eq!(util(&mut table, base, 9_000, None, &cfg), 0);
+    }
+
+    #[test]
+    fn advertised_utilization_is_tracked_per_peer() {
+        let cfg = cfg();
+        let base = Instant::now();
+        let mut table = CongestionTable::new();
+        assert_eq!(util(&mut table, base, 0, Some(950_000), &cfg), 950_000);
+        assert_eq!(
+            table.advertise_utilization(B, at(base, 0), Some(100_000), &cfg),
+            100_000
+        );
+        // A decays on its own history; B, never high, stays at its reading.
+        let a = util(&mut table, base, 10_000, Some(100_000), &cfg);
+        assert!((474_500..=476_000).contains(&a), "A after 10 s: {a}");
+        assert_eq!(
+            table.advertise_utilization(B, at(base, 10_000), Some(100_000), &cfg),
+            100_000
+        );
     }
 
     #[test]

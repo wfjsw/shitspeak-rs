@@ -360,8 +360,14 @@ fn quarantined_snapshot(
         let live: HashSet<NodeIdentifier> = snap.iter().map(|n| n.node_id).collect();
         quarantine.retain_peers(&live, now, cfg);
     }
-    // The congestion table is advanced by `sample_congestion`; only read here.
-    apply_congestion(&mut snap, &emitter.congestion.lock(), cfg);
+    // The congestion latches and delays are advanced by `sample_congestion`
+    // and only read here; the advertised utilization is held (decays) per
+    // snapshot, on the same table.
+    {
+        let mut congestion = emitter.congestion.lock();
+        apply_utilization(&mut snap, &mut congestion, now, cfg);
+        apply_congestion(&mut snap, &congestion, cfg);
+    }
     snap
 }
 
@@ -384,6 +390,26 @@ fn apply_congestion(snap: &mut [NeighborSnapshot], table: &CongestionTable, cfg:
                 .with_stream_queue_delay_us(0)
                 .with_congested_levels(0)
         };
+    }
+}
+
+/// Replace each neighbor's raw utilization with the advertised one: it rises
+/// at once and falls by half-life decay (see
+/// `CongestionTable::advertise_utilization`), so an edge that saturates, sheds
+/// its flows and reads idle is not instantly restored (and refilled). A
+/// neighbor with no delivery-rate estimate, or any neighbor while the capacity
+/// term is off, advertises 0 at once.
+fn apply_utilization(
+    snap: &mut [NeighborSnapshot],
+    table: &mut CongestionTable,
+    now: Instant,
+    cfg: &OverlayConfig,
+) {
+    for n in snap {
+        let raw = (cfg.route_capacity_enabled() && n.load.delivery_rate_bps() > 0)
+            .then(|| n.load.utilization_ppm());
+        let advertised = table.advertise_utilization(n.node_id, now, raw, cfg);
+        n.load = n.load.with_utilization_ppm(advertised);
     }
 }
 
@@ -1063,7 +1089,7 @@ pub fn cost_changed_significantly(
             );
             return true;
         }
-        if previous.utilization_gate_ppm != current.utilization_gate_ppm {
+        if utilization_gate_changed(previous.utilization_gate_ppm, current.utilization_gate_ppm) {
             trace!(
                 peer = %n.node_id,
                 previous = previous.utilization_gate_ppm,
@@ -1075,6 +1101,21 @@ pub fn cost_changed_significantly(
         }
     }
     false
+}
+
+/// A fall of the gated utilization smaller than this (and not under the knee)
+/// is not worth an LSA: the advertised utilization decays one bucket at a
+/// time, and the next refresh carries the value anyway.
+const UTILIZATION_FALL_REEMIT_PPM: u32 = 200_000;
+
+/// Did the published utilization gate move enough to re-emit? Any rise does
+/// (a saturating edge must be advertised promptly); a fall only when it drops
+/// under the knee (gate 0, the cost is restored) or by at least two buckets.
+fn utilization_gate_changed(previous: u32, current: u32) -> bool {
+    if current >= previous {
+        return current != previous;
+    }
+    current == 0 || previous - current >= UTILIZATION_FALL_REEMIT_PPM
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2517,6 +2558,203 @@ mod tests {
             classify_local_change(&emitter, &next_bucket, &cfg),
             LocalChange::Unchanged
         );
+    }
+
+    /// Publish `before`, then classify `after` against it. Returns
+    /// (cost_changed_significantly, classification, gates equal).
+    fn load_change(before: LinkLoad, after: LinkLoad) -> (bool, LocalChange, bool) {
+        let cfg = OverlayConfig::new(vec![]);
+        let emitter = test_emitter();
+        let base = vec![with_load(before)];
+        record_published(&emitter, &base, &cfg);
+        let mut changed = base.clone();
+        changed[0].load = after;
+        (
+            cost_changed_significantly(&emitter, &changed, &cfg),
+            classify_local_change(&emitter, &changed, &cfg),
+            LinkGate::from_snapshot(&base[0], &cfg) == LinkGate::from_snapshot(&changed[0], &cfg),
+        )
+    }
+
+    #[test]
+    fn delivery_rate_change_is_metric() {
+        let rate = |bps: u64| LinkLoad::default().with_delivery_rate_bps(bps);
+
+        // First estimate appears, and the estimate disappears: Metric, never Urgent.
+        let (significant, class, _) = load_change(LinkLoad::default(), rate(5_000_000));
+        assert!(significant);
+        assert_eq!(class, LocalChange::Metric);
+        let (significant, class, _) = load_change(rate(5_000_000), LinkLoad::default());
+        assert!(significant);
+        assert_eq!(class, LocalChange::Metric);
+
+        // A >= 50% move is Metric (default cost_rerun_throughput_pct).
+        let (significant, class, _) = load_change(rate(5_000_000), rate(8_000_000));
+        assert!(significant);
+        assert_eq!(class, LocalChange::Metric);
+
+        // A few percent of estimator movement must not emit an LSA.
+        for after in [5_100_000, 5_250_000, 4_800_000] {
+            let (significant, class, _) = load_change(rate(5_000_000), rate(after));
+            assert!(!significant, "{after}");
+            assert_eq!(class, LocalChange::Unchanged, "{after}");
+        }
+    }
+
+    #[test]
+    fn utilization_gate_ignores_movement_below_knee() {
+        let load = |ppm: u32| {
+            LinkLoad::default()
+                .with_delivery_rate_bps(5_000_000)
+                .with_utilization_ppm(ppm)
+        };
+        // Anywhere at or below the 70% knee: identical gate, nothing emitted.
+        for (before, after) in [
+            (0, 100),
+            (100_000, 650_000),
+            (650_000, 700_000),
+            (699_999, 1),
+        ] {
+            let (significant, class, same_gate) = load_change(load(before), load(after));
+            assert!(same_gate, "{before} -> {after}");
+            assert!(!significant, "{before} -> {after}");
+            assert_eq!(class, LocalChange::Unchanged, "{before} -> {after}");
+        }
+        // Above the knee, movement inside one 10% bucket (and a 100 ppm
+        // wiggle) is also silent: no LSA storm from a noisy utilization.
+        for (before, after) in [
+            (710_000, 790_000),
+            (750_000, 750_100),
+            (750_100, 750_000),
+            (810_000, 890_000),
+        ] {
+            let (significant, class, same_gate) = load_change(load(before), load(after));
+            assert!(same_gate, "{before} -> {after}");
+            assert!(!significant, "{before} -> {after}");
+            assert_eq!(class, LocalChange::Unchanged, "{before} -> {after}");
+        }
+    }
+
+    #[test]
+    fn utilization_crossing_knee_is_metric() {
+        let load = |ppm: u32| {
+            LinkLoad::default()
+                .with_delivery_rate_bps(5_000_000)
+                .with_utilization_ppm(ppm)
+        };
+        // Rising through the knee, falling back under it, and moving to the next
+        // 10% bucket above it: Metric (5 s hold applies), never Urgent.
+        for (before, after) in [
+            (690_000, 710_000),
+            (710_000, 690_000),
+            (800_000, 900_000),
+            (950_000, 800_000),
+            (500_000, 1_000_000),
+        ] {
+            let (significant, class, same_gate) = load_change(load(before), load(after));
+            assert!(!same_gate, "{before} -> {after}");
+            assert!(significant, "{before} -> {after}");
+            assert_eq!(class, LocalChange::Metric, "{before} -> {after}");
+        }
+
+        // The knee follows the configured value.
+        let cfg = OverlayConfig::new(vec![]).with_route_capacity_knee_pct(50);
+        let emitter = test_emitter();
+        let base = vec![with_load(load(450_000))];
+        record_published(&emitter, &base, &cfg);
+        let mut changed = base.clone();
+        changed[0].load = load(550_000);
+        assert!(cost_changed_significantly(&emitter, &changed, &cfg));
+        assert_eq!(
+            classify_local_change(&emitter, &changed, &cfg),
+            LocalChange::Metric
+        );
+    }
+
+    #[test]
+    fn utilization_fall_inside_one_bucket_above_knee_is_silent() {
+        let load = |ppm: u32| {
+            LinkLoad::default()
+                .with_delivery_rate_bps(5_000_000)
+                .with_utilization_ppm(ppm)
+        };
+        // A decaying advertised utilization crosses one 10% bucket at a time:
+        // that is not worth an LSA (and the next refresh carries the value).
+        for (before, after) in [
+            (1_000_000, 900_000),
+            (950_000, 810_000),
+            (900_000, 800_000),
+            (810_000, 710_000),
+        ] {
+            let (significant, class, same_gate) = load_change(load(before), load(after));
+            assert!(
+                !same_gate,
+                "{before} -> {after}: the gate bucket itself moved"
+            );
+            assert!(!significant, "{before} -> {after}");
+            assert_eq!(class, LocalChange::Unchanged, "{before} -> {after}");
+        }
+        // Two buckets down, falling under the knee (cost restored), and any
+        // rise stay Metric.
+        for (before, after) in [
+            (1_000_000, 800_000),
+            (900_000, 700_000),
+            (800_000, 690_000),
+            (710_000, 0),
+            (700_000, 800_000),
+            (800_000, 900_000),
+        ] {
+            let (significant, class, _) = load_change(load(before), load(after));
+            assert!(significant, "{before} -> {after}");
+            assert_eq!(class, LocalChange::Metric, "{before} -> {after}");
+        }
+    }
+
+    #[test]
+    fn apply_utilization_holds_a_fall_and_drops_to_zero_without_capacity_information() {
+        let cfg = OverlayConfig::new(vec![]);
+        let base = Instant::now();
+        let at = |secs: u64| base + Duration::from_secs(secs);
+        let node = |rate_bps: u64, ppm: u32| {
+            with_load(
+                LinkLoad::default()
+                    .with_delivery_rate_bps(rate_bps)
+                    .with_utilization_ppm(ppm),
+            )
+        };
+        let mut table = CongestionTable::new();
+
+        let mut snap = vec![node(5_000_000, 950_000)];
+        apply_utilization(&mut snap, &mut table, at(0), &cfg);
+        assert_eq!(snap[0].load.utilization_ppm(), 950_000);
+
+        // Raw utilization falls to 20%; the advertised one decays (5 s of a
+        // 10 s half-life: 950k x 2^-0.5). The estimate itself is left alone.
+        let mut snap = vec![node(5_000_000, 200_000)];
+        apply_utilization(&mut snap, &mut table, at(5), &cfg);
+        let held = snap[0].load.utilization_ppm();
+        assert!((671_000..=672_500).contains(&held), "{held}");
+        assert_eq!(snap[0].load.delivery_rate_bps(), 5_000_000);
+
+        // The estimate disappears: 0 at once, not a decaying penalty.
+        let mut snap = vec![node(0, 200_000)];
+        apply_utilization(&mut snap, &mut table, at(6), &cfg);
+        assert_eq!(snap[0].load.utilization_ppm(), 0);
+        let mut snap = vec![node(0, 0)];
+        apply_utilization(&mut snap, &mut table, at(7), &cfg);
+        assert_eq!(snap[0].load.utilization_ppm(), 0);
+
+        // Capacity off: nothing to hold, and nothing is advertised.
+        let off = OverlayConfig::new(vec![]).with_route_capacity_enabled(false);
+        let mut table = CongestionTable::new();
+        let mut snap = vec![node(5_000_000, 950_000)];
+        apply_utilization(&mut snap, &mut table, at(0), &off);
+        assert_eq!(snap[0].load.utilization_ppm(), 0);
+        assert_eq!(snap[0].load.delivery_rate_bps(), 5_000_000);
+        // Turning it back on does not resurrect a held value.
+        let mut snap = vec![node(5_000_000, 100_000)];
+        apply_utilization(&mut snap, &mut table, at(1), &cfg);
+        assert_eq!(snap[0].load.utilization_ppm(), 100_000);
     }
 
     #[test]

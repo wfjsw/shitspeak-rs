@@ -32,6 +32,7 @@ use crate::types::NodeIdentifier;
 
 use super::config::TransportConfig;
 use super::connection::{PeerState, StreamKey, retry_cap_for_last_seen_age};
+use super::delivery_rate::DeliveryRateConfig;
 use super::duplicate_identity::{
     DuplicateIdentityEvidence, SELF_LOOP_ACCEPT_GRACE, SELF_LOOP_EXPORTER_LABEL,
     SELF_LOOP_EXPORTER_LEN, SelfLoopExporter,
@@ -305,7 +306,8 @@ pub(crate) fn install_stream_session<S>(
         inner.cfg().max_pending_pings(),
     )
     .with_dial_started_at(dial_started_at)
-    .with_keepalive_policy(KeepalivePolicy::from_config(inner.cfg(), transport));
+    .with_keepalive_policy(KeepalivePolicy::from_config(inner.cfg(), transport))
+    .with_delivery_rate(DeliveryRateConfig::from_config(inner.cfg()));
     let active = spawn_stream_pump(
         stream,
         cfg,
