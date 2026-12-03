@@ -410,6 +410,36 @@ fn fast_quiet_replication_s2s_config(
     config
 }
 
+/// Sends a voice frame from `speaker` every 100 ms until `listener` hears one
+/// or `CLIENT_DEADLINE` passes.
+///
+/// Targeted delivery picks remote nodes from the sender's recipient index,
+/// which the runtime refreshes on a debounce (100 ms) after a client's
+/// placement changes. A frame sent just after the placement replicated can
+/// therefore find no remote recipient and is dropped on purpose; that is the
+/// index catching up, not the routing under test. Resending separates the two:
+/// the frame must eventually reach the listener once the index is current.
+async fn send_voice_until_heard(
+    speaker: &TestClient,
+    listener: &TestClient,
+) -> Option<crate::voice::codec::Audio> {
+    const RESEND_INTERVAL: Duration = Duration::from_millis(100);
+    let deadline = Instant::now() + CLIENT_DEADLINE;
+    let mut frame_number = 2;
+    loop {
+        speaker
+            .send_voice_tcp(0, frame_number, Bytes::from_static(SAMPLE_OPUS))
+            .await;
+        frame_number += 1;
+        if let Some(audio) = listener.recv_voice_tcp(RESEND_INTERVAL).await {
+            return Some(audio);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+    }
+}
+
 async fn wait_for_s2s_pair(a: &TestServer, b: &TestServer) {
     let ready = wait_until(S2S_DEADLINE, || {
         let a_mgr = a.server.s2s_manager();
@@ -2820,12 +2850,7 @@ async fn s2s_targeted_normal_voice_routes_to_linked_channel() {
     );
 
     bob.drain_now().await;
-    alice
-        .send_voice_tcp(0, 2, Bytes::from_static(SAMPLE_OPUS))
-        .await;
-
-    let audio = bob
-        .recv_voice_tcp(CLIENT_DEADLINE)
+    let audio = send_voice_until_heard(&alice, &bob)
         .await
         .expect("Bob should receive normal voice through the linked channel");
     assert_eq!(opus_frame(&audio.audio_payload), SAMPLE_OPUS);
@@ -6068,11 +6093,7 @@ async fn s2s_linked_normal_voice_under_shared_sub_acl() {
     );
 
     bob.drain_now().await;
-    alice
-        .send_voice_tcp(0, 2, Bytes::from_static(SAMPLE_OPUS))
-        .await;
-
-    let audio = bob.recv_voice_tcp(CLIENT_DEADLINE).await;
+    let audio = send_voice_until_heard(&alice, &bob).await;
     assert!(
         audio.is_some(),
         "member of the linked channel on a remote node must hear normal speech"
