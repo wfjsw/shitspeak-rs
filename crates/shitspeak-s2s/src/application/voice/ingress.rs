@@ -4272,17 +4272,27 @@ mod tests {
     #[derive(Default)]
     struct FecProbeSink {
         frames: Mutex<Vec<(u64, Bytes)>>,
+        delivered_at: Mutex<HashMap<u64, std::time::Instant>>,
     }
 
     impl FecProbeSink {
         fn snapshot(&self) -> Vec<(u64, Bytes)> {
             self.frames.lock().unwrap().clone()
         }
+
+        /// When the sink received `seq`, if it has.
+        fn delivered_at(&self, seq: u64) -> Option<std::time::Instant> {
+            self.delivered_at.lock().unwrap().get(&seq).copied()
+        }
     }
 
     #[async_trait::async_trait]
     impl AudioSink for FecProbeSink {
         async fn deliver(&self, _from: NodeIdentifier, frame: VoiceFrame, _is_repair: bool) {
+            self.delivered_at
+                .lock()
+                .unwrap()
+                .insert(frame.s2s_seq, std::time::Instant::now());
             self.frames
                 .lock()
                 .unwrap()
@@ -5291,20 +5301,30 @@ mod tests {
         // frame 2 is delivered.
         const PACKET: &[u8] = &[0, 0x2a, 1, 0x19];
         let members: [&[u8]; 3] = [PACKET; 3];
+        // All three are queued before the dispatcher runs, so the parity is
+        // handled right behind frame 2 however slowly the host schedules it:
+        // a pause between them would let frame 3 fall due legitimately.
         inject_voice_inbound(&svc, 11, fec_data_frame(1, PACKET));
         inject_voice_inbound(&svc, 11, fec_data_frame(2, PACKET));
-        wait_for_fec_sink(&sink, 2).await;
         inject_voice_inbound(
             &svc,
             12,
             fec_parity_frame(0xABC, 42, vec![1, 2, 3], &fec_rs_parity(&members, 0), 0, 0),
         );
+        wait_for_fec_sink(&sink, 2).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            sink.snapshot().len(),
-            2,
-            "frame 3 emitted from parity early"
-        );
+        // The delivery times are the record: the waits above are wall time
+        // and stretch on a starved host, the delivery order does not. A frame
+        // 3 recovered from the parity before it is due comes out in the same
+        // dispatch step as frame 2, not a 108 ms interval later.
+        let frame_two_at = sink.delivered_at(2).expect("frame 2 delivered");
+        if let Some(frame_three_at) = sink.delivered_at(3) {
+            assert!(
+                frame_three_at.saturating_duration_since(frame_two_at)
+                    >= Duration::from_millis(100),
+                "frame 3 emitted from parity early"
+            );
+        }
 
         // Frame 3 is lost after all: frame 4 proves it and parity fills it.
         inject_voice_inbound(&svc, 11, fec_data_frame(4, PACKET));
