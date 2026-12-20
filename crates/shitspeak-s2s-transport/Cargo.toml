@@ -31,6 +31,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 shitspeak-core = { workspace = true }
 shitspeak-proto = { workspace = true }
+snow = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 tempfile = { workspace = true, optional = true }

@@ -664,7 +664,7 @@ async fn two_node_udp_packet_encryption_roundtrip() {
     wait_for_link(&mgr_b, 111, TransportKind::Tcp).await;
 
     // A learns where to send encrypted UDP packets. B installs the reverse
-    // route when it receives a valid signed key offer from A.
+    // route when A's first encrypted packet confirms B's Noise candidate.
     mgr_a
         .add_address(222, PeerAddress::new(loopback(port_b), TransportKind::Udp))
         .await;

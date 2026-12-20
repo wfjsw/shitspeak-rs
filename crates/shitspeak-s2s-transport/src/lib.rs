@@ -80,6 +80,7 @@ mod service_level;
 mod session_metrics;
 mod stream_io;
 mod tls;
+mod udp_binding;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
@@ -141,6 +142,6 @@ pub use service_level::{
 pub use session_metrics::{
     DialAttemptPeerRow, DialResultRow, HandshakeDirection, HandshakeElapsedRow,
     HandshakeFailureReason, HandshakeFailureRow, KeepaliveResult, KeepaliveRow, MtuProbeResult,
-    MtuProbeRow, SessionMetricsSnapshot, TransportCountRow, UdpKexEvent, UdpKexRow,
-    session_metrics_snapshot,
+    MtuProbeRow, SessionMetricsSnapshot, TransportCountRow, UdpBindingResult, UdpBindingRow,
+    UdpKexEvent, UdpKexRow, session_metrics_snapshot,
 };

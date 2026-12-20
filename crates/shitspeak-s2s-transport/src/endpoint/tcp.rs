@@ -16,6 +16,7 @@ use super::super::manager::ManagerInner;
 use super::super::native_stats;
 use super::super::service_level::TransportKind;
 use super::super::session_metrics::HandshakeFailureReason;
+use super::super::udp_binding::tls_udp_binding;
 use super::{
     Endpoint, bind_tcp_listener, classify_dialed_self_loop, inbound_identity_conflict,
     install_stream_session, ipv6_only_for_address, record_inbound_handshake_failure,
@@ -92,6 +93,10 @@ impl Endpoint for TcpEndpoint {
                 ),
             ));
         }
+        let udp_binding = {
+            let (_, conn) = tls.get_ref();
+            tls_udp_binding(&**conn, peer_node, TransportKind::Tcp)
+        };
         install_stream_session(
             &inner,
             peer_node,
@@ -101,6 +106,7 @@ impl Endpoint for TcpEndpoint {
             Some(dial_started_at),
             tls,
             native_sampler,
+            udp_binding,
         );
         Ok(())
     }
@@ -129,6 +135,10 @@ impl Endpoint for TcpEndpoint {
                 classify_dialed_self_loop(&inner, TransportKind::Tcp, addr, exporter).await,
             );
         }
+        let udp_binding = {
+            let (_, conn) = tls.get_ref();
+            tls_udp_binding(&**conn, peer_node, TransportKind::Tcp)
+        };
         install_stream_session(
             &inner,
             peer_node,
@@ -138,6 +148,7 @@ impl Endpoint for TcpEndpoint {
             Some(dial_started_at),
             tls,
             native_sampler,
+            udp_binding,
         );
         Ok(peer_node)
     }
@@ -211,6 +222,10 @@ async fn handle_inbound(
     inner
         .get_or_create_peer(peer_node)
         .note_observed_remote_addr(TransportKind::Tcp, peer_addr);
+    let udp_binding = {
+        let (_, conn) = tls.get_ref();
+        tls_udp_binding(&**conn, peer_node, TransportKind::Tcp)
+    };
     install_stream_session(
         &inner,
         peer_node,
@@ -220,6 +235,7 @@ async fn handle_inbound(
         None,
         tls,
         native_sampler,
+        udp_binding,
     );
     Ok(())
 }

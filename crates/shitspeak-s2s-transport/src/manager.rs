@@ -1105,7 +1105,7 @@ impl ConnectionManager {
         )?);
         let (server_tls, client_tls) = build_tls_configs(&identity)?;
 
-        let endpoints = build_endpoints(&cfg, identity.clone(), server_tls, client_tls)?;
+        let endpoints = build_endpoints(&cfg, server_tls, client_tls)?;
         if !endpoints.any_configured() {
             return Err(ConfigError::NoListener.into());
         }
@@ -5104,7 +5104,6 @@ fn record_queue_watermark(
 /// stored inside `ManagerInner` for dial dispatch.
 fn build_endpoints(
     cfg: &TransportConfig,
-    identity: Arc<NodeIdentity>,
     server_tls: Arc<rustls::ServerConfig>,
     client_tls: Arc<rustls::ClientConfig>,
 ) -> Result<EndpointRegistry, TransportError> {
@@ -5163,7 +5162,6 @@ fn build_endpoints(
     };
     let udp = (!cfg.udp_listen_addrs().is_empty() || has_seed(TransportKind::Udp)).then(|| {
         Arc::new(UdpEndpoint::new(
-            identity,
             cfg.udp_listen_addrs().iter().copied(),
             mux,
         ))

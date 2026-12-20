@@ -94,53 +94,53 @@ impl MtuProbeResult {
     }
 }
 
-/// Outcomes of the UDP symmetric key exchange, counted per node. They let an
-/// operator tell "the peer's Offer never arrived" (`offer_received` flat on
-/// the receiver while `offer_sent` climbs on the sender) from "it arrived and
-/// was rejected" (`offer_*_failed`, `offer_identity_conflict`,
+/// Outcomes of the UDP Noise NNpsk0 handshake, counted per node. They tell
+/// "the peer's init never arrived" (`init_received` flat here while
+/// `init_sent` climbs on the peer) from "it arrived and was rejected"
+/// (`init_no_binding`, `init_decrypt_failed`, `init_replayed`,
 /// `kex_rate_limited`) without a packet capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpKexEvent {
-    OfferSent,
-    OfferReceived,
-    OfferSessionExists,
-    OfferDecodeFailed,
-    OfferVerifyFailed,
-    OfferSignatureFailed,
-    OfferIdentityConflict,
-    OfferAccepted,
-    OfferDeferred,
-    ReadySent,
-    ReadyReceived,
-    ReadyBuffered,
-    ReadyStale,
-    ReadyRestart,
-    ReadyAccepted,
+    InitSent,
+    InitReceived,
+    InitNoBinding,
+    InitReplayed,
+    InitDecryptFailed,
+    InitYielded,
+    InitIgnored,
+    RespSent,
+    RespResent,
+    RespReceived,
+    RespDecryptFailed,
+    RespUnexpected,
     KexRateLimited,
+    LegacyKindDropped,
     ExchangePromoted,
     ExchangeExhausted,
+    CandidateConfirmed,
+    CandidateExpired,
 }
 
 impl UdpKexEvent {
     const ALL: [UdpKexEvent; 18] = [
-        Self::OfferSent,
-        Self::OfferReceived,
-        Self::OfferSessionExists,
-        Self::OfferDecodeFailed,
-        Self::OfferVerifyFailed,
-        Self::OfferSignatureFailed,
-        Self::OfferIdentityConflict,
-        Self::OfferAccepted,
-        Self::OfferDeferred,
-        Self::ReadySent,
-        Self::ReadyReceived,
-        Self::ReadyBuffered,
-        Self::ReadyStale,
-        Self::ReadyRestart,
-        Self::ReadyAccepted,
+        Self::InitSent,
+        Self::InitReceived,
+        Self::InitNoBinding,
+        Self::InitReplayed,
+        Self::InitDecryptFailed,
+        Self::InitYielded,
+        Self::InitIgnored,
+        Self::RespSent,
+        Self::RespResent,
+        Self::RespReceived,
+        Self::RespDecryptFailed,
+        Self::RespUnexpected,
         Self::KexRateLimited,
+        Self::LegacyKindDropped,
         Self::ExchangePromoted,
         Self::ExchangeExhausted,
+        Self::CandidateConfirmed,
+        Self::CandidateExpired,
     ];
 
     fn index(self) -> usize {
@@ -149,24 +149,51 @@ impl UdpKexEvent {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::OfferSent => "offer_sent",
-            Self::OfferReceived => "offer_received",
-            Self::OfferSessionExists => "offer_session_exists",
-            Self::OfferDecodeFailed => "offer_decode_failed",
-            Self::OfferVerifyFailed => "offer_verify_failed",
-            Self::OfferSignatureFailed => "offer_signature_failed",
-            Self::OfferIdentityConflict => "offer_identity_conflict",
-            Self::OfferAccepted => "offer_accepted",
-            Self::OfferDeferred => "offer_deferred",
-            Self::ReadySent => "ready_sent",
-            Self::ReadyReceived => "ready_received",
-            Self::ReadyBuffered => "ready_buffered",
-            Self::ReadyStale => "ready_stale",
-            Self::ReadyRestart => "ready_restart",
-            Self::ReadyAccepted => "ready_accepted",
+            Self::InitSent => "init_sent",
+            Self::InitReceived => "init_received",
+            Self::InitNoBinding => "init_no_binding",
+            Self::InitReplayed => "init_replayed",
+            Self::InitDecryptFailed => "init_decrypt_failed",
+            Self::InitYielded => "init_yielded",
+            Self::InitIgnored => "init_ignored",
+            Self::RespSent => "resp_sent",
+            Self::RespResent => "resp_resent",
+            Self::RespReceived => "resp_received",
+            Self::RespDecryptFailed => "resp_decrypt_failed",
+            Self::RespUnexpected => "resp_unexpected",
             Self::KexRateLimited => "kex_rate_limited",
+            Self::LegacyKindDropped => "legacy_kind_dropped",
             Self::ExchangePromoted => "exchange_promoted",
             Self::ExchangeExhausted => "exchange_exhausted",
+            Self::CandidateConfirmed => "candidate_confirmed",
+            Self::CandidateExpired => "candidate_expired",
+        }
+    }
+}
+
+/// Whether an established stream can key the UDP Noise handshake: `Pq` when
+/// TCP/KCP TLS negotiated an ML-KEM hybrid group (a binding was exported),
+/// `Classical` when it did not, `Unverifiable` for QUIC (quinn does not
+/// expose the negotiated group) or when a PQ session's exporter failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpBindingResult {
+    Pq,
+    Classical,
+    Unverifiable,
+}
+
+impl UdpBindingResult {
+    const ALL: [UdpBindingResult; 3] = [Self::Pq, Self::Classical, Self::Unverifiable];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pq => "pq",
+            Self::Classical => "classical",
+            Self::Unverifiable => "unverifiable",
         }
     }
 }
@@ -363,6 +390,7 @@ struct SessionMetricsState {
     keepalive: [[Counter; 3]; TRANSPORTS],
     mtu_probes: [Counter; 4],
     udp_kex: [Counter; UdpKexEvent::ALL.len()],
+    udp_binding: [Counter; UdpBindingResult::ALL.len()],
     redundant_closed: [Counter; TRANSPORTS],
     dial_attempts: [Counter; TRANSPORTS],
     dial_results: [[Counter; 2]; TRANSPORTS],
@@ -379,6 +407,7 @@ impl SessionMetricsState {
             keepalive: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             mtu_probes: std::array::from_fn(|_| AtomicU64::new(0)),
             udp_kex: std::array::from_fn(|_| AtomicU64::new(0)),
+            udp_binding: std::array::from_fn(|_| AtomicU64::new(0)),
             redundant_closed: std::array::from_fn(|_| AtomicU64::new(0)),
             dial_attempts: std::array::from_fn(|_| AtomicU64::new(0)),
             dial_results: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
@@ -403,6 +432,10 @@ pub(crate) fn record_keepalive(transport: TransportKind, result: KeepaliveResult
 
 pub(crate) fn record_udp_kex(event: UdpKexEvent) {
     STATE.udp_kex[event.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_udp_binding(result: UdpBindingResult) {
+    STATE.udp_binding[result.index()].fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn record_mtu_probe(result: MtuProbeResult) {
@@ -481,6 +514,21 @@ pub struct UdpKexRow {
 impl UdpKexRow {
     pub fn event(&self) -> &'static str {
         self.event
+    }
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpBindingRow {
+    result: &'static str,
+    count: u64,
+}
+
+impl UdpBindingRow {
+    pub fn result(&self) -> &'static str {
+        self.result
     }
     pub fn count(&self) -> u64 {
         self.count
@@ -598,6 +646,7 @@ pub struct SessionMetricsSnapshot {
     keepalive: Vec<KeepaliveRow>,
     mtu_probes: Vec<MtuProbeRow>,
     udp_kex: Vec<UdpKexRow>,
+    udp_binding: Vec<UdpBindingRow>,
     redundant_sessions_closed: Vec<TransportCountRow>,
     dial_attempts: Vec<TransportCountRow>,
     dial_attempts_by_peer: Vec<DialAttemptPeerRow>,
@@ -615,6 +664,9 @@ impl SessionMetricsSnapshot {
     }
     pub fn udp_kex(&self) -> &[UdpKexRow] {
         &self.udp_kex
+    }
+    pub fn udp_binding(&self) -> &[UdpBindingRow] {
+        &self.udp_binding
     }
     pub fn redundant_sessions_closed(&self) -> &[TransportCountRow] {
         &self.redundant_sessions_closed
@@ -667,6 +719,13 @@ impl SessionMetricsSnapshot {
         self.udp_kex
             .iter()
             .find(|row| row.event == event.name())
+            .map_or(0, |row| row.count)
+    }
+
+    pub fn udp_binding_count(&self, result: UdpBindingResult) -> u64 {
+        self.udp_binding
+            .iter()
+            .find(|row| row.result == result.name())
             .map_or(0, |row| row.count)
     }
 
@@ -759,6 +818,12 @@ pub fn session_metrics_snapshot() -> SessionMetricsSnapshot {
         snap.udp_kex.push(UdpKexRow {
             event: event.name(),
             count: state.udp_kex[event.index()].load(Ordering::Relaxed),
+        });
+    }
+    for result in UdpBindingResult::ALL {
+        snap.udp_binding.push(UdpBindingRow {
+            result: result.name(),
+            count: state.udp_binding[result.index()].load(Ordering::Relaxed),
         });
     }
     snap.dial_attempts_by_peer = state.dial_peers.rows();
@@ -884,6 +949,8 @@ mod tests {
     fn snapshot_reflects_recorded_events() {
         let before = session_metrics_snapshot();
         record_keepalive(TransportKind::Kcp, KeepaliveResult::SuppressedActive);
+        record_udp_kex(UdpKexEvent::InitNoBinding);
+        record_udp_binding(UdpBindingResult::Classical);
         record_handshake_failure(
             TransportKind::Kcp,
             HandshakeDirection::Inbound,
@@ -907,5 +974,30 @@ mod tests {
                 HandshakeFailureReason::CapReached
             )
         );
+        assert!(
+            after.udp_kex_count(UdpKexEvent::InitNoBinding)
+                > before.udp_kex_count(UdpKexEvent::InitNoBinding)
+        );
+        assert!(
+            after.udp_binding_count(UdpBindingResult::Classical)
+                > before.udp_binding_count(UdpBindingResult::Classical)
+        );
+    }
+
+    #[test]
+    fn udp_event_and_binding_names_are_unique_and_indexed() {
+        let mut names = std::collections::HashSet::new();
+        for (i, event) in UdpKexEvent::ALL.iter().enumerate() {
+            assert_eq!(event.index(), i);
+            assert!(names.insert(event.name()), "duplicate {}", event.name());
+        }
+        let mut names = std::collections::HashSet::new();
+        for (i, result) in UdpBindingResult::ALL.iter().enumerate() {
+            assert_eq!(result.index(), i);
+            assert!(names.insert(result.name()));
+        }
+        let snapshot = session_metrics_snapshot();
+        assert_eq!(snapshot.udp_kex().len(), UdpKexEvent::ALL.len());
+        assert_eq!(snapshot.udp_binding().len(), UdpBindingResult::ALL.len());
     }
 }

@@ -137,16 +137,26 @@ or `other` for dial attempts that overflowed the per-peer tracking cap.
   keepalive pings sent or suppressed.
 - `shitspeak_s2s_transport_mtu_probe_total{result=sent|lost|confirmed|stopped}`:
   UDP path-MTU probe outcomes.
-- `shitspeak_s2s_transport_udp_kex_total{event}`: UDP key-exchange events on
-  this node. `offer_sent` / `ready_sent` count what went out; `offer_received`
-  counts Offer datagrams that arrived. Rejections: `offer_decode_failed`,
-  `offer_verify_failed`, `offer_signature_failed`, `offer_identity_conflict`,
-  `kex_rate_limited`. Progress: `offer_accepted`, `offer_deferred`,
-  `ready_received`, `ready_buffered`, `ready_stale`, `ready_restart`,
-  `ready_accepted`, `exchange_promoted`, `exchange_exhausted`,
-  `offer_session_exists`. A peer whose `offer_sent` climbs while the other
-  side's `offer_received` stays flat (and its `ready_received` rises) is losing
-  the Offer datagram on the path.
+- `shitspeak_s2s_transport_udp_kex_total{event}`: UDP Noise NNpsk0 handshake
+  events on this node. Initiator: `init_sent`, `resp_received`,
+  `resp_decrypt_failed`, `resp_unexpected`. Responder: `init_received`,
+  `init_no_binding` (no live post-quantum stream to the sender carries the
+  init's binding id), `init_replayed`, `init_decrypt_failed`, `init_yielded`
+  (this node, the higher id, gave up its own init), `init_ignored` (this
+  node, the lower id, kept its own init), `resp_sent`, `resp_resent`,
+  `candidate_confirmed`, `candidate_expired`. Both roles: `kex_rate_limited`,
+  `legacy_kind_dropped` (an old-protocol KeyOffer/KeyReady arrived; expected
+  only while versions are mixed), `exchange_promoted`, `exchange_exhausted`.
+  A peer whose `init_sent` climbs while this side's `init_received` stays flat
+  is losing the init on the path; a rising `init_no_binding` means the two
+  nodes share no live post-quantum TCP/KCP stream.
+- `shitspeak_s2s_transport_udp_binding_total{result=pq|classical|unverifiable}`:
+  established streams by whether they can key the UDP handshake. `pq`: the
+  TCP/KCP TLS session negotiated an ML-KEM hybrid group and exported a
+  binding; `classical`: TCP/KCP without ML-KEM (no binding); `unverifiable`:
+  QUIC, whose negotiated group quinn does not expose, or a PQ TCP/KCP session
+  whose keying-material export failed (no binding either way). Raw UDP to
+  a peer needs at least one live `pq` stream.
 - `shitspeak_s2s_transport_redundant_sessions_closed_total{transport}`: duplicate
   sessions closed.
 - `shitspeak_s2s_transport_dial_attempts_total{transport}`: outbound dial attempts.
@@ -269,7 +279,7 @@ series can have gaps; it never reports a partial sum.
 | `client_deferred_commit_queue` | commits enqueued but not finished | | Includes the commit in flight. |
 | `loki_logger_queue`, `loki_logger_pending`, `loki_logger_retry_cache` | log entries queued, being batched, cached for retry | | Grows when Loki is slow or unreachable. |
 | `transport_udp_fragment_cache` | in-flight UDP reassemblies, all sockets and sessions | upper bound: declared frame sizes | |
-| `transport_udp_key_exchanges` | pending UDP key exchanges | | |
+| `transport_udp_key_exchanges` | pending UDP Noise handshakes (in-flight inits and unconfirmed responder candidates) | | |
 | `transport_kcp_sessions` | live sessions in the KCP listeners (capped at 512, 32 per IP) | | Includes sessions still in the TLS handshake. |
 
 ## Remote Write

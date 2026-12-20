@@ -1993,7 +1993,11 @@ impl<'a> PrometheusWriter<'a> {
             ),
             (
                 "shitspeak_s2s_transport_udp_kex_total",
-                "S2S UDP key-exchange events by event (offer/ready sent, received, rejected, promoted, exhausted).",
+                "S2S UDP Noise handshake events by event (init/resp sent, received, rejected, promoted, exhausted).",
+            ),
+            (
+                "shitspeak_s2s_transport_udp_binding_total",
+                "S2S streams by whether they can key the UDP Noise handshake (pq, classical, unverifiable).",
             ),
             (
                 "shitspeak_s2s_transport_redundant_sessions_closed_total",
@@ -3078,6 +3082,13 @@ fn session_metric_samples(
             row.count() as f64,
         ));
     }
+    for row in snapshot.udp_binding() {
+        out.push(sample(
+            "shitspeak_s2s_transport_udp_binding_total",
+            vec![("result", row.result())],
+            row.count() as f64,
+        ));
+    }
     for row in snapshot.redundant_sessions_closed() {
         out.push(sample(
             "shitspeak_s2s_transport_redundant_sessions_closed_total",
@@ -3620,15 +3631,24 @@ mod tests {
             &[("result", "confirmed")]
         ));
         for event in [
-            "offer_sent",
-            "offer_received",
-            "ready_received",
+            "init_sent",
+            "init_received",
+            "init_no_binding",
+            "resp_received",
             "exchange_promoted",
+            "legacy_kind_dropped",
         ] {
             assert!(has_series(
                 &samples,
                 "shitspeak_s2s_transport_udp_kex_total",
                 &[("event", event)]
+            ));
+        }
+        for result in ["pq", "classical", "unverifiable"] {
+            assert!(has_series(
+                &samples,
+                "shitspeak_s2s_transport_udp_binding_total",
+                &[("result", result)]
             ));
         }
         assert!(has_series(

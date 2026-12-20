@@ -2,8 +2,9 @@
 //!
 //! UDP remains connectionless at the wire level: every datagram carries a
 //! small authenticated header and one encrypted protobuf transport frame.
-//! AEAD keys come from a signed ephemeral X25519 exchange using the same
-//! certificate identity as the stream transports. The per-peer route object
+//! AEAD keys come from a Noise NNpsk0 handshake keyed by a PSK exported from
+//! a live post-quantum TLS stream to the same peer (see `udp_binding`). The
+//! per-peer route object
 //! exists only to hold send queues, AEAD keys, replay windows, and probe
 //! bookkeeping; it does not represent a DTLS-style connection.
 
@@ -16,24 +17,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use aws_lc_rs::agreement;
-use aws_lc_rs::digest;
-use aws_lc_rs::hkdf;
-use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature;
 use bytes::Bytes;
 use prost::Message as _;
-use rustls::SignatureScheme;
-use rustls_pki_types::CertificateDer;
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::time::{Instant as TokioInstant, Interval, interval_at, sleep};
 use tokio_util::sync::CancellationToken;
 
 use shitspeak_core::rate_limit::{KeyedRateLimiter, TokenBucket};
 
-/// Per-source-IP budget for S2S UDP key-exchange packets (offers/readies).
-/// The X.509 chain validation and signature verification that follow are
-/// CPU-expensive, so floods must be throttled. Steady-state traffic never
+/// Per-source-IP budget for S2S UDP key-exchange packets (Noise
+/// inits/responses). The Noise decryption and Diffie-Hellman that follow
+/// cost CPU, so floods must be throttled. Steady-state traffic never
 /// hits this: key exchanges happen once per establishment and on re-key
 /// only, and the burst covers a hub establishing many sessions at startup.
 const KEY_EXCHANGE_RATE_PER_SECOND: f64 = 10.0;
@@ -43,12 +37,11 @@ const KEY_EXCHANGE_MAX_SOURCES: usize = 65_536;
 /// Global budget for key-exchange verification across *all* sources. The
 /// per-source-IP limiter alone can be bypassed by rotating spoofed source
 /// IPs (each new IP gets a fresh bucket), so a shared bucket bounds the
-/// total X.509/signature verification work regardless of IP rotation. Legit
+/// total handshake crypto work regardless of IP rotation. Legit
 /// clusters are unaffected: handshakes are rare (once per link/establishment).
 const KEY_EXCHANGE_GLOBAL_RATE_PER_SECOND: f64 = 100.0;
 const KEY_EXCHANGE_GLOBAL_BURST: f64 = 200.0;
 use tracing::{debug, trace, warn};
-use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::types::NodeIdentifier;
 use shitspeak_proto::s2s_transport_proto as pb;
@@ -56,7 +49,6 @@ use shitspeak_proto::s2s_transport_proto as pb;
 use super::super::compression::{maybe_compress_frame_payload, validate_and_decode_payload};
 use super::super::connection::{ActiveStream, OutboundFrame, PeerState};
 use super::super::frame::{FrameType, build_frame};
-use super::super::identity::{NodeIdentity, parse_peer_cn};
 use super::super::latest_wins_queue::{
     LatestWinsReceiver, TryRecvLatestWinsError, latest_wins_queue_deadline_bounded,
 };
@@ -72,7 +64,9 @@ use super::super::session_metrics::{
     record_udp_kex,
 };
 use super::super::stream_io::{KeepalivePolicy, SessionActivity};
-use super::super::tls;
+use super::super::udp_binding::{
+    UDP_BINDING_ID_LEN, UDP_BINDING_PSK_LEN, UdpBinding, UdpBindingId,
+};
 use super::{
     Endpoint,
     mux::{DISCRIMINATOR_LEN, PrefixedUdpSocket, UdpMuxHandle, UdpMuxSet},
@@ -94,27 +88,31 @@ const UDP_FRAGMENT_TTL: Duration = Duration::from_secs(2);
 const UDP_FRAGMENT_MAX_IN_FLIGHT: usize = 64;
 const UDP_FRAGMENT_MAX_COUNT: usize = 2048;
 const UDP_FRAGMENT_MAX_FRAME_ENVELOPE_BYTES: usize = 64;
-const X25519_PUBLIC_KEY_LEN: usize = 32;
-const MAX_HANDSHAKE_DATAGRAM: usize = 16 * 1024;
+const UDP_RECV_BUFFER_FLOOR: usize = 16 * 1024;
 const UDP_KEEPALIVE_MISS_CLOSE_THRESHOLD: usize = 3;
 const UDP_KEX_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(750);
 const UDP_KEX_RETRANSMIT_MAX_INTERVAL: Duration = Duration::from_secs(8);
 const UDP_KEX_RETRANSMIT_JITTER_DIVISOR: u32 = 4;
 const UDP_KEX_MAX_RETRANSMIT_AGE: Duration = Duration::from_secs(30);
 const UDP_KEX_MAX_RETRANSMITS: u32 = 16;
-const UDP_KEX_READY_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const UDP_WRITE_BATCH_MAX_FRAMES: usize = 32;
 const UDP_WRITE_BATCH_MAX_BYTES: usize = 64 * 1024;
-const KEX_TRANSCRIPT_DOMAIN: &[u8] = b"shitspeak-s2s-udp-kex-v1";
-const KEX_KEY_INFO: &[u8] = b"shitspeak-s2s-udp-packet-keys-v1";
-const SUPPORTED_SIGNATURE_SCHEMES: &[SignatureScheme] = &[
-    SignatureScheme::ECDSA_NISTP256_SHA256,
-    SignatureScheme::ECDSA_NISTP384_SHA384,
-    SignatureScheme::ECDSA_NISTP521_SHA512,
-    SignatureScheme::ED25519,
-    SignatureScheme::RSA_PSS_SHA256,
-    SignatureScheme::RSA_PKCS1_SHA256,
-];
+const NOISE_PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
+const NOISE_PROLOGUE_DOMAIN: &[u8] = b"shitspeak-s2s-udp-noise-v1";
+const NOISE_DH_LEN: usize = 32;
+const NOISE_TAG_LEN: usize = 16;
+const NOISE_INIT_PAYLOAD_LEN: usize = 8;
+const NOISE_MSG1_LEN: usize = NOISE_DH_LEN + NOISE_INIT_PAYLOAD_LEN + NOISE_TAG_LEN;
+const NOISE_MSG2_LEN: usize = NOISE_DH_LEN + NOISE_TAG_LEN;
+const NOISE_INIT_DATAGRAM_LEN: usize = HEADER_LEN + UDP_BINDING_ID_LEN + NOISE_MSG1_LEN;
+const NOISE_RESP_DATAGRAM_LEN: usize = HEADER_LEN + NOISE_MSG2_LEN;
+/// Floor between two copies of one cached NoiseResp sent in answer to
+/// duplicate inits; the initiator's own backoff drives the retransmits.
+const UDP_NOISE_RESP_MIN_RESEND_INTERVAL: Duration = Duration::from_millis(250);
+/// An unconfirmed responder candidate lives as long as the initiator retransmits.
+const UDP_NOISE_CANDIDATE_TTL: Duration = UDP_KEX_MAX_RETRANSMIT_AGE;
+const LEGACY_KEY_OFFER_KIND: u8 = 1;
+const LEGACY_KEY_READY_KIND: u8 = 2;
 
 pub(crate) fn initial_udp_datagram_mtu(configured_mtu: usize) -> usize {
     configured_mtu
@@ -131,20 +129,14 @@ pub(crate) fn udp_datagram_mtu_ceiling(configured_mtu: usize) -> usize {
 }
 
 pub(crate) struct UdpEndpoint {
-    identity: Arc<NodeIdentity>,
     listen_addrs: Vec<SocketAddr>,
     mux: UdpMuxSet,
     sockets: Mutex<UdpSocketSet>,
 }
 
 impl UdpEndpoint {
-    pub fn new(
-        identity: Arc<NodeIdentity>,
-        listen_addrs: impl IntoIterator<Item = SocketAddr>,
-        mux: UdpMuxSet,
-    ) -> Self {
+    pub fn new(listen_addrs: impl IntoIterator<Item = SocketAddr>, mux: UdpMuxSet) -> Self {
         Self {
-            identity,
             listen_addrs: listen_addrs.into_iter().collect(),
             mux,
             sockets: Mutex::new(UdpSocketSet::default()),
@@ -195,11 +187,7 @@ impl UdpEndpoint {
         let state = Arc::new(UdpSocketState::from_mux(handle));
         sockets.insert(canonical_addr, ipv6_only, state.clone());
         let local_node = inner.self_id();
-        tokio::spawn(run_socket_read_loop(
-            state.clone(),
-            inner.clone(),
-            self.identity.clone(),
-        ));
+        tokio::spawn(run_socket_read_loop(state.clone(), inner.clone()));
         tokio::spawn(run_exchange_retransmit_loop(state.clone(), local_node));
         Ok(state)
     }
@@ -236,11 +224,7 @@ impl UdpEndpoint {
         }
         sockets.insert(bind_addr, ipv6_only, state.clone());
         let local_node = inner.self_id();
-        tokio::spawn(run_socket_read_loop(
-            state.clone(),
-            inner.clone(),
-            self.identity.clone(),
-        ));
+        tokio::spawn(run_socket_read_loop(state.clone(), inner.clone()));
         tokio::spawn(run_exchange_retransmit_loop(state.clone(), local_node));
         Ok(state)
     }
@@ -271,12 +255,11 @@ impl Endpoint for UdpEndpoint {
     ) -> impl Future<Output = io::Result<()>> + Send {
         async move {
             let socket = self.ensure_socket(addr, inner.clone()).await?;
-            let completion =
-                start_key_exchange(&inner, &self.identity, socket, peer.node_id(), addr).await?;
+            let completion = start_noise_exchange(&inner, socket, peer.node_id(), addr).await?;
             completion.await.map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::ConnectionAborted,
-                    "udp signed key exchange was cancelled",
+                    "udp noise handshake was cancelled",
                 )
             })?
         }
@@ -351,11 +334,11 @@ struct UdpMemoryTotals {
 struct UdpSocketState {
     socket: UdpIo,
     sessions: Mutex<HashMap<NodeIdentifier, Arc<UdpCryptoSession>>>,
-    exchanges: Mutex<HashMap<NodeIdentifier, PeerKeyExchange>>,
+    exchanges: Mutex<HashMap<NodeIdentifier, PeerNoiseExchange>>,
     exchange_retransmit: Notify,
     shutdown: CancellationToken,
-    /// Per-source-IP rate limit on the (expensive) key-exchange path: X.509
-    /// chain validation + signature verification only run when the budget
+    /// Per-source-IP rate limit on the (expensive) key-exchange path: Noise
+    /// decryption and DH only run when the budget
     /// allows. Steady-state traffic never reaches this — key exchanges are
     /// rare (once per establishment / re-key), and the burst is large enough
     /// for a hub establishing many sessions at startup.
@@ -446,20 +429,12 @@ impl UdpSocketState {
         node: NodeIdentifier,
         session: &Arc<UdpCryptoSession>,
     ) {
-        let removed = {
-            let mut sessions = self.sessions.lock().await;
-            if sessions
-                .get(&node)
-                .is_some_and(|current| Arc::ptr_eq(current, session))
-            {
-                sessions.remove(&node);
-                true
-            } else {
-                false
-            }
-        };
-        if removed {
-            self.exchanges.lock().await.remove(&node);
+        let mut sessions = self.sessions.lock().await;
+        if sessions
+            .get(&node)
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            sessions.remove(&node);
         }
     }
 }
@@ -575,52 +550,55 @@ enum UdpFragmentOutcome {
     Drop,
 }
 
+/// Handshake state for one peer. Holds only unpromoted handshakes: the entry
+/// is removed when either role promotes.
 #[derive(Default)]
-struct PeerKeyExchange {
-    local: Option<LocalKeyOffer>,
-    peer: Option<PeerKeyOffer>,
-    candidate: Option<KeyCandidate>,
+struct PeerNoiseExchange {
+    initiator: Option<NoiseInitiator>,
+    responder: Option<NoiseResponderCandidate>,
+    /// Where NoiseInit retransmits go (the dial address).
     peer_addr: Option<SocketAddr>,
-    early_ready: Vec<Vec<u8>>,
     waiters: Vec<oneshot::Sender<io::Result<()>>>,
     local_initiated: bool,
-    send_budget: ExchangeSendBudget,
-    stale_ready: StaleReadyGuard,
+    init_budget: HandshakePacketBudget,
 }
 
-struct LocalKeyOffer {
-    offer_id: u64,
-    private_key: Option<agreement::EphemeralPrivateKey>,
-    public_key: Vec<u8>,
+struct NoiseInitiator {
+    handshake_id: u64,
+    binding_id: UdpBindingId,
+    handshake: snow::HandshakeState,
     packet: Vec<u8>,
 }
 
-#[derive(Clone)]
-struct PeerKeyOffer {
-    offer_id: u64,
-    public_key: Vec<u8>,
-}
-
-impl PeerKeyOffer {
-    fn matches(&self, other: &Self) -> bool {
-        self.offer_id == other.offer_id && self.public_key == other.public_key
-    }
-}
-
-struct KeyCandidate {
+struct NoiseResponderCandidate {
+    handshake_id: u64,
+    init_packet: Vec<u8>,
+    resp_packet: Vec<u8>,
     exchange_id: u64,
-    peer_addr: SocketAddr,
     seal_key: [u8; 32],
     open_key: [u8; 32],
-    ready_packet: Vec<u8>,
-    ready_received: bool,
-    promoted: bool,
+    created_at: Instant,
+    last_resp_sent: Instant,
+    resp_resends: u32,
 }
 
-#[derive(Default)]
-struct ExchangeSendBudget {
-    offer: HandshakePacketBudget,
-    ready: HandshakePacketBudget,
+impl NoiseResponderCandidate {
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created_at) >= UDP_NOISE_CANDIDATE_TTL
+    }
+
+    /// Whether a duplicate init may get the cached response again now.
+    fn take_resend(&mut self, now: Instant) -> bool {
+        if self.resp_resends >= UDP_KEX_MAX_RETRANSMITS
+            || now.saturating_duration_since(self.last_resp_sent)
+                < UDP_NOISE_RESP_MIN_RESEND_INTERVAL
+        {
+            return false;
+        }
+        self.last_resp_sent = now;
+        self.resp_resends += 1;
+        true
+    }
 }
 
 #[derive(Default)]
@@ -631,53 +609,11 @@ struct HandshakePacketBudget {
     exhausted_logged: bool,
 }
 
-#[derive(Default)]
-struct LogRateLimit {
-    last_emitted: Option<Instant>,
-    suppressed: u64,
-}
-
-impl LogRateLimit {
-    fn record(&mut self, now: Instant) -> Option<u64> {
-        if self
-            .last_emitted
-            .is_none_or(|last| now.saturating_duration_since(last) >= UDP_KEX_READY_LOG_INTERVAL)
-        {
-            self.last_emitted = Some(now);
-            return Some(std::mem::take(&mut self.suppressed));
-        }
-        self.suppressed = self.suppressed.saturating_add(1);
-        None
-    }
-
-    fn force(&mut self, now: Instant) -> u64 {
-        self.last_emitted = Some(now);
-        std::mem::take(&mut self.suppressed)
-    }
-}
-
-#[derive(Default)]
-struct StaleReadyGuard {
-    // A new exchange map entry restores this one-shot recovery budget after
-    // the current exchange succeeds or reaches its 30-second exhaustion cap.
-    restart_used: bool,
-    log: LogRateLimit,
-}
-
-impl StaleReadyGuard {
-    fn take_restart(&mut self, source_matches: bool) -> bool {
-        if self.restart_used || !source_matches {
-            return false;
-        }
-        self.restart_used = true;
-        true
-    }
-}
-
 struct PromoteSession {
     peer_node: NodeIdentifier,
     peer_addr: SocketAddr,
     is_dialer: bool,
+    exchange_id: u64,
     seal_key: [u8; 32],
     open_key: [u8; 32],
     accepted_seq: Option<u64>,
@@ -1135,17 +1071,21 @@ fn aead_key(key: &[u8; 32]) -> io::Result<LessSafeKey> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UdpPacketKind {
-    KeyOffer = 1,
-    KeyReady = 2,
     Data = 3,
+    NoiseInit = 5,
+    NoiseResp = 6,
 }
 
 impl UdpPacketKind {
     fn decode(value: u8) -> io::Result<Self> {
         match value {
-            1 => Ok(Self::KeyOffer),
-            2 => Ok(Self::KeyReady),
             3 => Ok(Self::Data),
+            5 => Ok(Self::NoiseInit),
+            6 => Ok(Self::NoiseResp),
+            LEGACY_KEY_OFFER_KIND | LEGACY_KEY_READY_KIND => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy udp key exchange kind",
+            )),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unknown udp packet kind",
@@ -1209,9 +1149,9 @@ impl UdpPacketHeader {
 #[cfg(debug_assertions)]
 fn udp_datagram_kind_name(kind: UdpPacketKind) -> &'static str {
     match kind {
-        UdpPacketKind::KeyOffer => "transport.udp.datagram.key_offer",
-        UdpPacketKind::KeyReady => "transport.udp.datagram.key_ready",
         UdpPacketKind::Data => "transport.udp.datagram.data",
+        UdpPacketKind::NoiseInit => "transport.udp.datagram.noise_init",
+        UdpPacketKind::NoiseResp => "transport.udp.datagram.noise_resp",
     }
 }
 
@@ -1242,8 +1182,8 @@ fn packet_nonce(
     nonce[2..4].copy_from_slice(&dst.to_be_bytes());
     let kind_domain = match kind {
         UdpPacketKind::Data => 0u64,
-        UdpPacketKind::KeyReady => 1u64 << 62,
-        UdpPacketKind::KeyOffer => 2u64 << 62,
+        UdpPacketKind::NoiseResp => 1u64 << 62,
+        UdpPacketKind::NoiseInit => 2u64 << 62,
     };
     let seq = kind_domain | (seq & 0x3fff_ffff_ffff_ffff);
     nonce[4..].copy_from_slice(&seq.to_be_bytes());
@@ -1294,12 +1234,8 @@ impl ReplayWindow {
     }
 }
 
-async fn run_socket_read_loop(
-    state: Arc<UdpSocketState>,
-    inner: Arc<ManagerInner>,
-    identity: Arc<NodeIdentity>,
-) {
-    let buffer_size = udp_datagram_mtu_ceiling(inner.cfg().udp_mtu()).max(MAX_HANDSHAKE_DATAGRAM)
+async fn run_socket_read_loop(state: Arc<UdpSocketState>, inner: Arc<ManagerInner>) {
+    let buffer_size = udp_datagram_mtu_ceiling(inner.cfg().udp_mtu()).max(UDP_RECV_BUFFER_FLOOR)
         + HEADER_LEN
         + TAG_LEN;
     let mut batch = RecvDatagramBatch::new(UDP_RECV_BATCH_MAX_DATAGRAMS, buffer_size);
@@ -1326,7 +1262,6 @@ async fn run_socket_read_loop(
                     if let Err(e) = handle_udp_datagram(
                         &state,
                         &inner,
-                        &identity,
                         datagram.payload(),
                         peer_addr,
                     ).await {
@@ -1369,7 +1304,7 @@ async fn run_exchange_retransmit_loop(state: Arc<UdpSocketState>, local_node: No
                         peer = %batch.peer_node,
                         peer_addr = %batch.peer_addr,
                         error = %e,
-                        "udp key exchange retransmit failed"
+                        "udp noise init retransmit failed"
                     );
                 }
             }
@@ -1398,13 +1333,28 @@ async fn collect_exchange_retransmits_at(
     let mut keep_armed = false;
 
     for (&peer_node, exchange) in exchanges.iter_mut() {
-        let Some(peer_addr) = exchange_retransmit_addr(exchange) else {
+        if exchange
+            .responder
+            .as_ref()
+            .is_some_and(|candidate| candidate.expired(now))
+        {
+            exchange.responder = None;
+            record_udp_kex(UdpKexEvent::CandidateExpired);
+            debug!(
+                local = %local_node,
+                peer = %peer_node,
+                "expired unconfirmed udp noise candidate"
+            );
+        }
+        if exchange.responder.is_some() {
+            keep_armed = true;
+        }
+        let Some(peer_addr) = exchange.peer_addr else {
             continue;
         };
-        if !exchange_retransmit_active(exchange, now) {
+        if exchange.initiator.is_none() || !exchange.init_budget.should_tick_again(now) {
             continue;
         }
-
         keep_armed = true;
         let packets = exchange_packets_due(exchange, now, local_node, peer_node);
         if !packets.is_empty() {
@@ -1416,25 +1366,41 @@ async fn collect_exchange_retransmits_at(
         }
     }
 
-    let exhausted: Vec<_> = exchanges
+    let finished: Vec<_> = exchanges
         .iter()
         .filter_map(|(&peer_node, exchange)| {
-            exchange_retransmit_exhausted(exchange, now).then_some(peer_node)
+            let idle = exchange.initiator.is_none() && exchange.responder.is_none();
+            (idle || exchange_retransmit_exhausted(exchange, now)).then_some(peer_node)
         })
         .collect();
-    for peer_node in exhausted {
-        if let Some(mut exchange) = exchanges.remove(&peer_node) {
-            record_udp_kex(UdpKexEvent::ExchangeExhausted);
-            for waiter in std::mem::take(&mut exchange.waiters) {
+    for peer_node in finished {
+        let remove = match exchanges.get_mut(&peer_node) {
+            Some(exchange) => {
+                if exchange_retransmit_exhausted(exchange, now) {
+                    record_udp_kex(UdpKexEvent::ExchangeExhausted);
+                    exchange.initiator = None;
+                    exchange.init_budget.reset();
+                    debug!(
+                        local = %local_node,
+                        peer = %peer_node,
+                        "abandoned exhausted udp noise init"
+                    );
+                }
+                exchange.responder.is_none()
+            }
+            None => false,
+        };
+        if remove && let Some(exchange) = exchanges.remove(&peer_node) {
+            for waiter in exchange.waiters {
                 let _ = waiter.send(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "udp key exchange retransmit budget exhausted",
+                    "udp noise handshake retransmit budget exhausted",
                 )));
             }
             debug!(
                 local = %local_node,
                 peer = %peer_node,
-                "removed exhausted udp key exchange"
+                "removed finished udp noise handshake"
             );
         }
     }
@@ -1442,72 +1408,41 @@ async fn collect_exchange_retransmits_at(
     (batches, keep_armed)
 }
 
-fn exchange_retransmit_addr(exchange: &PeerKeyExchange) -> Option<SocketAddr> {
-    if exchange
-        .candidate
-        .as_ref()
-        .is_some_and(|candidate| candidate.promoted)
-    {
-        return None;
-    }
-    exchange
-        .candidate
-        .as_ref()
-        .map(|candidate| candidate.peer_addr)
-        .or(exchange.peer_addr)
-}
-
-fn exchange_retransmit_active(exchange: &PeerKeyExchange, now: Instant) -> bool {
-    if exchange
-        .candidate
-        .as_ref()
-        .is_some_and(|candidate| candidate.promoted)
-    {
-        return false;
-    }
-    let offer_active =
-        exchange.local.is_some() && exchange.send_budget.offer.should_tick_again(now);
-    let ready_active =
-        exchange.candidate.is_some() && exchange.send_budget.ready.should_tick_again(now);
-    offer_active || ready_active
-}
-
-fn exchange_retransmit_exhausted(exchange: &PeerKeyExchange, now: Instant) -> bool {
-    exchange_budgets_match(exchange, |budget| budget.is_exhausted(now))
+fn exchange_retransmit_exhausted(exchange: &PeerNoiseExchange, now: Instant) -> bool {
+    exchange.initiator.is_some() && exchange.init_budget.is_exhausted(now)
 }
 
 /// Like [`exchange_retransmit_exhausted`], but true as soon as the limits are
 /// reached, before a tick has noticed (and logged) it.
-fn exchange_retransmit_spent(exchange: &PeerKeyExchange, now: Instant) -> bool {
-    exchange_budgets_match(exchange, |budget| budget.is_spent(now))
+fn exchange_retransmit_spent(exchange: &PeerNoiseExchange, now: Instant) -> bool {
+    exchange.initiator.is_some() && exchange.init_budget.is_spent(now)
 }
 
-fn exchange_budgets_match(
-    exchange: &PeerKeyExchange,
-    spent: impl Fn(&HandshakePacketBudget) -> bool,
-) -> bool {
-    if exchange
-        .candidate
-        .as_ref()
-        .is_some_and(|candidate| candidate.promoted)
-    {
-        return false;
+fn exchange_packets_due(
+    exchange: &mut PeerNoiseExchange,
+    now: Instant,
+    local_node: NodeIdentifier,
+    peer_node: NodeIdentifier,
+) -> Vec<Vec<u8>> {
+    let Some(initiator) = &exchange.initiator else {
+        return Vec::new();
+    };
+    if exchange.init_budget.should_send(
+        now,
+        local_node,
+        peer_node,
+        UdpPacketKind::NoiseInit,
+        initiator.handshake_id,
+    ) {
+        record_udp_kex(UdpKexEvent::InitSent);
+        return vec![initiator.packet.clone()];
     }
-
-    let has_offer = exchange.local.is_some();
-    let has_ready = exchange.candidate.is_some();
-    if !has_offer && !has_ready {
-        return false;
-    }
-
-    (!has_offer || spent(&exchange.send_budget.offer))
-        && (!has_ready || spent(&exchange.send_budget.ready))
+    Vec::new()
 }
 
 async fn handle_udp_datagram(
     state: &Arc<UdpSocketState>,
     inner: &Arc<ManagerInner>,
-    identity: &Arc<NodeIdentity>,
     packet: &[u8],
     peer_addr: SocketAddr,
 ) -> io::Result<()> {
@@ -1526,15 +1461,18 @@ async fn handle_udp_datagram(
                 "transport.udp.datagram.decode_error",
                 packet.len(),
             );
+            if is_legacy_kex_datagram(packet) {
+                record_udp_kex(UdpKexEvent::LegacyKindDropped);
+            }
             return Err(error);
         }
     };
     match header.kind {
-        UdpPacketKind::KeyOffer => {
-            return handle_key_offer(state, inner, identity, packet, header, peer_addr).await;
+        UdpPacketKind::NoiseInit => {
+            return handle_noise_init(state, inner, packet, header, peer_addr).await;
         }
-        UdpPacketKind::KeyReady => {
-            return handle_key_ready(state, inner, identity, packet, header, peer_addr).await;
+        UdpPacketKind::NoiseResp => {
+            return handle_noise_resp(state, inner, packet, header, peer_addr).await;
         }
         UdpPacketKind::Data => {}
     }
@@ -1579,7 +1517,7 @@ async fn handle_udp_datagram(
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
-                    "udp data arrived before signed key exchange",
+                    "udp data arrived before the noise handshake",
                 ));
             }
         },
@@ -1644,154 +1582,241 @@ async fn handle_udp_datagram(
     .await
 }
 
-async fn handle_key_offer(
+async fn handle_noise_init(
     state: &Arc<UdpSocketState>,
     inner: &Arc<ManagerInner>,
-    identity: &Arc<NodeIdentity>,
     packet: &[u8],
     header: UdpPacketHeader,
     peer_addr: SocketAddr,
 ) -> io::Result<()> {
     validate_exchange_header(header, inner.self_id())?;
-    record_udp_kex(UdpKexEvent::OfferReceived);
-    // A session already exists: ignore the offer. The address must not be
-    // migrated from an unauthenticated handshake packet — the Data path
-    // refreshes the peer address only after a successful AEAD open.
-    if state.session(header.src).await.is_some() {
-        record_udp_kex(UdpKexEvent::OfferSessionExists);
-        return Ok(());
-    }
-    // Throttle the expensive verification (X.509 path build + signature
-    // check) per source IP and across all sources, so spoofed handshake
-    // floods cannot burn CPU (and IP rotation cannot bypass the per-IP
-    // budget). The per-IP check runs first so a single-IP flood (already
-    // rejected there) cannot drain the global budget for other peers.
-    if !state.key_exchange_rate_limiter.try_acquire(&peer_addr.ip()) {
-        record_udp_kex(UdpKexEvent::KexRateLimited);
-        tracing::debug!(
+    record_udp_kex(UdpKexEvent::InitReceived);
+    let Some(binding_id) = noise_init_binding_id(packet) else {
+        record_udp_kex(UdpKexEvent::InitDecryptFailed);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed udp noise init",
+        ));
+    };
+    // Only a peer that shares a live post-quantum stream with this node holds
+    // the PSK; anyone else's init is dropped before any handshake crypto.
+    let Some(binding) = inner
+        .get_peer(header.src)
+        .and_then(|peer| peer.udp_binding_by_id(&binding_id))
+    else {
+        record_udp_kex(UdpKexEvent::InitNoBinding);
+        debug!(
+            peer = %header.src,
             source = %peer_addr,
-            "S2S UDP key-exchange rate limit exceeded"
+            "dropped udp noise init: no live post-quantum stream carries its binding"
         );
         return Ok(());
-    }
-    let global_allowed = match state.key_exchange_global_budget.lock() {
-        Ok(mut bucket) => bucket.try_acquire(),
-        Err(poisoned) => poisoned.into_inner().try_acquire(),
     };
-    if !global_allowed {
-        record_udp_kex(UdpKexEvent::KexRateLimited);
-        tracing::debug!(
-            source = %peer_addr,
-            "S2S UDP key-exchange global rate limit exceeded"
-        );
+    // Charged only now: an init that a map lookup can reject costs nothing,
+    // so a spoofed flood of them cannot drain the budget real peers need.
+    if !kex_budget_allows(state, peer_addr) {
         return Ok(());
     }
-    // A rejected Offer is otherwise invisible to the sender (UDP has no
-    // refusal notice), so say why here.
-    let offer = UdpHandshakeBody::decode(packet).map_err(|e| {
-        record_udp_kex(UdpKexEvent::OfferDecodeFailed);
-        debug!(peer = %header.src, source = %peer_addr, bytes = packet.len(), error = %e, "rejected udp key offer: decode failed");
-        e
-    })?;
-    verify_peer_identity(identity, &offer.cert_chain, header.src).map_err(|e| {
-        record_udp_kex(UdpKexEvent::OfferVerifyFailed);
-        debug!(peer = %header.src, source = %peer_addr, error = %e, "rejected udp key offer: certificate check failed");
-        e
-    })?;
-
-    let transcript = offer_transcript(header.src, header.dst, header.seq, &offer.ephemeral_public);
-    verify_transcript_signature(
-        &offer.cert_chain,
-        offer.signature_scheme,
-        &transcript,
-        &offer.signature,
-    )
-    .map_err(|e| {
-        record_udp_kex(UdpKexEvent::OfferSignatureFailed);
-        debug!(peer = %header.src, source = %peer_addr, error = %e, "rejected udp key offer: signature check failed");
-        e
-    })?;
-    // Same incumbent rule as the stream acceptors. UDP has no refusal notice;
-    // the duplicate's key exchange simply never completes.
-    if super::inbound_identity_conflict(inner, header.src, TransportKind::Udp, peer_addr).is_some()
-    {
-        record_udp_kex(UdpKexEvent::OfferIdentityConflict);
-        return Ok(());
-    }
-
-    let peer_offer = PeerKeyOffer {
-        offer_id: header.seq,
-        public_key: offer.ephemeral_public,
-    };
-    let (packets, promote) = accept_peer_offer(
+    let packets = accept_noise_init(
         state,
-        identity,
         inner.self_id(),
         header.src,
         peer_addr,
-        peer_offer,
+        &binding,
+        packet,
+        header,
     )
     .await?;
-
     send_exchange_packets_before_promote(state, header.src, peer_addr, packets).await;
-    if let Some(promote) = promote {
-        promote_exchange(inner, state, promote).await?;
-    }
     Ok(())
 }
 
-async fn handle_key_ready(
+async fn handle_noise_resp(
     state: &Arc<UdpSocketState>,
     inner: &Arc<ManagerInner>,
-    identity: &Arc<NodeIdentity>,
     packet: &[u8],
     header: UdpPacketHeader,
     peer_addr: SocketAddr,
 ) -> io::Result<()> {
     validate_exchange_header(header, inner.self_id())?;
-    record_udp_kex(UdpKexEvent::ReadyReceived);
-    // A session already exists: ignore this KeyReady. The address must not be
-    // migrated from an unauthenticated handshake packet.
-    if state.session(header.src).await.is_some() {
-        return Ok(());
-    }
-    // Throttle the expensive verification per source IP first, then against
-    // the global budget (see handle_key_offer).
-    if !state.key_exchange_rate_limiter.try_acquire(&peer_addr.ip()) {
-        record_udp_kex(UdpKexEvent::KexRateLimited);
-        tracing::debug!(
-            source = %peer_addr,
-            "S2S UDP key-exchange rate limit exceeded"
+    record_udp_kex(UdpKexEvent::RespReceived);
+    // A response for no pending init is dropped before the budget is charged
+    // (accept_noise_resp repeats the check under the lock it decrypts in).
+    let matches_pending_init = state
+        .exchanges
+        .lock()
+        .await
+        .get(&header.src)
+        .and_then(|exchange| exchange.initiator.as_ref())
+        .is_some_and(|initiator| initiator.handshake_id == header.seq);
+    if !matches_pending_init {
+        record_udp_kex(UdpKexEvent::RespUnexpected);
+        trace!(
+            peer = %header.src,
+            handshake_id = header.seq,
+            "ignored udp noise response without a matching init"
         );
         return Ok(());
     }
-    let global_allowed = match state.key_exchange_global_budget.lock() {
-        Ok(mut bucket) => bucket.try_acquire(),
-        Err(poisoned) => poisoned.into_inner().try_acquire(),
-    };
-    if !global_allowed {
-        record_udp_kex(UdpKexEvent::KexRateLimited);
-        tracing::debug!(
-            source = %peer_addr,
-            "S2S UDP key-exchange global rate limit exceeded"
-        );
+    if !kex_budget_allows(state, peer_addr) {
         return Ok(());
     }
-    let (packets, promote) = accept_key_ready(
+    let Some(promote) = accept_noise_resp(
         state,
-        identity,
         inner.self_id(),
         header.src,
         peer_addr,
         packet,
         header,
     )
-    .await?;
-    send_exchange_packets_before_promote(state, header.src, peer_addr, packets).await;
-    if let Some(promote) = promote {
-        promote_exchange(inner, state, promote).await?;
-    }
+    .await?
+    else {
+        return Ok(());
+    };
+    promote_exchange(inner, state, promote).await?;
     Ok(())
+}
+
+/// Per-source-IP, then global, budget for handshake crypto. The per-IP check
+/// runs first so a single-IP flood cannot drain the global budget.
+fn kex_budget_allows(state: &UdpSocketState, peer_addr: SocketAddr) -> bool {
+    if !state.key_exchange_rate_limiter.try_acquire(&peer_addr.ip()) {
+        record_udp_kex(UdpKexEvent::KexRateLimited);
+        debug!(source = %peer_addr, "S2S UDP key-exchange rate limit exceeded");
+        return false;
+    }
+    let global_allowed = match state.key_exchange_global_budget.lock() {
+        Ok(mut bucket) => bucket.try_acquire(),
+        Err(poisoned) => poisoned.into_inner().try_acquire(),
+    };
+    if !global_allowed {
+        record_udp_kex(UdpKexEvent::KexRateLimited);
+        debug!(source = %peer_addr, "S2S UDP key-exchange global rate limit exceeded");
+        return false;
+    }
+    true
+}
+
+async fn start_noise_exchange(
+    inner: &Arc<ManagerInner>,
+    state: Arc<UdpSocketState>,
+    peer_node: NodeIdentifier,
+    peer_addr: SocketAddr,
+) -> io::Result<oneshot::Receiver<io::Result<()>>> {
+    // A dial target may come from stale discovery state. Treat it as observed
+    // only after the handshake authenticates the peer.
+    let peer = inner.get_or_create_peer(peer_node);
+
+    if let Some(existing) = state.session(peer_node).await {
+        existing.update_addr(peer_addr);
+        install_active_stream(inner, &state, peer, existing, peer_addr, true);
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Ok(()));
+        return Ok(rx);
+    }
+
+    // NotConnected, not InvalidData: the address is fine, the peer just has
+    // no post-quantum stream yet (see should_remove_failed_address).
+    let Some(binding) = peer.newest_udp_binding() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "udp noise handshake needs a live post-quantum stream to the peer",
+        ));
+    };
+    let (tx, rx) = oneshot::channel();
+    let packets =
+        begin_noise_exchange(&state, inner.self_id(), peer_node, peer_addr, &binding, tx).await?;
+    send_exchange_packets(&state, peer_node, peer_addr, packets).await?;
+    Ok(rx)
+}
+
+async fn begin_noise_exchange(
+    state: &Arc<UdpSocketState>,
+    local_node: NodeIdentifier,
+    peer_node: NodeIdentifier,
+    peer_addr: SocketAddr,
+    binding: &UdpBinding,
+    waiter: oneshot::Sender<io::Result<()>>,
+) -> io::Result<Vec<Vec<u8>>> {
+    begin_noise_exchange_at(
+        state,
+        local_node,
+        peer_node,
+        peer_addr,
+        binding,
+        waiter,
+        Instant::now(),
+        unix_time_ns(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn begin_noise_exchange_at(
+    state: &Arc<UdpSocketState>,
+    local_node: NodeIdentifier,
+    peer_node: NodeIdentifier,
+    peer_addr: SocketAddr,
+    binding: &UdpBinding,
+    waiter: oneshot::Sender<io::Result<()>>,
+    now: Instant,
+    wall_ns: u64,
+) -> io::Result<Vec<Vec<u8>>> {
+    let mut exchanges = state.exchanges.lock().await;
+    let exchange = exchanges.entry(peer_node).or_default();
+    if exchange_retransmit_spent(exchange, now) {
+        // The previous init ran out of budget (whether or not a tick has
+        // noticed yet) but the retransmit loop has not reaped it. Joining it
+        // would fail this dial within a tick; start a fresh handshake.
+        record_udp_kex(UdpKexEvent::ExchangeExhausted);
+        for stale_waiter in std::mem::take(&mut exchange.waiters) {
+            let _ = stale_waiter.send(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "udp noise handshake retransmit budget exhausted",
+            )));
+        }
+        exchange.initiator = None;
+        exchange.init_budget.reset();
+    }
+    // A pending init is only joined for the same binding and address: its
+    // retransmits to a new address would meet a responder socket with no
+    // cached answer and a watermark that already took this init's timestamp.
+    let same_addr = exchange.peer_addr == Some(peer_addr);
+    exchange.peer_addr = Some(peer_addr);
+    exchange.local_initiated = true;
+    let joins_initiator = same_addr
+        && exchange
+            .initiator
+            .as_ref()
+            .is_some_and(|initiator| initiator.binding_id == binding.binding_id());
+    // The higher node never races the lower node's answered init: the lower
+    // node's first Data packet confirms the candidate and completes this dial.
+    let joins_candidate = !joins_initiator
+        && local_node > peer_node
+        && exchange
+            .responder
+            .as_ref()
+            .is_some_and(|candidate| !candidate.expired(now));
+    if !joins_initiator && !joins_candidate {
+        exchange.initiator = Some(new_noise_initiator(
+            local_node, peer_node, binding, wall_ns,
+        )?);
+        exchange.init_budget.reset();
+    }
+    exchange.waiters.push(waiter);
+    let mut packets = exchange_packets_due(exchange, now, local_node, peer_node);
+    if packets.is_empty()
+        && joins_initiator
+        && let Some(initiator) = &exchange.initiator
+        && exchange.init_budget.resend_early(now)
+    {
+        // A redial is the endpoint saying "still not up": put the pending
+        // init on the wire now rather than after a backoff of up to 8 s.
+        record_udp_kex(UdpKexEvent::InitSent);
+        packets.push(initiator.packet.clone());
+    }
+    state.notify_exchange_retransmit();
+    Ok(packets)
 }
 
 fn validate_exchange_header(header: UdpPacketHeader, local_id: NodeIdentifier) -> io::Result<()> {
@@ -1814,31 +1839,6 @@ fn validate_exchange_header(header: UdpPacketHeader, local_id: NodeIdentifier) -
         ));
     }
     Ok(())
-}
-
-async fn start_key_exchange(
-    inner: &Arc<ManagerInner>,
-    identity: &NodeIdentity,
-    state: Arc<UdpSocketState>,
-    peer_node: NodeIdentifier,
-    peer_addr: SocketAddr,
-) -> io::Result<oneshot::Receiver<io::Result<()>>> {
-    // A dial target may come from stale discovery state. Treat it as observed
-    // only after the signed key exchange authenticates the peer.
-    let peer = inner.get_or_create_peer(peer_node);
-
-    if let Some(existing) = state.session(peer_node).await {
-        existing.update_addr(peer_addr);
-        install_active_stream(inner, &state, peer, existing, peer_addr, true);
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(Ok(()));
-        return Ok(rx);
-    }
-
-    let (tx, rx) = oneshot::channel();
-    let packets = begin_symmetric_exchange(identity, &state, peer_node, peer_addr, tx).await?;
-    send_exchange_packets(&state, peer_node, peer_addr, packets).await?;
-    Ok(rx)
 }
 
 async fn install_session(
@@ -1869,161 +1869,21 @@ async fn install_session(
     Ok(session)
 }
 
-async fn begin_symmetric_exchange(
-    identity: &NodeIdentity,
+async fn accept_noise_init(
     state: &Arc<UdpSocketState>,
-    peer_node: NodeIdentifier,
-    peer_addr: SocketAddr,
-    waiter: oneshot::Sender<io::Result<()>>,
-) -> io::Result<Vec<Vec<u8>>> {
-    begin_symmetric_exchange_at(
-        identity,
-        state,
-        peer_node,
-        peer_addr,
-        waiter,
-        Instant::now(),
-    )
-    .await
-}
-
-async fn begin_symmetric_exchange_at(
-    identity: &NodeIdentity,
-    state: &Arc<UdpSocketState>,
-    peer_node: NodeIdentifier,
-    peer_addr: SocketAddr,
-    waiter: oneshot::Sender<io::Result<()>>,
-    now: Instant,
-) -> io::Result<Vec<Vec<u8>>> {
-    let mut exchanges = state.exchanges.lock().await;
-    let exchange = exchanges.entry(peer_node).or_default();
-    if exchange_retransmit_spent(exchange, now) {
-        // The previous attempt ran out of budget (whether or not a tick has
-        // noticed yet) but the retransmit loop has not reaped it. Joining it
-        // would fail this dial within a tick; start from a fresh exchange.
-        record_udp_kex(UdpKexEvent::ExchangeExhausted);
-        for stale_waiter in std::mem::take(&mut exchange.waiters) {
-            let _ = stale_waiter.send(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "udp key exchange retransmit budget exhausted",
-            )));
-        }
-        *exchange = PeerKeyExchange::default();
-    }
-    exchange.peer_addr = Some(peer_addr);
-    exchange.local_initiated = true;
-    exchange.waiters.push(waiter);
-    ensure_local_offer(exchange, identity, peer_node)?;
-    let packets = exchange_packets_due(exchange, now, identity.node_id(), peer_node);
-    state.notify_exchange_retransmit();
-    Ok(packets)
-}
-
-async fn accept_peer_offer(
-    state: &Arc<UdpSocketState>,
-    identity: &NodeIdentity,
     local_node: NodeIdentifier,
     peer_node: NodeIdentifier,
     peer_addr: SocketAddr,
-    peer_offer: PeerKeyOffer,
-) -> io::Result<(Vec<Vec<u8>>, Option<PromoteSession>)> {
-    accept_peer_offer_at(
-        state,
-        identity,
-        local_node,
-        peer_node,
-        peer_addr,
-        peer_offer,
-        Instant::now(),
-    )
-    .await
-}
-
-async fn accept_peer_offer_at(
-    state: &Arc<UdpSocketState>,
-    identity: &NodeIdentity,
-    local_node: NodeIdentifier,
-    peer_node: NodeIdentifier,
-    peer_addr: SocketAddr,
-    peer_offer: PeerKeyOffer,
-    now: Instant,
-) -> io::Result<(Vec<Vec<u8>>, Option<PromoteSession>)> {
-    let mut exchanges = state.exchanges.lock().await;
-    let exchange = exchanges.entry(peer_node).or_default();
-    exchange.peer_addr = Some(peer_addr);
-    ensure_local_offer(exchange, identity, peer_node)?;
-
-    let offer_changed = exchange
-        .peer
-        .as_ref()
-        .is_none_or(|existing| !existing.matches(&peer_offer));
-    if offer_changed {
-        if should_defer_higher_peer_offer(exchange, local_node, peer_node) {
-            record_udp_kex(UdpKexEvent::OfferDeferred);
-            debug!(
-                local = %local_node,
-                peer = %peer_node,
-                offer_id = peer_offer.offer_id,
-                held_peer_offer_id = exchange.peer.as_ref().map(|p| p.offer_id),
-                "deferring changed udp key offer from higher peer while current exchange is active"
-            );
-            let packets = exchange_packets_due(exchange, now, local_node, peer_node);
-            let promote = promote_if_ready(exchange, local_node, peer_node);
-            if promote.is_none() {
-                state.notify_exchange_retransmit();
-            }
-            return Ok((packets, promote));
-        }
-        if exchange
-            .local
-            .as_ref()
-            .is_none_or(|local| local.private_key.is_none())
-        {
-            replace_local_offer(exchange, identity, peer_node)?;
-        }
-        exchange.peer = Some(peer_offer);
-        match derive_candidate(exchange, local_node, peer_node, peer_addr) {
-            Ok(candidate) => {
-                record_udp_kex(UdpKexEvent::OfferAccepted);
-                exchange.candidate = Some(candidate);
-                exchange.send_budget.ready.reset();
-            }
-            Err(e) => {
-                exchange.local = None;
-                exchange.peer = None;
-                exchange.candidate = None;
-                exchange.send_budget = ExchangeSendBudget::default();
-                return Err(e);
-            }
-        }
-        accept_buffered_ready(exchange, local_node, peer_node);
-    } else if let Some(candidate) = exchange.candidate.as_mut() {
-        candidate.peer_addr = peer_addr;
-    }
-
-    let packets = exchange_packets_due(exchange, now, local_node, peer_node);
-    let promote = promote_if_ready(exchange, local_node, peer_node);
-    if promote.is_none() {
-        state.notify_exchange_retransmit();
-    }
-    Ok((packets, promote))
-}
-
-async fn accept_key_ready(
-    state: &Arc<UdpSocketState>,
-    identity: &NodeIdentity,
-    local_node: NodeIdentifier,
-    peer_node: NodeIdentifier,
-    peer_addr: SocketAddr,
+    binding: &UdpBinding,
     packet: &[u8],
     header: UdpPacketHeader,
-) -> io::Result<(Vec<Vec<u8>>, Option<PromoteSession>)> {
-    accept_key_ready_at(
+) -> io::Result<Vec<Vec<u8>>> {
+    accept_noise_init_at(
         state,
-        identity,
         local_node,
         peer_node,
         peer_addr,
+        binding,
         packet,
         header,
         Instant::now(),
@@ -2031,114 +1891,266 @@ async fn accept_key_ready(
     .await
 }
 
+/// Responder side. Returns the datagrams to send back (a NoiseResp or nothing).
 #[allow(clippy::too_many_arguments)]
-async fn accept_key_ready_at(
+async fn accept_noise_init_at(
     state: &Arc<UdpSocketState>,
-    identity: &NodeIdentity,
+    local_node: NodeIdentifier,
+    peer_node: NodeIdentifier,
+    peer_addr: SocketAddr,
+    binding: &UdpBinding,
+    packet: &[u8],
+    header: UdpPacketHeader,
+    now: Instant,
+) -> io::Result<Vec<Vec<u8>>> {
+    if packet.len() != NOISE_INIT_DATAGRAM_LEN {
+        record_udp_kex(UdpKexEvent::InitDecryptFailed);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed udp noise init",
+        ));
+    }
+    let mut exchanges = state.exchanges.lock().await;
+    if let Some(exchange) = exchanges.get_mut(&peer_node) {
+        // (a) A retransmit of the init already answered: resend the cached
+        //     response, paced, with no new crypto.
+        if let Some(candidate) = exchange.responder.as_mut()
+            && candidate.handshake_id == header.seq
+            && candidate.init_packet == packet
+            && !candidate.expired(now)
+        {
+            if candidate.take_resend(now) {
+                record_udp_kex(UdpKexEvent::RespResent);
+                return Ok(vec![candidate.resp_packet.clone()]);
+            }
+            return Ok(Vec::new());
+        }
+    }
+    // (b) Simultaneous initiation: the lower node id is the preferred
+    //     initiator and keeps its own init; it never answers the higher
+    //     node's. Decided now, acted on once msg1 is authenticated below.
+    let keeps_own_init = local_node < peer_node
+        && exchanges
+            .get(&peer_node)
+            .is_some_and(|exchange| exchange.initiator.is_some());
+
+    // (c) msg1 proves possession of the PSK. No Diffie-Hellman yet.
+    let prologue = noise_prologue(peer_node, local_node, header.seq);
+    let mut handshake = noise_builder(&prologue, binding.psk())?
+        .build_responder()
+        .map_err(noise_error)?;
+    let mut payload = [0u8; NOISE_MSG1_LEN];
+    let payload_len =
+        match handshake.read_message(&packet[HEADER_LEN + UDP_BINDING_ID_LEN..], &mut payload) {
+            Ok(len) => len,
+            Err(error) => {
+                record_udp_kex(UdpKexEvent::InitDecryptFailed);
+                debug!(
+                    peer = %peer_node,
+                    source = %peer_addr,
+                    error = %error,
+                    "rejected udp noise init: decryption failed"
+                );
+                return Err(noise_error(error));
+            }
+        };
+    if payload_len != NOISE_INIT_PAYLOAD_LEN {
+        record_udp_kex(UdpKexEvent::InitDecryptFailed);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "udp noise init payload is not a timestamp",
+        ));
+    }
+    let mut timestamp = [0u8; NOISE_INIT_PAYLOAD_LEN];
+    timestamp.copy_from_slice(&payload[..NOISE_INIT_PAYLOAD_LEN]);
+    let timestamp_ns = u64::from_be_bytes(timestamp);
+
+    if keeps_own_init {
+        record_udp_kex(UdpKexEvent::InitIgnored);
+        debug!(
+            local = %local_node,
+            peer = %peer_node,
+            handshake_id = header.seq,
+            "ignoring udp noise init from the higher node while our own is pending"
+        );
+        // An authentic, fresh init from the address we dial shows the path
+        // is open right now: put our own init on the wire again (paced) for
+        // the higher node to yield to. The watermark stays put, since this
+        // init is not answered, and nothing goes to any other source.
+        if let Some(exchange) = exchanges.get_mut(&peer_node)
+            && let Some(initiator) = &exchange.initiator
+            && exchange.peer_addr == Some(peer_addr)
+            && binding.init_timestamp_is_fresh(timestamp_ns)
+            && exchange.init_budget.resend_early(now)
+        {
+            record_udp_kex(UdpKexEvent::InitSent);
+            return Ok(vec![initiator.packet.clone()]);
+        }
+        return Ok(Vec::new());
+    }
+
+    // (d) Replay guard: every accepted init on this binding is newer.
+    if !binding.accept_init_timestamp_ns(timestamp_ns) {
+        record_udp_kex(UdpKexEvent::InitReplayed);
+        debug!(
+            peer = %peer_node,
+            source = %peer_addr,
+            handshake_id = header.seq,
+            "ignored replayed udp noise init"
+        );
+        return Ok(Vec::new());
+    }
+
+    let exchange = exchanges.entry(peer_node).or_default();
+    // (e) Only reachable on the higher node (b returned otherwise): give up
+    //     our own init in favour of the lower node's authenticated one.
+    if exchange.initiator.take().is_some() {
+        record_udp_kex(UdpKexEvent::InitYielded);
+        exchange.init_budget.reset();
+        debug!(
+            local = %local_node,
+            peer = %peer_node,
+            "yielding our udp noise init to the lower node's"
+        );
+    }
+
+    // (f) msg2: the only Diffie-Hellman on the responder.
+    let mut msg2 = [0u8; NOISE_MSG2_LEN];
+    let len = handshake
+        .write_message(&[], &mut msg2)
+        .map_err(noise_error)?;
+    if len != NOISE_MSG2_LEN || !handshake.is_handshake_finished() {
+        return Err(io::Error::other(
+            "udp noise response has an unexpected shape",
+        ));
+    }
+    let exchange_id = noise_exchange_id(&handshake);
+    let (initiator_to_responder, responder_to_initiator) = handshake.dangerously_get_raw_split();
+    let resp_packet = build_noise_resp(local_node, peer_node, header.seq, &msg2);
+    exchange.responder = Some(NoiseResponderCandidate {
+        handshake_id: header.seq,
+        init_packet: packet.to_vec(),
+        resp_packet: resp_packet.clone(),
+        exchange_id,
+        seal_key: responder_to_initiator,
+        open_key: initiator_to_responder,
+        created_at: now,
+        last_resp_sent: now,
+        resp_resends: 0,
+    });
+    record_udp_kex(UdpKexEvent::RespSent);
+    debug!(
+        local = %local_node,
+        peer = %peer_node,
+        handshake_id = header.seq,
+        exchange_id,
+        "answered udp noise init"
+    );
+    state.notify_exchange_retransmit();
+    Ok(vec![resp_packet])
+}
+
+/// Initiator side. A matching response completes the handshake at once.
+async fn accept_noise_resp(
+    state: &Arc<UdpSocketState>,
     local_node: NodeIdentifier,
     peer_node: NodeIdentifier,
     peer_addr: SocketAddr,
     packet: &[u8],
     header: UdpPacketHeader,
-    now: Instant,
-) -> io::Result<(Vec<Vec<u8>>, Option<PromoteSession>)> {
+) -> io::Result<Option<PromoteSession>> {
     let mut exchanges = state.exchanges.lock().await;
-    let exchange = exchanges.entry(peer_node).or_default();
-    let Some((exchange_id, candidate_peer_addr)) = exchange
-        .candidate
-        .as_ref()
-        .map(|candidate| (candidate.exchange_id, candidate.peer_addr))
-    else {
-        let buffered = buffer_early_ready(exchange, packet);
-        if buffered {
-            record_udp_kex(UdpKexEvent::ReadyBuffered);
-        }
-        if let Some(suppressed) = exchange.stale_ready.log.record(now) {
-            debug!(
+    let (exchange_id, seal_key, open_key) = {
+        let Some(initiator) = exchanges
+            .get_mut(&peer_node)
+            .and_then(|exchange| exchange.initiator.as_mut())
+            .filter(|initiator| initiator.handshake_id == header.seq)
+        else {
+            record_udp_kex(UdpKexEvent::RespUnexpected);
+            trace!(
                 local = %local_node,
                 peer = %peer_node,
-                received_exchange_id = header.seq,
-                buffered,
-                suppressed,
-                "buffering udp key ready before a candidate exists"
+                handshake_id = header.seq,
+                "ignored udp noise response without a matching init"
             );
-        }
-        if !buffered {
-            return Ok((Vec::new(), None));
-        }
-        let packets = exchange_packets_due(exchange, now, local_node, peer_node);
-        state.notify_exchange_retransmit();
-        return Ok((packets, None));
-    };
-
-    if exchange_id != header.seq {
-        let source_matches = candidate_peer_addr == peer_addr;
-        let restart_allowed =
-            local_node < peer_node && exchange.stale_ready.take_restart(source_matches);
-        if restart_allowed {
-            record_udp_kex(UdpKexEvent::ReadyRestart);
-            restart_lower_node_exchange(exchange, identity, peer_node)?;
-            let suppressed = exchange.stale_ready.log.force(now);
-            debug!(
-                local = %local_node,
-                peer = %peer_node,
-                previous_exchange_id = exchange_id,
-                received_exchange_id = header.seq,
-                suppressed,
-                "restarting udp key exchange after stale key ready"
-            );
-            let packets = exchange_packets_due(exchange, now, local_node, peer_node);
-            state.notify_exchange_retransmit();
-            return Ok((packets, None));
-        }
-        record_udp_kex(UdpKexEvent::ReadyStale);
-        let buffered = if local_node > peer_node && source_matches {
-            buffer_early_ready(exchange, packet)
-        } else {
-            false
+            return Ok(None);
         };
-        if buffered {
-            record_udp_kex(UdpKexEvent::ReadyBuffered);
+        if packet.len() != NOISE_RESP_DATAGRAM_LEN {
+            record_udp_kex(UdpKexEvent::RespDecryptFailed);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed udp noise response",
+            ));
         }
-        if let Some(suppressed) = exchange.stale_ready.log.record(now) {
+        let mut payload = [0u8; NOISE_MSG2_LEN];
+        if let Err(error) = initiator
+            .handshake
+            .read_message(&packet[HEADER_LEN..], &mut payload)
+        {
+            record_udp_kex(UdpKexEvent::RespDecryptFailed);
             debug!(
-                local = %local_node,
                 peer = %peer_node,
-                expected_exchange_id = exchange_id,
-                received_exchange_id = header.seq,
-                source_matches,
-                restart_rate_limited = local_node < peer_node && source_matches,
-                buffered,
-                suppressed,
-                "ignoring udp key ready for a stale exchange"
+                source = %peer_addr,
+                error = %error,
+                "rejected udp noise response: decryption failed"
             );
+            return Err(noise_error(error));
         }
-        return Ok((Vec::new(), None));
-    }
-
-    accept_ready_packet(exchange, local_node, peer_node, packet, header)?;
-    record_udp_kex(UdpKexEvent::ReadyAccepted);
-    if let Some(candidate) = exchange.candidate.as_mut() {
-        candidate.peer_addr = peer_addr;
-    }
-    let packets = exchange_packets_due(exchange, now, local_node, peer_node);
-    let promote = promote_if_ready(exchange, local_node, peer_node);
-    if promote.is_none() {
-        state.notify_exchange_retransmit();
-    }
-    Ok((packets, promote))
+        if !initiator.handshake.is_handshake_finished() {
+            record_udp_kex(UdpKexEvent::RespDecryptFailed);
+            return Err(io::Error::other("udp noise handshake did not finish"));
+        }
+        let exchange_id = noise_exchange_id(&initiator.handshake);
+        let (initiator_to_responder, responder_to_initiator) =
+            initiator.handshake.dangerously_get_raw_split();
+        (exchange_id, initiator_to_responder, responder_to_initiator)
+    };
+    let Some(exchange) = exchanges.remove(&peer_node) else {
+        return Ok(None);
+    };
+    trace!(
+        local = %local_node,
+        peer = %peer_node,
+        exchange_id,
+        "udp noise handshake complete (initiator)"
+    );
+    Ok(Some(PromoteSession {
+        peer_node,
+        peer_addr,
+        is_dialer: exchange.local_initiated,
+        exchange_id,
+        seal_key,
+        open_key,
+        accepted_seq: None,
+        waiters: exchange.waiters,
+    }))
 }
 
-fn buffer_early_ready(exchange: &mut PeerKeyExchange, packet: &[u8]) -> bool {
-    let duplicate = exchange
-        .early_ready
-        .iter()
-        .any(|buffered| buffered.as_slice() == packet);
-    if duplicate || exchange.early_ready.len() >= 4 {
-        return false;
-    }
-    exchange.early_ready.push(packet.to_vec());
-    true
+/// Promotes the responder candidate. The caller has authenticated a Data
+/// packet under its open key and removes the exchange entry afterwards.
+fn confirm_responder_candidate(
+    exchange: &mut PeerNoiseExchange,
+    peer_node: NodeIdentifier,
+    peer_addr: SocketAddr,
+) -> Option<PromoteSession> {
+    let candidate = exchange.responder.take()?;
+    exchange.initiator = None;
+    record_udp_kex(UdpKexEvent::CandidateConfirmed);
+    trace!(
+        peer = %peer_node,
+        exchange_id = candidate.exchange_id,
+        "udp noise candidate confirmed by data"
+    );
+    Some(PromoteSession {
+        peer_node,
+        peer_addr,
+        is_dialer: exchange.local_initiated,
+        exchange_id: candidate.exchange_id,
+        seal_key: candidate.seal_key,
+        open_key: candidate.open_key,
+        accepted_seq: None,
+        waiters: std::mem::take(&mut exchange.waiters),
+    })
 }
 
 async fn decrypt_with_candidate_data(
@@ -2148,250 +2160,162 @@ async fn decrypt_with_candidate_data(
     header: UdpPacketHeader,
     peer_addr: SocketAddr,
 ) -> io::Result<Option<(Arc<UdpCryptoSession>, Vec<u8>)>> {
-    let (plaintext, packets, promote) = {
+    let (plaintext, mut promote) = {
         let mut exchanges = state.exchanges.lock().await;
         let Some(exchange) = exchanges.get_mut(&header.src) else {
             return Ok(None);
         };
-        let Some(candidate) = exchange.candidate.as_mut() else {
+        let Some(candidate) = exchange.responder.as_ref() else {
             return Ok(None);
         };
-        let plaintext = match decrypt_packet_with_key(&candidate.open_key, packet, header) {
-            Ok(plaintext) => plaintext,
-            Err(_) => return Ok(None),
+        let Ok(plaintext) = decrypt_packet_with_key(&candidate.open_key, packet, header) else {
+            return Ok(None);
         };
-        // Only a successfully decrypted packet may pin the exchange's peer
-        // address (retransmit destination).
-        exchange.peer_addr = Some(peer_addr);
-        candidate.ready_received = true;
-        candidate.peer_addr = peer_addr;
-        let packets = exchange_packets_due(exchange, Instant::now(), inner.self_id(), header.src);
-        let promote = promote_if_ready(exchange, inner.self_id(), header.src);
-        (plaintext, packets, promote)
-    };
-
-    send_exchange_packets_before_promote(state, header.src, peer_addr, packets).await;
-    let Some(mut promote) = promote else {
-        return Ok(None);
+        // Only an authenticated packet may pin the session's peer address.
+        let Some(promote) = confirm_responder_candidate(exchange, header.src, peer_addr) else {
+            return Ok(None);
+        };
+        exchanges.remove(&header.src);
+        (plaintext, promote)
     };
     promote.accepted_seq = Some(header.seq);
     let session = promote_exchange(inner, state, promote).await?;
     Ok(Some((session, plaintext)))
 }
 
-fn ensure_local_offer(
-    exchange: &mut PeerKeyExchange,
-    identity: &NodeIdentity,
-    peer_node: NodeIdentifier,
-) -> io::Result<()> {
-    let needs_offer = exchange.local.is_none()
-        || (exchange.candidate.is_none()
-            && exchange
-                .local
-                .as_ref()
-                .is_some_and(|local| local.private_key.is_none()));
-    if needs_offer {
-        replace_local_offer(exchange, identity, peer_node)?;
-    }
-    Ok(())
-}
-
-fn replace_local_offer(
-    exchange: &mut PeerKeyExchange,
-    identity: &NodeIdentity,
-    peer_node: NodeIdentifier,
-) -> io::Result<()> {
-    exchange.local = Some(new_local_offer(identity, peer_node)?);
-    exchange.send_budget.offer.reset();
-    exchange.send_budget.ready.reset();
-    Ok(())
-}
-
-fn restart_lower_node_exchange(
-    exchange: &mut PeerKeyExchange,
-    identity: &NodeIdentity,
-    peer_node: NodeIdentifier,
-) -> io::Result<()> {
-    exchange.peer = None;
-    exchange.candidate = None;
-    exchange.early_ready.clear();
-    exchange.local_initiated = true;
-    replace_local_offer(exchange, identity, peer_node)
-}
-
-fn should_defer_higher_peer_offer(
-    exchange: &PeerKeyExchange,
+fn new_noise_initiator(
     local_node: NodeIdentifier,
     peer_node: NodeIdentifier,
-) -> bool {
-    local_node < peer_node
-        && exchange
-            .candidate
-            .as_ref()
-            .is_some_and(|candidate| !candidate.promoted)
-}
-
-fn new_local_offer(
-    identity: &NodeIdentity,
-    peer_node: NodeIdentifier,
-) -> io::Result<LocalKeyOffer> {
-    let (private_key, public_key) = generate_ephemeral_keypair()?;
-    let offer_id = rand::random::<u64>().max(1);
-    let packet = build_key_offer(identity, peer_node, offer_id, &public_key)?;
+    binding: &UdpBinding,
+    wall_ns: u64,
+) -> io::Result<NoiseInitiator> {
+    let handshake_id = rand::random::<u64>().max(1);
+    let prologue = noise_prologue(local_node, peer_node, handshake_id);
+    let mut handshake = noise_builder(&prologue, binding.psk())?
+        .build_initiator()
+        .map_err(noise_error)?;
+    let timestamp = binding.next_init_timestamp_ns(wall_ns);
+    let mut msg1 = [0u8; NOISE_MSG1_LEN];
+    let len = handshake
+        .write_message(&timestamp.to_be_bytes(), &mut msg1)
+        .map_err(noise_error)?;
+    if len != NOISE_MSG1_LEN {
+        return Err(io::Error::other(format!(
+            "udp noise init is {len} bytes, expected {NOISE_MSG1_LEN}"
+        )));
+    }
+    let binding_id = binding.binding_id();
+    let packet = build_noise_init(local_node, peer_node, handshake_id, &binding_id, &msg1);
     debug!(
-        local = %identity.node_id(),
+        local = %local_node,
         peer = %peer_node,
-        offer_id,
-        offer_bytes = packet.len(),
-        "built udp key offer"
+        handshake_id,
+        "built udp noise init"
     );
-    Ok(LocalKeyOffer {
-        offer_id,
-        private_key: Some(private_key),
-        public_key,
+    Ok(NoiseInitiator {
+        handshake_id,
+        binding_id,
+        handshake,
         packet,
     })
 }
 
-fn derive_candidate(
-    exchange: &mut PeerKeyExchange,
+/// Binds both node ids and the cleartext handshake id: a NoiseInit replayed
+/// between other nodes, or with its header id rewritten, fails msg1.
+fn noise_prologue(
+    initiator: NodeIdentifier,
+    responder: NodeIdentifier,
+    handshake_id: u64,
+) -> Vec<u8> {
+    let mut prologue = Vec::with_capacity(NOISE_PROLOGUE_DOMAIN.len() + 12);
+    prologue.extend_from_slice(NOISE_PROLOGUE_DOMAIN);
+    prologue.extend_from_slice(&initiator.to_be_bytes());
+    prologue.extend_from_slice(&responder.to_be_bytes());
+    prologue.extend_from_slice(&handshake_id.to_be_bytes());
+    prologue
+}
+
+fn noise_builder<'a>(
+    prologue: &'a [u8],
+    psk: &'a [u8; UDP_BINDING_PSK_LEN],
+) -> io::Result<snow::Builder<'a>> {
+    let params: snow::params::NoiseParams = NOISE_PATTERN.parse().map_err(noise_error)?;
+    snow::Builder::new(params)
+        .prologue(prologue)
+        .map_err(noise_error)?
+        .psk(0, psk)
+        .map_err(noise_error)
+}
+
+fn noise_error(error: snow::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("noise: {error}"))
+}
+
+fn noise_exchange_id(handshake: &snow::HandshakeState) -> u64 {
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&handshake.get_handshake_hash()[..8]);
+    u64::from_be_bytes(id).max(1)
+}
+
+fn noise_init_binding_id(packet: &[u8]) -> Option<UdpBindingId> {
+    if packet.len() != NOISE_INIT_DATAGRAM_LEN {
+        return None;
+    }
+    let mut binding_id = [0u8; UDP_BINDING_ID_LEN];
+    binding_id.copy_from_slice(&packet[HEADER_LEN..HEADER_LEN + UDP_BINDING_ID_LEN]);
+    Some(binding_id)
+}
+
+fn build_noise_init(
     local_node: NodeIdentifier,
     peer_node: NodeIdentifier,
-    peer_addr: SocketAddr,
-) -> io::Result<KeyCandidate> {
-    let local = exchange
-        .local
-        .as_mut()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing local udp key offer"))?;
-    let peer = exchange
-        .peer
-        .as_ref()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing peer udp key offer"))?;
-    let private_key = local.private_key.take().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "udp local key offer was already consumed",
-        )
-    })?;
-    let ordered = ordered_offer_material(local_node, peer_node, local, peer);
-    let exchange_id = exchange_id(&ordered);
-    let keys = derive_key_material(private_key, &peer.public_key, &ordered)?;
-    let (seal_key, open_key) = if local_node < peer_node {
-        (keys.low_to_high, keys.high_to_low)
-    } else {
-        (keys.high_to_low, keys.low_to_high)
+    handshake_id: u64,
+    binding_id: &UdpBindingId,
+    msg1: &[u8],
+) -> Vec<u8> {
+    let header = UdpPacketHeader {
+        kind: UdpPacketKind::NoiseInit,
+        src: local_node,
+        dst: peer_node,
+        seq: handshake_id,
     };
-    let ready_packet = build_key_ready(
-        local_node,
-        peer_node,
-        exchange_id,
-        local.offer_id,
-        peer.offer_id,
-        &seal_key,
-    )?;
-    Ok(KeyCandidate {
-        exchange_id,
-        peer_addr,
-        seal_key,
-        open_key,
-        ready_packet,
-        ready_received: false,
-        promoted: false,
-    })
+    let mut packet = Vec::with_capacity(NOISE_INIT_DATAGRAM_LEN);
+    packet.extend_from_slice(&header.encode());
+    packet.extend_from_slice(binding_id);
+    packet.extend_from_slice(msg1);
+    packet
 }
 
-fn accept_buffered_ready(
-    exchange: &mut PeerKeyExchange,
+fn build_noise_resp(
     local_node: NodeIdentifier,
     peer_node: NodeIdentifier,
-) {
-    let early = std::mem::take(&mut exchange.early_ready);
-    for packet in early {
-        let Ok(header) = UdpPacketHeader::decode(&packet) else {
-            continue;
-        };
-        if header.kind != UdpPacketKind::KeyReady
-            || header.src != peer_node
-            || header.dst != local_node
-        {
-            continue;
-        }
-        let _ = accept_ready_packet(exchange, local_node, peer_node, &packet, header);
-    }
+    handshake_id: u64,
+    msg2: &[u8],
+) -> Vec<u8> {
+    let header = UdpPacketHeader {
+        kind: UdpPacketKind::NoiseResp,
+        src: local_node,
+        dst: peer_node,
+        seq: handshake_id,
+    };
+    let mut packet = Vec::with_capacity(NOISE_RESP_DATAGRAM_LEN);
+    packet.extend_from_slice(&header.encode());
+    packet.extend_from_slice(msg2);
+    packet
 }
 
-fn accept_ready_packet(
-    exchange: &mut PeerKeyExchange,
-    local_node: NodeIdentifier,
-    peer_node: NodeIdentifier,
-    packet: &[u8],
-    header: UdpPacketHeader,
-) -> io::Result<()> {
-    let local = exchange
-        .local
-        .as_ref()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing local udp key offer"))?;
-    let peer = exchange
-        .peer
-        .as_ref()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing peer udp key offer"))?;
-    let candidate = exchange
-        .candidate
-        .as_mut()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing udp key candidate"))?;
-    open_key_ready(
-        &candidate.open_key,
-        packet,
-        header,
-        peer_node,
-        local_node,
-        candidate.exchange_id,
-        peer.offer_id,
-        local.offer_id,
-    )?;
-    candidate.ready_received = true;
-    Ok(())
+fn is_legacy_kex_datagram(packet: &[u8]) -> bool {
+    packet.len() >= HEADER_LEN
+        && packet[..4] == MAGIC
+        && matches!(packet[16], LEGACY_KEY_OFFER_KIND | LEGACY_KEY_READY_KIND)
 }
 
-fn exchange_packets_due(
-    exchange: &mut PeerKeyExchange,
-    now: Instant,
-    local_node: NodeIdentifier,
-    peer_node: NodeIdentifier,
-) -> Vec<Vec<u8>> {
-    if exchange
-        .candidate
-        .as_ref()
-        .is_some_and(|candidate| candidate.promoted)
-    {
-        return Vec::new();
-    }
-    let mut packets = Vec::new();
-    if let Some(local) = &exchange.local {
-        if exchange.send_budget.offer.should_send(
-            now,
-            local_node,
-            peer_node,
-            UdpPacketKind::KeyOffer,
-            local.offer_id,
-        ) {
-            record_udp_kex(UdpKexEvent::OfferSent);
-            packets.push(local.packet.clone());
-        }
-    }
-    if let Some(candidate) = &exchange.candidate {
-        if exchange.send_budget.ready.should_send(
-            now,
-            local_node,
-            peer_node,
-            UdpPacketKind::KeyReady,
-            candidate.exchange_id,
-        ) {
-            record_udp_kex(UdpKexEvent::ReadySent);
-            packets.push(candidate.ready_packet.clone());
-        }
-    }
-    packets
+fn unix_time_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 impl HandshakePacketBudget {
@@ -2418,6 +2342,24 @@ impl HandshakePacketBudget {
         };
         now.saturating_duration_since(first_sent) >= UDP_KEX_MAX_RETRANSMIT_AGE
             || self.retransmits >= UDP_KEX_MAX_RETRANSMITS
+    }
+
+    /// Sends outside the backoff schedule when something shows the init is
+    /// still wanted (a redial joining it, the peer's own init arriving):
+    /// allowed once the last send is a base interval old and the budget is
+    /// not spent. It counts as a retransmit.
+    fn resend_early(&mut self, now: Instant) -> bool {
+        let Some(last_sent) = self.last_sent else {
+            return false;
+        };
+        if self.is_spent(now)
+            || now.saturating_duration_since(last_sent) < UDP_KEX_RETRANSMIT_INTERVAL
+        {
+            return false;
+        }
+        self.last_sent = Some(now);
+        self.retransmits += 1;
+        true
     }
 
     fn should_send(
@@ -2510,8 +2452,8 @@ fn kex_retransmit_jitter(
         ^ (u64::from(retransmits) << 16)
         ^ match kind {
             UdpPacketKind::Data => 0x9e37,
-            UdpPacketKind::KeyOffer => 0xbf58,
-            UdpPacketKind::KeyReady => 0x94d0,
+            UdpPacketKind::NoiseInit => 0xbf58,
+            UdpPacketKind::NoiseResp => 0x94d0,
         };
     value ^= value >> 30;
     value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -2529,42 +2471,14 @@ fn duration_div(duration: Duration, divisor: u32) -> Duration {
     Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
 }
 
-fn promote_if_ready(
-    exchange: &mut PeerKeyExchange,
-    local_node: NodeIdentifier,
-    peer_node: NodeIdentifier,
-) -> Option<PromoteSession> {
-    let candidate = exchange.candidate.as_mut()?;
-    if !candidate.ready_received || candidate.promoted {
-        return None;
-    }
-    candidate.promoted = true;
-    let promote = PromoteSession {
-        peer_node,
-        peer_addr: candidate.peer_addr,
-        is_dialer: exchange.local_initiated,
-        seal_key: candidate.seal_key,
-        open_key: candidate.open_key,
-        accepted_seq: None,
-        waiters: std::mem::take(&mut exchange.waiters),
-    };
-    trace!(
-        peer = %peer_node,
-        local = %local_node,
-        exchange_id = candidate.exchange_id,
-        "udp symmetric key exchange ready"
-    );
-    Some(promote)
-}
-
 async fn send_exchange_packets(
     state: &Arc<UdpSocketState>,
     peer_node: NodeIdentifier,
     peer_addr: SocketAddr,
     packets: Vec<Vec<u8>>,
 ) -> io::Result<()> {
-    // One undeliverable datagram (for example an oversized Offer) must not
-    // keep the Ready behind it from being sent, nor fail the batch: only a
+    // One undeliverable datagram must not keep the ones behind it from
+    // being sent, nor fail the batch: only a
     // batch of which nothing went out is an error.
     let mut first_error = None;
     let mut sent_any = false;
@@ -2625,13 +2539,14 @@ async fn promote_exchange(
         peer_node,
         peer_addr,
         is_dialer,
+        exchange_id,
         seal_key,
         open_key,
         accepted_seq,
         waiters,
     } = promote;
     record_udp_kex(UdpKexEvent::ExchangePromoted);
-    debug!(peer = %peer_node, %peer_addr, is_dialer, "udp key exchange promoted");
+    debug!(peer = %peer_node, %peer_addr, is_dialer, exchange_id, "udp noise handshake promoted");
     let result = install_session(
         inner,
         state,
@@ -2652,244 +2567,10 @@ async fn promote_exchange(
             completion_result
                 .as_ref()
                 .map(|_| ())
-                .map_err(|e| io::Error::new(e.kind(), format!("udp key exchange failed: {e}"))),
+                .map_err(|e| io::Error::new(e.kind(), format!("udp noise handshake failed: {e}"))),
         );
     }
     result
-}
-
-#[derive(Debug)]
-struct UdpHandshakeBody {
-    ephemeral_public: Vec<u8>,
-    cert_chain: Vec<CertificateDer<'static>>,
-    signature_scheme: u16,
-    signature: Vec<u8>,
-}
-
-impl UdpHandshakeBody {
-    fn encode(&self, header: UdpPacketHeader) -> io::Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(HEADER_LEN + 256 + self.signature.len());
-        out.extend_from_slice(&header.encode());
-        put_vec_u16(&mut out, &self.ephemeral_public)?;
-        put_u16(&mut out, self.cert_chain.len())?;
-        for cert in &self.cert_chain {
-            put_vec_u16(&mut out, cert.as_ref())?;
-        }
-        out.extend_from_slice(&self.signature_scheme.to_be_bytes());
-        put_vec_u16(&mut out, &self.signature)?;
-        Ok(out)
-    }
-
-    fn decode(packet: &[u8]) -> io::Result<Self> {
-        let mut reader = PacketReader::new(
-            packet
-                .get(HEADER_LEN..)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "short udp packet"))?,
-        );
-        let ephemeral_public = reader.read_vec_u16()?;
-        if ephemeral_public.len() != X25519_PUBLIC_KEY_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bad udp ephemeral public key length",
-            ));
-        }
-        let cert_count = reader.read_u16()? as usize;
-        if cert_count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "udp handshake missing certificate chain",
-            ));
-        }
-        let mut cert_chain = Vec::with_capacity(cert_count);
-        for _ in 0..cert_count {
-            cert_chain.push(CertificateDer::from(reader.read_vec_u16()?));
-        }
-        let signature_scheme = reader.read_u16()?;
-        let signature = reader.read_vec_u16()?;
-        if signature.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "udp handshake missing signature",
-            ));
-        }
-        reader.finish()?;
-        Ok(Self {
-            ephemeral_public,
-            cert_chain,
-            signature_scheme,
-            signature,
-        })
-    }
-}
-
-struct PacketReader<'a> {
-    input: &'a [u8],
-    offset: usize,
-}
-
-impl<'a> PacketReader<'a> {
-    fn new(input: &'a [u8]) -> Self {
-        Self { input, offset: 0 }
-    }
-
-    fn read_u16(&mut self) -> io::Result<u16> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn read_vec_u16(&mut self) -> io::Result<Vec<u8>> {
-        let len = self.read_u16()? as usize;
-        Ok(self.take(len)?.to_vec())
-    }
-
-    fn finish(&self) -> io::Result<()> {
-        if self.offset == self.input.len() {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "trailing bytes in udp handshake",
-            ))
-        }
-    }
-
-    fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
-        let end = self.offset.checked_add(len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "udp handshake length overflow")
-        })?;
-        let bytes = self
-            .input
-            .get(self.offset..end)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "short udp handshake"))?;
-        self.offset = end;
-        Ok(bytes)
-    }
-}
-
-fn put_u16(out: &mut Vec<u8>, value: usize) -> io::Result<()> {
-    let value = u16::try_from(value).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "udp handshake field exceeds u16 length",
-        )
-    })?;
-    out.extend_from_slice(&value.to_be_bytes());
-    Ok(())
-}
-
-fn put_vec_u16(out: &mut Vec<u8>, value: &[u8]) -> io::Result<()> {
-    put_u16(out, value.len())?;
-    out.extend_from_slice(value);
-    Ok(())
-}
-
-fn build_key_offer(
-    identity: &NodeIdentity,
-    peer_node: NodeIdentifier,
-    offer_id: u64,
-    public_key: &[u8],
-) -> io::Result<Vec<u8>> {
-    let transcript = offer_transcript(identity.node_id(), peer_node, offer_id, public_key);
-    let signed = sign_transcript(identity, &transcript)?;
-    let body = UdpHandshakeBody {
-        ephemeral_public: public_key.to_vec(),
-        cert_chain: identity.chain().to_vec(),
-        signature_scheme: signed.scheme,
-        signature: signed.signature,
-    };
-    body.encode(UdpPacketHeader {
-        kind: UdpPacketKind::KeyOffer,
-        src: identity.node_id(),
-        dst: peer_node,
-        seq: offer_id,
-    })
-}
-
-fn build_key_ready(
-    local_node: NodeIdentifier,
-    peer_node: NodeIdentifier,
-    exchange_id: u64,
-    local_offer_id: u64,
-    peer_offer_id: u64,
-    seal_key: &[u8; 32],
-) -> io::Result<Vec<u8>> {
-    let header = UdpPacketHeader {
-        kind: UdpPacketKind::KeyReady,
-        src: local_node,
-        dst: peer_node,
-        seq: exchange_id,
-    };
-    let header_bytes = header.encode();
-    let mut plaintext = ready_plaintext(
-        local_node,
-        peer_node,
-        exchange_id,
-        local_offer_id,
-        peer_offer_id,
-    );
-    let key = aead_key(seal_key)?;
-    let nonce = packet_nonce(header.kind, header.src, header.dst, header.seq)?;
-    key.seal_in_place_append_tag(nonce, Aad::from(header_bytes), &mut plaintext)
-        .map_err(|_| io::Error::other("udp key ready encryption failed"))?;
-    let mut packet = Vec::with_capacity(HEADER_LEN + plaintext.len());
-    packet.extend_from_slice(&header_bytes);
-    packet.extend_from_slice(&plaintext);
-    Ok(packet)
-}
-
-fn open_key_ready(
-    open_key: &[u8; 32],
-    packet: &[u8],
-    header: UdpPacketHeader,
-    expected_src: NodeIdentifier,
-    expected_dst: NodeIdentifier,
-    expected_exchange_id: u64,
-    expected_sender_offer_id: u64,
-    expected_receiver_offer_id: u64,
-) -> io::Result<()> {
-    if header.kind != UdpPacketKind::KeyReady
-        || header.src != expected_src
-        || header.dst != expected_dst
-        || header.seq != expected_exchange_id
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "udp key ready header mismatch",
-        ));
-    }
-    let plaintext = decrypt_packet_with_key(open_key, packet, header)?;
-    let expected = ready_plaintext(
-        expected_src,
-        expected_dst,
-        expected_exchange_id,
-        expected_sender_offer_id,
-        expected_receiver_offer_id,
-    );
-    if plaintext != expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "udp key ready transcript mismatch",
-        ));
-    }
-    Ok(())
-}
-
-fn ready_plaintext(
-    src: NodeIdentifier,
-    dst: NodeIdentifier,
-    exchange_id: u64,
-    sender_offer_id: u64,
-    receiver_offer_id: u64,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(48);
-    out.extend_from_slice(KEX_TRANSCRIPT_DOMAIN);
-    out.extend_from_slice(b":ready:");
-    out.extend_from_slice(&src.to_be_bytes());
-    out.extend_from_slice(&dst.to_be_bytes());
-    out.extend_from_slice(&exchange_id.to_be_bytes());
-    out.extend_from_slice(&sender_offer_id.to_be_bytes());
-    out.extend_from_slice(&receiver_offer_id.to_be_bytes());
-    out
 }
 
 fn decrypt_packet_with_key(
@@ -2917,244 +2598,6 @@ fn decrypt_packet_with_key(
     );
     let plaintext = decrypt_result?;
     Ok(plaintext.to_vec())
-}
-
-struct SignedTranscript {
-    scheme: u16,
-    signature: Vec<u8>,
-}
-
-fn sign_transcript(identity: &NodeIdentity, transcript: &[u8]) -> io::Result<SignedTranscript> {
-    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(identity.key())
-        .map_err(|e| io::Error::other(format!("udp signing key: {e}")))?;
-    let signer = signing_key
-        .choose_scheme(SUPPORTED_SIGNATURE_SCHEMES)
-        .ok_or_else(|| io::Error::other("udp signing key has no supported signature scheme"))?;
-    let scheme = signature_scheme_code(signer.scheme())?;
-    let signature = signer
-        .sign(transcript)
-        .map_err(|e| io::Error::other(format!("udp transcript sign: {e}")))?;
-    Ok(SignedTranscript { scheme, signature })
-}
-
-fn verify_peer_identity(
-    identity: &NodeIdentity,
-    chain: &[CertificateDer<'static>],
-    expected_node: NodeIdentifier,
-) -> io::Result<()> {
-    tls::verify_peer_cert_chain(identity.roots().clone(), chain).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("udp peer certificate chain: {e}"),
-        )
-    })?;
-    let node = parse_peer_cn(chain).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("udp peer certificate identity: {e}"),
-        )
-    })?;
-    if node != expected_node {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("udp certificate CN {node} did not match packet source {expected_node}"),
-        ));
-    }
-    Ok(())
-}
-
-fn verify_transcript_signature(
-    chain: &[CertificateDer<'static>],
-    scheme: u16,
-    transcript: &[u8],
-    sig: &[u8],
-) -> io::Result<()> {
-    let leaf = chain.first().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "udp handshake missing certificate leaf",
-        )
-    })?;
-    let (_, parsed) = X509Certificate::from_der(leaf.as_ref()).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("udp peer certificate parse: {e}"),
-        )
-    })?;
-    let alg = signature_verification_algorithm(scheme)?;
-    let public_key = &parsed.tbs_certificate.subject_pki.subject_public_key.data;
-    signature::UnparsedPublicKey::new(alg, public_key)
-        .verify(transcript, sig)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad udp handshake signature"))
-}
-
-fn signature_scheme_code(scheme: SignatureScheme) -> io::Result<u16> {
-    match scheme {
-        SignatureScheme::RSA_PKCS1_SHA256 => Ok(0x0401),
-        SignatureScheme::ECDSA_NISTP256_SHA256 => Ok(0x0403),
-        SignatureScheme::ECDSA_NISTP384_SHA384 => Ok(0x0503),
-        SignatureScheme::ECDSA_NISTP521_SHA512 => Ok(0x0603),
-        SignatureScheme::RSA_PSS_SHA256 => Ok(0x0804),
-        SignatureScheme::ED25519 => Ok(0x0807),
-        _ => Err(io::Error::other("unsupported udp signature scheme")),
-    }
-}
-
-fn signature_verification_algorithm(
-    scheme: u16,
-) -> io::Result<&'static dyn signature::VerificationAlgorithm> {
-    match scheme {
-        0x0401 => Ok(&signature::RSA_PKCS1_2048_8192_SHA256),
-        0x0403 => Ok(&signature::ECDSA_P256_SHA256_ASN1),
-        0x0503 => Ok(&signature::ECDSA_P384_SHA384_ASN1),
-        0x0603 => Ok(&signature::ECDSA_P521_SHA512_ASN1),
-        0x0804 => Ok(&signature::RSA_PSS_2048_8192_SHA256),
-        0x0807 => Ok(&signature::ED25519),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported udp signature scheme",
-        )),
-    }
-}
-
-fn offer_transcript(
-    src_node: NodeIdentifier,
-    dst_node: NodeIdentifier,
-    offer_id: u64,
-    public_key: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64 + public_key.len());
-    out.extend_from_slice(KEX_TRANSCRIPT_DOMAIN);
-    out.extend_from_slice(b":offer:");
-    out.extend_from_slice(&src_node.to_be_bytes());
-    out.extend_from_slice(&dst_node.to_be_bytes());
-    out.extend_from_slice(&offer_id.to_be_bytes());
-    out.extend_from_slice(public_key);
-    out
-}
-
-fn generate_ephemeral_keypair() -> io::Result<(agreement::EphemeralPrivateKey, Vec<u8>)> {
-    let rng = SystemRandom::new();
-    let private_key = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)
-        .map_err(|_| io::Error::other("udp ephemeral key generation failed"))?;
-    let public_key = private_key
-        .compute_public_key()
-        .map_err(|_| io::Error::other("udp ephemeral public key failed"))?
-        .as_ref()
-        .to_vec();
-    Ok((private_key, public_key))
-}
-
-struct DirectionalKeys {
-    low_to_high: [u8; 32],
-    high_to_low: [u8; 32],
-}
-
-struct OrderedOfferMaterial<'a> {
-    low_node: NodeIdentifier,
-    high_node: NodeIdentifier,
-    low_offer_id: u64,
-    high_offer_id: u64,
-    low_public_key: &'a [u8],
-    high_public_key: &'a [u8],
-}
-
-fn ordered_offer_material<'a>(
-    local_node: NodeIdentifier,
-    peer_node: NodeIdentifier,
-    local: &'a LocalKeyOffer,
-    peer: &'a PeerKeyOffer,
-) -> OrderedOfferMaterial<'a> {
-    if local_node < peer_node {
-        OrderedOfferMaterial {
-            low_node: local_node,
-            high_node: peer_node,
-            low_offer_id: local.offer_id,
-            high_offer_id: peer.offer_id,
-            low_public_key: &local.public_key,
-            high_public_key: &peer.public_key,
-        }
-    } else {
-        OrderedOfferMaterial {
-            low_node: peer_node,
-            high_node: local_node,
-            low_offer_id: peer.offer_id,
-            high_offer_id: local.offer_id,
-            low_public_key: &peer.public_key,
-            high_public_key: &local.public_key,
-        }
-    }
-}
-
-fn exchange_id(ordered: &OrderedOfferMaterial<'_>) -> u64 {
-    let salt = key_schedule_salt(ordered);
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&salt[..8]);
-    u64::from_be_bytes(bytes).max(1)
-}
-
-struct UdpKeyMaterialLen;
-
-impl hkdf::KeyType for UdpKeyMaterialLen {
-    fn len(&self) -> usize {
-        64
-    }
-}
-
-fn derive_key_material(
-    private_key: agreement::EphemeralPrivateKey,
-    peer_public_key: &[u8],
-    ordered: &OrderedOfferMaterial<'_>,
-) -> io::Result<DirectionalKeys> {
-    if peer_public_key.len() != X25519_PUBLIC_KEY_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "bad udp peer ephemeral public key length",
-        ));
-    }
-    let peer_public_key = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_public_key);
-    agreement::agree_ephemeral(
-        private_key,
-        &peer_public_key,
-        io::Error::new(io::ErrorKind::InvalidData, "bad udp peer ephemeral key"),
-        |secret| {
-            let salt_bytes = key_schedule_salt(ordered);
-            let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt_bytes);
-            let prk = salt.extract(secret);
-            let info = [KEX_KEY_INFO];
-            let okm = prk
-                .expand(&info, UdpKeyMaterialLen)
-                .map_err(|_| io::Error::other("udp key expansion failed"))?;
-            let mut out = [0u8; 64];
-            okm.fill(&mut out)
-                .map_err(|_| io::Error::other("udp key material fill failed"))?;
-            let mut low_to_high = [0u8; 32];
-            let mut high_to_low = [0u8; 32];
-            low_to_high.copy_from_slice(&out[..32]);
-            high_to_low.copy_from_slice(&out[32..]);
-            Ok(DirectionalKeys {
-                low_to_high,
-                high_to_low,
-            })
-        },
-    )
-}
-
-fn key_schedule_salt(ordered: &OrderedOfferMaterial<'_>) -> [u8; 32] {
-    let mut input =
-        Vec::with_capacity(112 + ordered.low_public_key.len() + ordered.high_public_key.len());
-    input.extend_from_slice(KEX_TRANSCRIPT_DOMAIN);
-    input.extend_from_slice(b":keys:");
-    input.extend_from_slice(&ordered.low_node.to_be_bytes());
-    input.extend_from_slice(&ordered.high_node.to_be_bytes());
-    input.extend_from_slice(&ordered.low_offer_id.to_be_bytes());
-    input.extend_from_slice(&ordered.high_offer_id.to_be_bytes());
-    input.extend_from_slice(ordered.low_public_key);
-    input.extend_from_slice(ordered.high_public_key);
-    let digest = digest::digest(&digest::SHA256, &input);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(digest.as_ref());
-    out
 }
 
 fn install_active_stream(
@@ -3900,7 +3343,7 @@ mod tests {
             .exchanges
             .lock()
             .await
-            .insert(5, PeerKeyExchange::default());
+            .insert(5, PeerNoiseExchange::default());
 
         let mut totals = UdpMemoryTotals::default();
         state.add_memory_totals(&mut totals);
@@ -4078,148 +3521,6 @@ mod tests {
             .expect("decoded transport frame");
         assert_eq!(decoded.payload, body);
     }
-    use rcgen::{Certificate, CertificateParams, DistinguishedName, DnType, KeyPair};
-    use std::fs::File;
-    use std::io::Write;
-    use tempfile::TempDir;
-
-    fn test_exchange(ready_received: bool) -> PeerKeyExchange {
-        PeerKeyExchange {
-            local: Some(LocalKeyOffer {
-                offer_id: 11,
-                private_key: None,
-                public_key: vec![1; X25519_PUBLIC_KEY_LEN],
-                packet: vec![0xaa],
-            }),
-            peer: Some(PeerKeyOffer {
-                offer_id: 13,
-                public_key: vec![2; X25519_PUBLIC_KEY_LEN],
-            }),
-            candidate: Some(KeyCandidate {
-                exchange_id: 17,
-                peer_addr: SocketAddr::from(([127, 0, 0, 1], 64742)),
-                seal_key: [3; 32],
-                open_key: [4; 32],
-                ready_packet: vec![0xbb],
-                ready_received,
-                promoted: false,
-            }),
-            peer_addr: Some(SocketAddr::from(([127, 0, 0, 1], 64742))),
-            early_ready: Vec::new(),
-            waiters: Vec::new(),
-            local_initiated: true,
-            send_budget: ExchangeSendBudget::default(),
-            stale_ready: StaleReadyGuard::default(),
-        }
-    }
-
-    fn test_identity(node_cn: &str) -> NodeIdentity {
-        let dir = TempDir::new().unwrap();
-        let ca_key = KeyPair::generate().unwrap();
-        let mut ca_params = CertificateParams::new(vec!["s2s-udp-test-ca".to_string()]).unwrap();
-        let mut ca_dn = DistinguishedName::new();
-        ca_dn.push(DnType::CommonName, "s2s-udp-test-ca");
-        ca_params.distinguished_name = ca_dn;
-        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca_cert: Certificate = ca_params.self_signed(&ca_key).unwrap();
-
-        let node_key = KeyPair::generate().unwrap();
-        let mut node_params = CertificateParams::new(vec![format!("node-{node_cn}")]).unwrap();
-        let mut node_dn = DistinguishedName::new();
-        node_dn.push(DnType::CommonName, node_cn);
-        node_params.distinguished_name = node_dn;
-        let node_cert = node_params.signed_by(&node_key, &ca_cert, &ca_key).unwrap();
-
-        let ca_path = dir.path().join("ca.pem");
-        let cert_path = dir.path().join("cert.pem");
-        let key_path = dir.path().join("key.pem");
-
-        File::create(&ca_path)
-            .unwrap()
-            .write_all(ca_cert.pem().as_bytes())
-            .unwrap();
-        File::create(&cert_path)
-            .unwrap()
-            .write_all(node_cert.pem().as_bytes())
-            .unwrap();
-        File::create(&key_path)
-            .unwrap()
-            .write_all(node_key.serialize_pem().as_bytes())
-            .unwrap();
-
-        NodeIdentity::load(&ca_path, &cert_path, &key_path).unwrap()
-    }
-
-    /// Two identities signed by one shared CA, so each verifies the other.
-    fn test_identity_pair(first_cn: &str, second_cn: &str) -> (NodeIdentity, NodeIdentity) {
-        let dir = TempDir::new().unwrap();
-        let ca_key = KeyPair::generate().unwrap();
-        let mut ca_params = CertificateParams::new(vec!["s2s-udp-test-ca".to_string()]).unwrap();
-        let mut ca_dn = DistinguishedName::new();
-        ca_dn.push(DnType::CommonName, "s2s-udp-test-ca");
-        ca_params.distinguished_name = ca_dn;
-        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca_cert: Certificate = ca_params.self_signed(&ca_key).unwrap();
-        let ca_path = dir.path().join("ca.pem");
-        File::create(&ca_path)
-            .unwrap()
-            .write_all(ca_cert.pem().as_bytes())
-            .unwrap();
-        let mint = |cn: &str| {
-            let node_key = KeyPair::generate().unwrap();
-            let mut node_params = CertificateParams::new(vec![format!("node-{cn}")]).unwrap();
-            let mut node_dn = DistinguishedName::new();
-            node_dn.push(DnType::CommonName, cn);
-            node_params.distinguished_name = node_dn;
-            let node_cert = node_params.signed_by(&node_key, &ca_cert, &ca_key).unwrap();
-            let cert_path = dir.path().join(format!("cert-{cn}.pem"));
-            let key_path = dir.path().join(format!("key-{cn}.pem"));
-            File::create(&cert_path)
-                .unwrap()
-                .write_all(node_cert.pem().as_bytes())
-                .unwrap();
-            File::create(&key_path)
-                .unwrap()
-                .write_all(node_key.serialize_pem().as_bytes())
-                .unwrap();
-            NodeIdentity::load(&ca_path, &cert_path, &key_path).unwrap()
-        };
-        (mint(first_cn), mint(second_cn))
-    }
-
-    #[tokio::test]
-    async fn regression_acceptor_runs_kex_without_live_reliable_stream() {
-        // Gap 1 on the certificate exchange: the acceptor derives keys for a
-        // signed KeyOffer although it shares no live reliable stream with the
-        // sender. PASSES on the old code (demonstrates the gap). Slice C
-        // deletes it with the certificate exchange;
-        // `noise_init_without_binding_is_dropped` pins the fix.
-        let (acceptor_identity, dialer_identity) = test_identity_pair("6", "1");
-        let (mgr, _rx) = crate::manager::ConnectionManager::test_with_live_streams(6, 1, &[]);
-        let state = test_socket_state().await;
-        let offer = new_local_offer(&dialer_identity, 6).unwrap();
-        let header = UdpPacketHeader::decode(&offer.packet).unwrap();
-        assert!(!mgr.inner.get_peer(1).unwrap().has_live_reliable_stream());
-        handle_key_offer(
-            &state,
-            &mgr.inner,
-            &Arc::new(acceptor_identity),
-            &offer.packet,
-            header,
-            SocketAddr::from(([127, 0, 0, 1], 41001)),
-        )
-        .await
-        .unwrap();
-        assert!(
-            state
-                .exchanges
-                .lock()
-                .await
-                .get(&1)
-                .is_some_and(|exchange| exchange.candidate.is_some()),
-            "the old acceptor derived keys without a live reliable stream"
-        );
-    }
 
     #[test]
     fn replay_window_accepts_new_and_rejects_duplicates() {
@@ -4267,56 +3568,1038 @@ mod tests {
         assert_eq!(expired.mtu_probes, 1);
     }
 
-    #[test]
-    fn key_exchange_derives_matching_directional_keys() {
-        let (low_private, low_public) = generate_ephemeral_keypair().unwrap();
-        let (high_private, high_public) = generate_ephemeral_keypair().unwrap();
-        let ordered = OrderedOfferMaterial {
-            low_node: 7,
-            high_node: 9,
-            low_offer_id: 11,
-            high_offer_id: 13,
-            low_public_key: &low_public,
-            high_public_key: &high_public,
-        };
-        let low_keys = derive_key_material(low_private, &high_public, &ordered).unwrap();
-        let high_keys = derive_key_material(high_private, &low_public, &ordered).unwrap();
+    use crate::manager::ConnectionManager;
+    use crate::session_metrics::session_metrics_snapshot;
+    use crate::udp_binding::UDP_BINDING_EXPORTER_LEN;
 
-        assert_eq!(low_keys.low_to_high, high_keys.low_to_high);
-        assert_eq!(low_keys.high_to_low, high_keys.high_to_low);
-        assert_ne!(low_keys.low_to_high, low_keys.high_to_low);
+    fn test_binding(seed: u8) -> UdpBinding {
+        UdpBinding::from_exporter(&[seed; UDP_BINDING_EXPORTER_LEN])
     }
 
-    #[test]
-    fn promoted_key_exchange_stops_retransmitting_handshake_packets() {
-        let mut exchange = test_exchange(true);
-        let now = Instant::now();
+    fn test_addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
 
+    fn kex_count(event: UdpKexEvent) -> u64 {
+        session_metrics_snapshot().udp_kex_count(event)
+    }
+
+    /// A live reliable stream to `peer` carrying `binding`.
+    fn install_bound_stream(peer: &PeerState, transport: TransportKind, binding: UdpBinding) {
+        let budget = crate::adaptive_queue::AdaptiveQueueBudget::new(1024 * 1024);
+        let (tx, rx) = crate::adaptive_queue::AdaptiveQueueSender::new(budget.split(1024 * 1024));
+        std::mem::forget(rx);
+        peer.install_stream(
+            ActiveStream::new(
+                transport,
+                Some(test_addr(40000)),
+                tx,
+                CancellationToken::new(),
+                true,
+            )
+            .with_udp_binding(Some(binding)),
+        );
+    }
+
+    /// An initiator exchange whose init packet is the marker `0xaa`.
+    fn test_initiator_exchange() -> PeerNoiseExchange {
+        let mut initiator = new_noise_initiator(1, 2, &test_binding(1), 1_000).unwrap();
+        initiator.packet = vec![0xaa];
+        PeerNoiseExchange {
+            initiator: Some(initiator),
+            peer_addr: Some(test_addr(64742)),
+            local_initiated: true,
+            ..PeerNoiseExchange::default()
+        }
+    }
+
+    fn hello_datagram(
+        seal: &UdpCryptoSession,
+        src: NodeIdentifier,
+        dst: NodeIdentifier,
+    ) -> Vec<u8> {
+        let frame = build_frame(
+            src,
+            dst,
+            ServiceLevel::BestEffort,
+            FrameType::Hello,
+            MessageClass::Regular,
+            1,
+            Bytes::new(),
+        );
+        seal.encrypt_frame(&frame, 1200).unwrap()
+    }
+
+    #[tokio::test]
+    async fn noise_init_without_binding_is_dropped() {
+        // Gap 1 regression: an init from a peer that shares no live
+        // post-quantum stream (here: only a classical TCP stream) gets no
+        // answer and leaves no handshake state.
+        let (mgr, _rx) = ConnectionManager::test_with_live_streams(6, 1, &[TransportKind::Tcp]);
+        let state = test_socket_state().await;
+        let init = new_noise_initiator(1, 6, &test_binding(5), 1_000).unwrap();
+        let before = kex_count(UdpKexEvent::InitNoBinding);
+        handle_udp_datagram(&state, &mgr.inner, &init.packet, test_addr(41001))
+            .await
+            .unwrap();
+        assert!(kex_count(UdpKexEvent::InitNoBinding) > before);
+        assert!(state.exchanges.lock().await.get(&1).is_none());
+
+        // Once a live stream carries the matching binding, the same init is answered.
+        install_bound_stream(
+            &mgr.inner.get_peer(1).unwrap(),
+            TransportKind::Kcp,
+            test_binding(5),
+        );
+        handle_udp_datagram(&state, &mgr.inner, &init.packet, test_addr(41001))
+            .await
+            .unwrap();
+        assert!(
+            state
+                .exchanges
+                .lock()
+                .await
+                .get(&1)
+                .is_some_and(|exchange| exchange.responder.is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn kex_budget_is_not_spent_on_unbound_inits_or_unmatched_responses() {
+        // Inits with no live binding and responses with no matching init are
+        // dropped by map lookups alone. A spoofed-source flood of them must not
+        // drain the global handshake budget that a real peer's init needs.
+        let (mgr, _rx) = ConnectionManager::test_with_live_streams(6, 1, &[TransportKind::Tcp]);
+        let state = test_socket_state().await;
+        let flood = (KEY_EXCHANGE_GLOBAL_BURST as usize) * 2;
+        let unbound = new_noise_initiator(1, 6, &test_binding(7), 1_000).unwrap();
+        for i in 0..flood {
+            let source = SocketAddr::from(([10, 0, (i / 250) as u8, (i % 250) as u8 + 1], 40_000));
+            let _ = handle_udp_datagram(&state, &mgr.inner, &unbound.packet, source).await;
+            let stray = build_noise_resp(1, 6, i as u64 + 1, &[0u8; NOISE_MSG2_LEN]);
+            let _ = handle_udp_datagram(&state, &mgr.inner, &stray, source).await;
+        }
+
+        install_bound_stream(
+            &mgr.inner.get_peer(1).unwrap(),
+            TransportKind::Kcp,
+            test_binding(5),
+        );
+        let init = new_noise_initiator(1, 6, &test_binding(5), 2_000).unwrap();
+        handle_udp_datagram(&state, &mgr.inner, &init.packet, test_addr(41001))
+            .await
+            .unwrap();
+        assert!(
+            state
+                .exchanges
+                .lock()
+                .await
+                .get(&1)
+                .is_some_and(|exchange| exchange.responder.is_some()),
+            "a real init must still be answered after the flood"
+        );
+    }
+
+    #[tokio::test]
+    async fn noise_handshake_roundtrip_yields_matching_keys() {
+        let low = test_socket_state().await;
+        let high = test_socket_state().await;
+        let (low_binding, high_binding) = (test_binding(3), test_binding(3));
+        let now = Instant::now();
+        let (tx, mut rx) = oneshot::channel();
+        let init =
+            begin_noise_exchange_at(&low, 1, 6, test_addr(41006), &low_binding, tx, now, 1_000)
+                .await
+                .unwrap();
+        assert_eq!(init.len(), 1);
+        let init_header = UdpPacketHeader::decode(&init[0]).unwrap();
+        assert_eq!(init_header.kind, UdpPacketKind::NoiseInit);
+        let resp = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &high_binding,
+            &init[0],
+            init_header,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.len(), 1);
+        let resp_header = UdpPacketHeader::decode(&resp[0]).unwrap();
+        assert_eq!(resp_header.kind, UdpPacketKind::NoiseResp);
+        assert_eq!(resp_header.seq, init_header.seq);
+        let promote = accept_noise_resp(&low, 1, 6, test_addr(41006), &resp[0], resp_header)
+            .await
+            .unwrap()
+            .expect("the initiator promotes on the response");
+        {
+            let exchanges = high.exchanges.lock().await;
+            let candidate = exchanges
+                .get(&1)
+                .and_then(|exchange| exchange.responder.as_ref())
+                .expect("responder candidate");
+            assert_eq!(promote.seal_key, candidate.open_key);
+            assert_eq!(promote.open_key, candidate.seal_key);
+            assert_eq!(promote.exchange_id, candidate.exchange_id);
+        }
+        assert_ne!(promote.seal_key, promote.open_key);
+        assert!(promote.is_dialer);
+        assert!(low.exchanges.lock().await.get(&6).is_none());
+        for waiter in promote.waiters {
+            let _ = waiter.send(Ok(()));
+        }
+        assert!(matches!(rx.try_recv(), Ok(Ok(()))));
+    }
+
+    #[tokio::test]
+    async fn noise_handshake_datagrams_are_small() {
+        let low = test_socket_state().await;
+        let high = test_socket_state().await;
+        let now = Instant::now();
+        let (tx, _rx) = oneshot::channel();
+        let init =
+            begin_noise_exchange_at(&low, 1, 6, test_addr(41006), &test_binding(3), tx, now, 1)
+                .await
+                .unwrap();
+        let header = UdpPacketHeader::decode(&init[0]).unwrap();
+        let resp = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &test_binding(3),
+            &init[0],
+            header,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(init[0].len(), NOISE_INIT_DATAGRAM_LEN);
+        assert_eq!(resp[0].len(), NOISE_RESP_DATAGRAM_LEN);
+        assert_eq!(NOISE_INIT_DATAGRAM_LEN, 84);
+        assert_eq!(NOISE_RESP_DATAGRAM_LEN, 68);
+        const {
+            assert!(DISCRIMINATOR_LEN + NOISE_INIT_DATAGRAM_LEN < 150);
+            assert!(DISCRIMINATOR_LEN + NOISE_RESP_DATAGRAM_LEN < 150);
+        }
+    }
+
+    #[tokio::test]
+    async fn noise_init_with_a_different_psk_is_rejected() {
+        let high = test_socket_state().await;
+        let now = Instant::now();
+        let init = new_noise_initiator(1, 6, &test_binding(3), 1_000).unwrap();
+        let header = UdpPacketHeader::decode(&init.packet).unwrap();
+        let wrong = test_binding(4);
+        let error = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &wrong,
+            &init.packet,
+            header,
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // The right PSK under a different responder id (prologue) fails too.
+        let right = test_binding(3);
+        let error = accept_noise_init_at(
+            &high,
+            7,
+            1,
+            test_addr(41001),
+            &right,
+            &init.packet,
+            header,
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(high.exchanges.lock().await.is_empty());
+        // Failed attempts burn no replay state: the genuine pairing still works.
+        let resp = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &right,
+            &init.packet,
+            header,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn replayed_noise_init_is_rejected() {
+        let high = test_socket_state().await;
+        let responder_binding = test_binding(3);
+        let now = Instant::now();
+        let first = new_noise_initiator(1, 6, &test_binding(3), 1_000).unwrap();
+        let first_header = UdpPacketHeader::decode(&first.packet).unwrap();
+        let resp = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &responder_binding,
+            &first.packet,
+            first_header,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.len(), 1);
+
+        // A different, valid init with an older timestamp is a replay.
+        let older = new_noise_initiator(1, 6, &test_binding(3), 500).unwrap();
+        let older_header = UdpPacketHeader::decode(&older.packet).unwrap();
+        let before = kex_count(UdpKexEvent::InitReplayed);
+        let answer = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &responder_binding,
+            &older.packet,
+            older_header,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(answer.is_empty());
+        assert!(kex_count(UdpKexEvent::InitReplayed) > before);
         assert_eq!(
-            exchange_packets_due(&mut exchange, now, 1, 2),
-            vec![vec![0xaa], vec![0xbb]]
+            high.exchanges
+                .lock()
+                .await
+                .get(&1)
+                .unwrap()
+                .responder
+                .as_ref()
+                .unwrap()
+                .handshake_id,
+            first_header.seq
         );
 
-        let promote = promote_if_ready(&mut exchange, 1, 2);
+        // Once the candidate is gone, a byte-identical copy of the first init is a replay too.
+        high.exchanges.lock().await.remove(&1);
+        let answer = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &responder_binding,
+            &first.packet,
+            first_header,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(answer.is_empty());
+        assert!(high.exchanges.lock().await.get(&1).is_none());
+    }
 
-        assert!(promote.is_some());
-        assert!(exchange_packets_due(&mut exchange, now, 1, 2).is_empty());
-        assert!(promote_if_ready(&mut exchange, 1, 2).is_none());
+    #[tokio::test]
+    async fn duplicate_noise_init_resends_cached_response_without_new_dh() {
+        let high = test_socket_state().await;
+        let responder_binding = test_binding(3);
+        let now = Instant::now();
+        let init = new_noise_initiator(1, 6, &test_binding(3), 1_000).unwrap();
+        let header = UdpPacketHeader::decode(&init.packet).unwrap();
+        let accept = |at: Instant| {
+            let high = high.clone();
+            let binding = responder_binding.clone();
+            let packet = init.packet.clone();
+            async move {
+                accept_noise_init_at(&high, 6, 1, test_addr(41001), &binding, &packet, header, at)
+                    .await
+                    .unwrap()
+            }
+        };
+        let first = accept(now).await;
+        assert_eq!(first.len(), 1);
+        assert!(
+            accept(now + Duration::from_millis(100)).await.is_empty(),
+            "paced"
+        );
+        for k in 1..=UDP_KEX_MAX_RETRANSMITS {
+            let resent = accept(now + UDP_NOISE_RESP_MIN_RESEND_INTERVAL * k).await;
+            assert_eq!(resent, first, "resend {k} is the cached response");
+        }
+        let capped =
+            accept(now + UDP_NOISE_RESP_MIN_RESEND_INTERVAL * (UDP_KEX_MAX_RETRANSMITS + 1)).await;
+        assert!(capped.is_empty(), "resends are capped");
+    }
+
+    #[tokio::test]
+    async fn lower_node_answers_a_higher_init_with_its_own_pending_init() {
+        // The lower node ignores the higher node's init while its own is
+        // pending, but that init just proved the path works: the lower node
+        // puts its own init on the wire again (paced) so the higher node can
+        // yield to it, instead of wasting the delivery until its backoff ends.
+        let low = test_socket_state().await;
+        let high = test_socket_state().await;
+        let binding = test_binding(3);
+        let t0 = Instant::now();
+        let (low_tx, _low_rx) = oneshot::channel();
+        let (high_tx, _high_rx) = oneshot::channel();
+        let low_init =
+            begin_noise_exchange_at(&low, 1, 6, test_addr(41006), &binding, low_tx, t0, 1_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+        let high_init =
+            begin_noise_exchange_at(&high, 6, 1, test_addr(41001), &binding, high_tx, t0, 1_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+        let header = UdpPacketHeader::decode(&high_init).unwrap();
+
+        // Right after our own send: nothing extra.
+        let immediate = accept_noise_init_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &binding,
+            &high_init,
+            header,
+            t0 + Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        assert!(immediate.is_empty());
+
+        // A base interval later the delivery triggers our own init again,
+        // and never a response to the higher node's init.
+        let later = accept_noise_init_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &binding,
+            &high_init,
+            header,
+            t0 + UDP_KEX_RETRANSMIT_INTERVAL,
+        )
+        .await
+        .unwrap();
+        assert_eq!(later, vec![low_init]);
+        assert!(
+            low.exchanges
+                .lock()
+                .await
+                .get(&6)
+                .unwrap()
+                .responder
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn lower_node_resends_its_init_only_for_an_authentic_fresh_init_from_the_dial_address() {
+        // The binding id and header are cleartext: anyone can forge a
+        // NoiseInit that reaches branch (b). Such a packet must neither make
+        // the lower node send its init to an arbitrary source nor spend the
+        // init's retransmit budget.
+        let low = test_socket_state().await;
+        let high = test_socket_state().await;
+        let low_binding = test_binding(3);
+        let high_binding = test_binding(3);
+        let t0 = Instant::now();
+        let (low_tx, _low_rx) = oneshot::channel();
+        let (high_tx, _high_rx) = oneshot::channel();
+        let low_init = begin_noise_exchange_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &low_binding,
+            low_tx,
+            t0,
+            1_000,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+        let high_init = begin_noise_exchange_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &high_binding,
+            high_tx,
+            t0,
+            5_000,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+        let header = UdpPacketHeader::decode(&high_init).unwrap();
+        let at = t0 + UDP_KEX_RETRANSMIT_INTERVAL;
+        let sends =
+            |result: io::Result<Vec<Vec<u8>>>| result.is_ok_and(|packets| !packets.is_empty());
+
+        // A forged init: right header and binding id, garbage ciphertext.
+        let mut forged = high_init.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 0x5a;
+        let result = accept_noise_init_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &low_binding,
+            &forged,
+            header,
+            at,
+        )
+        .await;
+        assert!(!sends(result), "a forged init must not trigger a resend");
+
+        // A genuine init arriving from somewhere other than the dial address.
+        let result = accept_noise_init_at(
+            &low,
+            1,
+            6,
+            test_addr(9_999),
+            &low_binding,
+            &high_init,
+            header,
+            at,
+        )
+        .await;
+        assert!(!sends(result), "a resend must only go to the dial address");
+
+        // A genuine init that is a replay (older than the watermark).
+        assert!(low_binding.accept_init_timestamp_ns(4_000));
+        let replay_binding = test_binding(3);
+        assert!(replay_binding.accept_init_timestamp_ns(9_000));
+        let result = accept_noise_init_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &replay_binding,
+            &high_init,
+            header,
+            at,
+        )
+        .await;
+        assert!(!sends(result), "a replayed init must not trigger a resend");
+
+        // None of the above spent the budget: the genuine, fresh init from
+        // the dial address still gets the resend at the same instant.
+        let later = accept_noise_init_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &low_binding,
+            &high_init,
+            header,
+            at,
+        )
+        .await
+        .unwrap();
+        assert_eq!(later, vec![low_init]);
+        let exchanges = low.exchanges.lock().await;
+        let exchange = exchanges.get(&6).unwrap();
+        assert_eq!(exchange.init_budget.retransmits, 1);
+        assert!(exchange.responder.is_none());
+    }
+
+    #[tokio::test]
+    async fn redial_to_a_new_address_starts_a_fresh_init() {
+        // The responder's duplicate-init cache lives on one socket but the
+        // replay watermark on the binding: re-sending the same init to a new
+        // address would be rejected there as a replay. A dial to a new
+        // address therefore builds a new init.
+        let state = test_socket_state().await;
+        let binding = test_binding(3);
+        let t0 = Instant::now();
+        let (first_tx, _first_rx) = oneshot::channel();
+        let (second_tx, _second_rx) = oneshot::channel();
+        let first = begin_noise_exchange_at(
+            &state,
+            1,
+            6,
+            test_addr(41006),
+            &binding,
+            first_tx,
+            t0,
+            1_000,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+        let second = begin_noise_exchange_at(
+            &state,
+            1,
+            6,
+            test_addr(42006),
+            &binding,
+            second_tx,
+            t0 + Duration::from_secs(1),
+            2_000,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .expect("a dial to a new address sends an init at once");
+        assert_ne!(
+            UdpPacketHeader::decode(&first).unwrap().seq,
+            UdpPacketHeader::decode(&second).unwrap().seq,
+        );
+        let exchanges = state.exchanges.lock().await;
+        let exchange = exchanges.get(&6).unwrap();
+        assert_eq!(exchange.peer_addr, Some(test_addr(42006)));
+        assert_eq!(exchange.waiters.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn noise_init_with_a_rewritten_handshake_id_is_rejected() {
+        // The handshake id rides in the cleartext header. It is bound into the
+        // prologue, so an on-path rewrite fails msg1 instead of producing a
+        // response the real initiator would ignore.
+        let low = test_socket_state().await;
+        let high = test_socket_state().await;
+        let binding = test_binding(3);
+        let t0 = Instant::now();
+        let (low_tx, _low_rx) = oneshot::channel();
+        let mut init =
+            begin_noise_exchange_at(&low, 1, 6, test_addr(41006), &binding, low_tx, t0, 1_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+        let mut header = UdpPacketHeader::decode(&init).unwrap();
+        header.seq = header.seq.wrapping_add(1).max(1);
+        init[..HEADER_LEN].copy_from_slice(&header.encode());
+        let result =
+            accept_noise_init_at(&high, 6, 1, test_addr(41001), &binding, &init, header, t0).await;
+        assert!(result.is_err(), "rewritten handshake id must fail msg1");
+        assert!(
+            high.exchanges
+                .lock()
+                .await
+                .get(&1)
+                .is_none_or(|exchange| exchange.responder.is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn simultaneous_initiation_tie_break_converges() {
+        let low = test_socket_state().await;
+        let high = test_socket_state().await;
+        let (low_binding, high_binding) = (test_binding(3), test_binding(3));
+        let now = Instant::now();
+        let (low_tx, _low_rx) = oneshot::channel();
+        let (high_tx, _high_rx) = oneshot::channel();
+        let low_init = begin_noise_exchange_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &low_binding,
+            low_tx,
+            now,
+            1_000,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+        let high_init = begin_noise_exchange_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &high_binding,
+            high_tx,
+            now,
+            1_000,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+        // The lower node keeps its own init and ignores the higher node's.
+        let high_header = UdpPacketHeader::decode(&high_init).unwrap();
+        let ignored = accept_noise_init_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &low_binding,
+            &high_init,
+            high_header,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(ignored.is_empty());
+        assert!(
+            low.exchanges
+                .lock()
+                .await
+                .get(&6)
+                .unwrap()
+                .responder
+                .is_none()
+        );
+
+        // The higher node yields and answers the lower node's init.
+        let low_header = UdpPacketHeader::decode(&low_init).unwrap();
+        let resp = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &high_binding,
+            &low_init,
+            low_header,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.len(), 1);
+        {
+            let exchanges = high.exchanges.lock().await;
+            let exchange = exchanges.get(&1).unwrap();
+            assert!(exchange.initiator.is_none());
+            assert!(exchange.responder.is_some());
+            assert_eq!(
+                exchange.waiters.len(),
+                1,
+                "the higher node's dial waits on the candidate"
+            );
+        }
+        let resp_header = UdpPacketHeader::decode(&resp[0]).unwrap();
+        let low_promote = accept_noise_resp(&low, 1, 6, test_addr(41006), &resp[0], resp_header)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The lower node's first Data packet confirms the higher node's candidate.
+        let high_promote = {
+            let mut exchanges = high.exchanges.lock().await;
+            let exchange = exchanges.get_mut(&1).unwrap();
+            assert_eq!(
+                exchange.responder.as_ref().unwrap().open_key,
+                low_promote.seal_key
+            );
+            confirm_responder_candidate(exchange, 1, test_addr(41001)).unwrap()
+        };
+        assert_eq!(high_promote.seal_key, low_promote.open_key);
+        assert_eq!(high_promote.open_key, low_promote.seal_key);
+        assert_eq!(high_promote.waiters.len(), 1);
+        assert!(high_promote.is_dialer, "the higher node dialled too");
+    }
+
+    #[tokio::test]
+    async fn responder_keeps_existing_session_until_key_confirmation() {
+        let (mgr, _rx) = ConnectionManager::test_with_live_streams(6, 1, &[]);
+        let high = test_socket_state().await;
+        let low = test_socket_state().await;
+        let old = Arc::new(
+            UdpCryptoSession::new(
+                1,
+                test_addr(41001),
+                high.socket.clone(),
+                [7; 32],
+                [8; 32],
+                8,
+            )
+            .unwrap(),
+        );
+        high.insert_session(old.clone()).await;
+
+        let now = Instant::now();
+        let (tx, _rx) = oneshot::channel();
+        let init = begin_noise_exchange_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &test_binding(3),
+            tx,
+            now,
+            1_000,
+        )
+        .await
+        .unwrap();
+        let header = UdpPacketHeader::decode(&init[0]).unwrap();
+        let resp = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &test_binding(3),
+            &init[0],
+            header,
+            now,
+        )
+        .await
+        .unwrap();
+        let resp_header = UdpPacketHeader::decode(&resp[0]).unwrap();
+        let low_promote = accept_noise_resp(&low, 1, 6, test_addr(41006), &resp[0], resp_header)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A Data packet under unrelated keys replaces nothing.
+        let forger =
+            UdpCryptoSession::new(6, test_addr(41006), low.socket.clone(), [9; 32], [9; 32], 8)
+                .unwrap();
+        let _ = handle_udp_datagram(
+            &high,
+            &mgr.inner,
+            &hello_datagram(&forger, 1, 6),
+            test_addr(41001),
+        )
+        .await;
+        assert!(Arc::ptr_eq(&high.session(1).await.unwrap(), &old));
+        assert!(
+            high.exchanges
+                .lock()
+                .await
+                .get(&1)
+                .is_some_and(|exchange| exchange.responder.is_some())
+        );
+
+        // The initiator's first Data packet under the new keys promotes the candidate.
+        let initiator = UdpCryptoSession::new(
+            6,
+            test_addr(41006),
+            low.socket.clone(),
+            low_promote.seal_key,
+            low_promote.open_key,
+            8,
+        )
+        .unwrap();
+        let _ = handle_udp_datagram(
+            &high,
+            &mgr.inner,
+            &hello_datagram(&initiator, 1, 6),
+            test_addr(41001),
+        )
+        .await;
+        let current = high.session(1).await.expect("promoted session");
+        assert!(!Arc::ptr_eq(&current, &old));
+        assert!(high.exchanges.lock().await.get(&1).is_none());
+    }
+
+    #[tokio::test]
+    async fn session_teardown_keeps_an_in_flight_handshake() {
+        let state = test_socket_state().await;
+        let session = Arc::new(
+            UdpCryptoSession::new(
+                1,
+                test_addr(41001),
+                state.socket.clone(),
+                [7; 32],
+                [7; 32],
+                8,
+            )
+            .unwrap(),
+        );
+        state.insert_session(session.clone()).await;
+        let responder_binding = test_binding(3);
+        let now = Instant::now();
+        let init = new_noise_initiator(1, 6, &test_binding(3), 1_000).unwrap();
+        let header = UdpPacketHeader::decode(&init.packet).unwrap();
+        let resp = accept_noise_init_at(
+            &state,
+            6,
+            1,
+            test_addr(41001),
+            &responder_binding,
+            &init.packet,
+            header,
+            now,
+        )
+        .await
+        .unwrap();
+
+        state.remove_session_if_current(1, &session).await;
+        assert!(state.session(1).await.is_none());
+        assert!(
+            state
+                .exchanges
+                .lock()
+                .await
+                .get(&1)
+                .is_some_and(|exchange| exchange.responder.is_some()),
+            "a dying old session must not drop the pending handshake"
+        );
+        // The initiator's retransmit still gets the cached answer, not a replay rejection.
+        let resent = accept_noise_init_at(
+            &state,
+            6,
+            1,
+            test_addr(41001),
+            &responder_binding,
+            &init.packet,
+            header,
+            now + UDP_NOISE_RESP_MIN_RESEND_INTERVAL,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resent, resp);
+    }
+
+    #[tokio::test]
+    async fn expired_responder_candidate_is_reaped() {
+        let state = test_socket_state().await;
+        let now = Instant::now();
+        let init = new_noise_initiator(1, 6, &test_binding(3), 1_000).unwrap();
+        let header = UdpPacketHeader::decode(&init.packet).unwrap();
+        accept_noise_init_at(
+            &state,
+            6,
+            1,
+            test_addr(41001),
+            &test_binding(3),
+            &init.packet,
+            header,
+            now,
+        )
+        .await
+        .unwrap();
+        let (batches, keep_armed) = collect_exchange_retransmits_at(&state, 6, now).await;
+        assert!(
+            batches.is_empty(),
+            "the responder never retransmits on its own"
+        );
+        assert!(
+            keep_armed,
+            "a live candidate keeps the loop armed for its expiry"
+        );
+        let before = kex_count(UdpKexEvent::CandidateExpired);
+        let (_, keep_armed) =
+            collect_exchange_retransmits_at(&state, 6, now + UDP_NOISE_CANDIDATE_TTL).await;
+        assert!(!keep_armed);
+        assert!(kex_count(UdpKexEvent::CandidateExpired) > before);
+        assert!(state.exchanges.lock().await.get(&1).is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_kind_datagram_is_dropped_and_counted() {
+        let (mgr, _rx) = ConnectionManager::test_with_live_streams(6, 1, &[]);
+        let state = test_socket_state().await;
+        let before = kex_count(UdpKexEvent::LegacyKindDropped);
+        for kind in [LEGACY_KEY_OFFER_KIND, LEGACY_KEY_READY_KIND] {
+            let mut legacy = vec![0u8; HEADER_LEN + 64];
+            legacy[..4].copy_from_slice(&MAGIC);
+            legacy[4..6].copy_from_slice(&1u16.to_be_bytes());
+            legacy[6..8].copy_from_slice(&6u16.to_be_bytes());
+            legacy[8..16].copy_from_slice(&9u64.to_be_bytes());
+            legacy[16] = kind;
+            let error = handle_udp_datagram(&state, &mgr.inner, &legacy, test_addr(41001))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(kex_count(UdpKexEvent::LegacyKindDropped) >= before + 2);
+        assert!(state.exchanges.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_without_binding_fails_without_sending() {
+        // A live classical stream exists, but it carries no binding.
+        let (mgr, _rx) = ConnectionManager::test_with_live_streams(1, 6, &[TransportKind::Tcp]);
+        let state = test_socket_state().await;
+        let Err(error) = start_noise_exchange(&mgr.inner, state.clone(), 6, test_addr(41006)).await
+        else {
+            panic!("a dial without a post-quantum binding must fail");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        assert!(
+            !super::super::should_remove_failed_address(&error),
+            "the address is kept"
+        );
+        assert!(state.exchanges.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn promoted_handshake_stops_retransmitting() {
+        let low = test_socket_state().await;
+        let high = test_socket_state().await;
+        let now = Instant::now();
+        let (tx, _rx) = oneshot::channel();
+        let init = begin_noise_exchange_at(
+            &low,
+            1,
+            6,
+            test_addr(41006),
+            &test_binding(3),
+            tx,
+            now,
+            1_000,
+        )
+        .await
+        .unwrap();
+        let header = UdpPacketHeader::decode(&init[0]).unwrap();
+        let resp = accept_noise_init_at(
+            &high,
+            6,
+            1,
+            test_addr(41001),
+            &test_binding(3),
+            &init[0],
+            header,
+            now,
+        )
+        .await
+        .unwrap();
+        let resp_header = UdpPacketHeader::decode(&resp[0]).unwrap();
+        assert!(
+            accept_noise_resp(&low, 1, 6, test_addr(41006), &resp[0], resp_header)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let (batches, keep_armed) =
+            collect_exchange_retransmits_at(&low, 1, now + UDP_KEX_RETRANSMIT_MAX_INTERVAL).await;
+        assert!(batches.is_empty());
+        assert!(!keep_armed);
+        // A late duplicate response finds no init.
+        assert!(
+            accept_noise_resp(&low, 1, 6, test_addr(41006), &resp[0], resp_header)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
-    fn duplicate_key_exchange_packets_are_paced() {
-        let mut exchange = test_exchange(false);
+    fn duplicate_noise_init_packets_are_paced() {
+        let mut exchange = test_initiator_exchange();
         let now = Instant::now();
-
         assert_eq!(
             exchange_packets_due(&mut exchange, now, 1, 2),
-            vec![vec![0xaa], vec![0xbb]]
+            vec![vec![0xaa]]
         );
         assert!(exchange_packets_due(&mut exchange, now, 1, 2).is_empty());
         assert_eq!(
             exchange_packets_due(&mut exchange, now + UDP_KEX_RETRANSMIT_MAX_INTERVAL, 1, 2),
-            vec![vec![0xaa], vec![0xbb]]
+            vec![vec![0xaa]]
         );
         assert!(
             exchange_packets_due(&mut exchange, now + UDP_KEX_RETRANSMIT_MAX_INTERVAL, 1, 2)
@@ -4325,30 +4608,313 @@ mod tests {
     }
 
     #[test]
-    fn key_exchange_retransmit_attempts_are_capped() {
-        let mut exchange = test_exchange(false);
+    fn noise_init_retransmit_attempts_are_capped() {
+        let mut exchange = test_initiator_exchange();
         let now = Instant::now();
-
         assert_eq!(
             exchange_packets_due(&mut exchange, now, 1, 2),
-            vec![vec![0xaa], vec![0xbb]]
+            vec![vec![0xaa]]
         );
-        exchange.send_budget.offer.retransmits = UDP_KEX_MAX_RETRANSMITS;
-        exchange.send_budget.offer.last_sent = Some(now - UDP_KEX_RETRANSMIT_MAX_INTERVAL);
-        exchange.send_budget.ready.retransmits = UDP_KEX_MAX_RETRANSMITS;
-        exchange.send_budget.ready.last_sent = Some(now - UDP_KEX_RETRANSMIT_MAX_INTERVAL);
-
+        exchange.init_budget.retransmits = UDP_KEX_MAX_RETRANSMITS;
+        exchange.init_budget.last_sent = Some(now - UDP_KEX_RETRANSMIT_MAX_INTERVAL);
         assert!(
             exchange_packets_due(&mut exchange, now + UDP_KEX_RETRANSMIT_MAX_INTERVAL, 1, 2)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn noise_init_retransmit_age_is_capped() {
+        let mut exchange = test_initiator_exchange();
+        let now = Instant::now();
+        assert_eq!(
+            exchange_packets_due(&mut exchange, now, 1, 2),
+            vec![vec![0xaa]]
+        );
+        assert!(
+            exchange_packets_due(&mut exchange, now + UDP_KEX_MAX_RETRANSMIT_AGE, 1, 2).is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_retransmit_collector_respects_packet_pacing() {
+        let state = test_socket_state().await;
+        let mut exchange = test_initiator_exchange();
+        assert_eq!(
+            exchange_packets_due(&mut exchange, Instant::now(), 1, 2),
+            vec![vec![0xaa]]
+        );
+        state.exchanges.lock().await.insert(2, exchange);
+
+        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
+        assert!(batches.is_empty());
+        assert!(keep_armed);
+
+        {
+            let mut exchanges = state.exchanges.lock().await;
+            let exchange = exchanges.get_mut(&2).unwrap();
+            exchange.init_budget.last_sent = Some(Instant::now() - UDP_KEX_RETRANSMIT_MAX_INTERVAL);
+        }
+
+        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
+        assert!(keep_armed);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].peer_node, 2);
+        assert_eq!(batches[0].packets, vec![vec![0xaa]]);
+
+        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
+        assert!(batches.is_empty());
+        assert!(keep_armed);
+    }
+
+    #[tokio::test]
+    async fn exchange_retransmit_collector_stops_after_budget_exhaustion() {
+        let state = test_socket_state().await;
+        let mut exchange = test_initiator_exchange();
+        let first_sent = Instant::now() - UDP_KEX_RETRANSMIT_INTERVAL;
+        exchange.init_budget.first_sent = Some(first_sent);
+        exchange.init_budget.last_sent = Some(first_sent);
+        exchange.init_budget.retransmits = UDP_KEX_MAX_RETRANSMITS;
+        let (tx, mut rx) = oneshot::channel();
+        exchange.waiters.push(tx);
+        state.exchanges.lock().await.insert(2, exchange);
+
+        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
+        assert!(batches.is_empty());
+        assert!(keep_armed);
+
+        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
+        assert!(batches.is_empty());
+        assert!(!keep_armed);
+        assert!(state.exchanges.lock().await.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(Err(_))), "the dial waiter fails");
+    }
+
+    #[tokio::test]
+    async fn redial_replaces_an_exhausted_exchange_instead_of_joining_it() {
+        // The retransmit loop only reaps an exhausted init on its next tick. A
+        // dial that lands in that gap must not join the dead handshake.
+        let binding = test_binding(7);
+        let state = test_socket_state().await;
+        let peer_addr = test_addr(64742);
+        let t0 = Instant::now();
+
+        let (first_tx, mut first_rx) = oneshot::channel();
+        begin_noise_exchange_at(&state, 1, 6, peer_addr, &binding, first_tx, t0, 1_000)
+            .await
+            .unwrap();
+        let first_id = state
+            .exchanges
+            .lock()
+            .await
+            .get(&6)
+            .unwrap()
+            .initiator
+            .as_ref()
+            .unwrap()
+            .handshake_id;
+
+        let exhausted_at = t0 + UDP_KEX_MAX_RETRANSMIT_AGE + Duration::from_millis(1);
+        {
+            let mut exchanges = state.exchanges.lock().await;
+            let exchange = exchanges.get_mut(&6).unwrap();
+            let _ = exchange_packets_due(exchange, exhausted_at, 1, 6);
+            assert!(exchange_retransmit_exhausted(exchange, exhausted_at));
+        }
+
+        let (second_tx, mut second_rx) = oneshot::channel();
+        let packets = begin_noise_exchange_at(
+            &state,
+            1,
+            6,
+            peer_addr,
+            &binding,
+            second_tx,
+            exhausted_at,
+            2_000,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(first_rx.try_recv(), Ok(Err(_))),
+            "old waiter fails"
+        );
+        assert!(
+            matches!(
+                second_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "the new dial keeps waiting"
+        );
+        let exchanges = state.exchanges.lock().await;
+        let exchange = exchanges.get(&6).unwrap();
+        assert_ne!(exchange.initiator.as_ref().unwrap().handshake_id, first_id);
+        assert!(!exchange_retransmit_exhausted(exchange, exhausted_at));
+        assert_eq!(exchange.waiters.len(), 1);
+        assert!(!packets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn redial_replaces_an_exchange_whose_budget_ran_out_before_any_tick() {
+        let binding = test_binding(7);
+        let state = test_socket_state().await;
+        let peer_addr = test_addr(64742);
+        let t0 = Instant::now();
+
+        let (first_tx, mut first_rx) = oneshot::channel();
+        begin_noise_exchange_at(&state, 1, 6, peer_addr, &binding, first_tx, t0, 1_000)
+            .await
+            .unwrap();
+        let first_id = state
+            .exchanges
+            .lock()
+            .await
+            .get(&6)
+            .unwrap()
+            .initiator
+            .as_ref()
+            .unwrap()
+            .handshake_id;
+
+        let expired_at = t0 + UDP_KEX_MAX_RETRANSMIT_AGE + Duration::from_millis(1);
+        let (second_tx, mut second_rx) = oneshot::channel();
+        let packets = begin_noise_exchange_at(
+            &state, 1, 6, peer_addr, &binding, second_tx, expired_at, 2_000,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(first_rx.try_recv(), Ok(Err(_))),
+            "old waiter fails"
+        );
+        assert!(
+            matches!(
+                second_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "the new dial keeps waiting"
+        );
+        let exchanges = state.exchanges.lock().await;
+        let exchange = exchanges.get(&6).unwrap();
+        assert_ne!(exchange.initiator.as_ref().unwrap().handshake_id, first_id);
+        assert_eq!(exchange.waiters.len(), 1);
+        assert!(!packets.is_empty(), "the fresh init goes out at once");
+        assert!(!exchange_retransmit_exhausted(exchange, expired_at));
+    }
+
+    #[tokio::test]
+    async fn redial_on_a_new_binding_replaces_the_pending_init() {
+        // The stream that keyed the pending init died; a redial keyed on the
+        // newer stream must not keep retransmitting the stale init.
+        let state = test_socket_state().await;
+        let t0 = Instant::now();
+        let (first_tx, _first_rx) = oneshot::channel();
+        begin_noise_exchange_at(
+            &state,
+            1,
+            6,
+            test_addr(64742),
+            &test_binding(7),
+            first_tx,
+            t0,
+            1_000,
+        )
+        .await
+        .unwrap();
+        let (second_tx, _second_rx) = oneshot::channel();
+        begin_noise_exchange_at(
+            &state,
+            1,
+            6,
+            test_addr(64742),
+            &test_binding(8),
+            second_tx,
+            t0,
+            2_000,
+        )
+        .await
+        .unwrap();
+        let exchanges = state.exchanges.lock().await;
+        let exchange = exchanges.get(&6).unwrap();
+        assert_eq!(
+            exchange.initiator.as_ref().unwrap().binding_id,
+            test_binding(8).binding_id()
+        );
+        assert_eq!(exchange.waiters.len(), 2, "both dials wait on the new init");
+    }
+
+    #[tokio::test]
+    async fn redial_joining_a_stale_init_resends_it_now() {
+        // A dial that times out (10 s) while the init is still within its
+        // 30 s budget redials into the same init. That redial must put the
+        // init on the wire again instead of waiting out a backoff of up to
+        // 8 s: otherwise each redial is wasted on a lossy path.
+        let state = test_socket_state().await;
+        let binding = test_binding(7);
+        let t0 = Instant::now();
+        let (first_tx, _first_rx) = oneshot::channel();
+        let first = begin_noise_exchange_at(
+            &state,
+            1,
+            6,
+            test_addr(64742),
+            &binding,
+            first_tx,
+            t0,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 1);
+
+        // Within the minimum interval a redial does not add traffic.
+        let (soon_tx, _soon_rx) = oneshot::channel();
+        let soon = begin_noise_exchange_at(
+            &state,
+            1,
+            6,
+            test_addr(64742),
+            &binding,
+            soon_tx,
+            t0 + Duration::from_millis(100),
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert!(soon.is_empty());
+
+        // The retransmit loop backs off: sends at ~1 s, 3 s and 7 s leave the
+        // next one >= 6 s away.
+        for at in [1, 3, 7] {
+            let (batches, _) =
+                collect_exchange_retransmits_at(&state, 1, t0 + Duration::from_secs(at)).await;
+            assert_eq!(batches.len(), 1, "retransmit at {at} s");
+        }
+        let (later_tx, _later_rx) = oneshot::channel();
+        let later = begin_noise_exchange_at(
+            &state,
+            1,
+            6,
+            test_addr(64742),
+            &binding,
+            later_tx,
+            t0 + Duration::from_secs(8),
+            3_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(later, first, "the pending init goes out again at once");
+        let exchanges = state.exchanges.lock().await;
+        assert_eq!(exchanges.get(&6).unwrap().waiters.len(), 3);
     }
 
     #[test]
     fn key_exchange_retransmit_delay_backs_off_and_caps() {
-        let first = kex_retransmit_delay(UdpPacketKind::KeyOffer, 1, 2, 11, 0);
-        let second = kex_retransmit_delay(UdpPacketKind::KeyOffer, 1, 2, 11, 1);
-        let capped = kex_retransmit_delay(UdpPacketKind::KeyOffer, 1, 2, 11, 10);
+        let first = kex_retransmit_delay(UdpPacketKind::NoiseInit, 1, 2, 11, 0);
+        let second = kex_retransmit_delay(UdpPacketKind::NoiseInit, 1, 2, 11, 1);
+        let capped = kex_retransmit_delay(UdpPacketKind::NoiseInit, 1, 2, 11, 10);
 
         assert!(first >= UDP_KEX_RETRANSMIT_INTERVAL);
         assert!(
@@ -4363,414 +4929,16 @@ mod tests {
         assert_eq!(capped, UDP_KEX_RETRANSMIT_MAX_INTERVAL);
     }
 
-    #[test]
-    fn key_exchange_retransmit_age_is_capped() {
-        let mut exchange = test_exchange(false);
-        let now = Instant::now();
-
-        assert_eq!(
-            exchange_packets_due(&mut exchange, now, 1, 2),
-            vec![vec![0xaa], vec![0xbb]]
-        );
-        assert!(
-            exchange_packets_due(&mut exchange, now + UDP_KEX_MAX_RETRANSMIT_AGE, 1, 2).is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn exchange_retransmit_collector_respects_packet_pacing() {
-        let state = test_socket_state().await;
-        let mut exchange = test_exchange(false);
-        assert_eq!(
-            exchange_packets_due(&mut exchange, Instant::now(), 1, 2),
-            vec![vec![0xaa], vec![0xbb]]
-        );
-        state.exchanges.lock().await.insert(2, exchange);
-
-        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
-        assert!(batches.is_empty());
-        assert!(keep_armed);
-
-        {
-            let mut exchanges = state.exchanges.lock().await;
-            let exchange = exchanges.get_mut(&2).unwrap();
-            let due = Instant::now() - UDP_KEX_RETRANSMIT_MAX_INTERVAL;
-            exchange.send_budget.offer.last_sent = Some(due);
-            exchange.send_budget.ready.last_sent = Some(due);
-        }
-
-        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
-        assert!(keep_armed);
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].peer_node, 2);
-        assert_eq!(batches[0].packets, vec![vec![0xaa], vec![0xbb]]);
-
-        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
-        assert!(batches.is_empty());
-        assert!(keep_armed);
-    }
-
-    #[tokio::test]
-    async fn exchange_retransmit_collector_stops_after_budget_exhaustion() {
-        let state = test_socket_state().await;
-        let mut exchange = test_exchange(false);
-        let first_sent = Instant::now() - UDP_KEX_RETRANSMIT_INTERVAL;
-        exchange.send_budget.offer.first_sent = Some(first_sent);
-        exchange.send_budget.offer.last_sent = Some(first_sent);
-        exchange.send_budget.offer.retransmits = UDP_KEX_MAX_RETRANSMITS;
-        exchange.send_budget.ready.first_sent = Some(first_sent);
-        exchange.send_budget.ready.last_sent = Some(first_sent);
-        exchange.send_budget.ready.retransmits = UDP_KEX_MAX_RETRANSMITS;
-        state.exchanges.lock().await.insert(2, exchange);
-
-        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
-        assert!(batches.is_empty());
-        assert!(keep_armed);
-
-        let (batches, keep_armed) = collect_exchange_retransmits(&state, 1).await;
-        assert!(batches.is_empty());
-        assert!(!keep_armed);
-    }
-
-    #[tokio::test]
-    async fn higher_node_buffers_stale_key_ready_for_lower_restart() {
-        let identity = test_identity("2");
-        let state = test_socket_state().await;
-        state.exchanges.lock().await.insert(1, test_exchange(false));
-        let header = UdpPacketHeader {
-            kind: UdpPacketKind::KeyReady,
-            src: 1,
-            dst: 2,
-            seq: 99,
-        };
-        let packet = header.encode();
-
-        let (packets, promote) = accept_key_ready(
-            &state,
-            &identity,
-            2,
-            1,
-            SocketAddr::from(([127, 0, 0, 1], 64742)),
-            &packet,
-            header,
-        )
-        .await
-        .unwrap();
-
-        assert!(packets.is_empty());
-        assert!(promote.is_none());
-        assert_eq!(
-            state
-                .exchanges
-                .lock()
-                .await
-                .get(&1)
-                .unwrap()
-                .early_ready
-                .len(),
-            1
-        );
-
-        let (packets, promote) = accept_key_ready(
-            &state,
-            &identity,
-            2,
-            1,
-            SocketAddr::from(([127, 0, 0, 1], 64742)),
-            &packet,
-            header,
-        )
-        .await
-        .unwrap();
-        assert!(packets.is_empty());
-        assert!(promote.is_none());
-        assert_eq!(
-            state
-                .exchanges
-                .lock()
-                .await
-                .get(&1)
-                .unwrap()
-                .early_ready
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn duplicate_early_key_ready_does_not_rearm_retransmission() {
-        let identity = test_identity("2");
-        let state = test_socket_state().await;
-        let mut exchange = test_exchange(false);
-        exchange.peer = None;
-        exchange.candidate = None;
-        state.exchanges.lock().await.insert(1, exchange);
-        let header = UdpPacketHeader {
-            kind: UdpPacketKind::KeyReady,
-            src: 1,
-            dst: 2,
-            seq: 99,
-        };
-        let packet = header.encode();
-        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 64742));
-
-        let (packets, _) = accept_key_ready(&state, &identity, 2, 1, peer_addr, &packet, header)
-            .await
-            .unwrap();
-        assert_eq!(packets, vec![vec![0xaa]]);
-        {
-            let mut exchanges = state.exchanges.lock().await;
-            let exchange = exchanges.get_mut(&1).unwrap();
-            exchange.send_budget.offer.last_sent =
-                Some(Instant::now() - UDP_KEX_RETRANSMIT_MAX_INTERVAL);
-        }
-
-        let (packets, promote) =
-            accept_key_ready(&state, &identity, 2, 1, peer_addr, &packet, header)
-                .await
-                .unwrap();
-
-        assert!(packets.is_empty());
-        assert!(promote.is_none());
-        let exchanges = state.exchanges.lock().await;
-        let exchange = exchanges.get(&1).unwrap();
-        assert_eq!(exchange.early_ready.len(), 1);
-        assert_eq!(exchange.send_budget.offer.retransmits, 0);
-    }
-
-    #[tokio::test]
-    async fn lower_node_restarts_key_exchange_on_stale_ready() {
-        let identity = test_identity("1");
-        let state = test_socket_state().await;
-        state.exchanges.lock().await.insert(2, test_exchange(false));
-        let header = UdpPacketHeader {
-            kind: UdpPacketKind::KeyReady,
-            src: 2,
-            dst: 1,
-            seq: 99,
-        };
-        let packet = header.encode();
-
-        let (packets, promote) = accept_key_ready(
-            &state,
-            &identity,
-            1,
-            2,
-            SocketAddr::from(([127, 0, 0, 1], 64742)),
-            &packet,
-            header,
-        )
-        .await
-        .unwrap();
-
-        assert!(promote.is_none());
-        assert_eq!(packets.len(), 1);
-        let offer_header = UdpPacketHeader::decode(&packets[0]).unwrap();
-        assert_eq!(offer_header.kind, UdpPacketKind::KeyOffer);
-        assert_eq!(offer_header.src, 1);
-        assert_eq!(offer_header.dst, 2);
-        assert_ne!(offer_header.seq, 11);
-
-        let exchanges = state.exchanges.lock().await;
-        let exchange = exchanges.get(&2).unwrap();
-        let local = exchange.local.as_ref().unwrap();
-        assert_eq!(local.offer_id, offer_header.seq);
-        assert!(local.private_key.is_some());
-        assert!(exchange.peer.is_none());
-        assert!(exchange.candidate.is_none());
-        assert!(exchange.early_ready.is_empty());
-        assert!(exchange.local_initiated);
-    }
-
-    #[tokio::test]
-    async fn lower_node_rate_limits_stale_ready_restarts() {
-        let identity = test_identity("1");
-        let state = test_socket_state().await;
-        state.exchanges.lock().await.insert(2, test_exchange(false));
-        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 64742));
-        let first_header = UdpPacketHeader {
-            kind: UdpPacketKind::KeyReady,
-            src: 2,
-            dst: 1,
-            seq: 99,
-        };
-        let first_packet = first_header.encode();
-
-        let (packets, _) = accept_key_ready(
-            &state,
-            &identity,
-            1,
-            2,
-            peer_addr,
-            &first_packet,
-            first_header,
-        )
-        .await
-        .unwrap();
-        assert_eq!(packets.len(), 1);
-        let restarted_offer_id = state
-            .exchanges
-            .lock()
-            .await
-            .get(&2)
-            .unwrap()
-            .local
-            .as_ref()
-            .unwrap()
-            .offer_id;
-
-        let (_, peer_public_key) = generate_ephemeral_keypair().unwrap();
-        let (_, promote) = accept_peer_offer(
-            &state,
-            &identity,
-            1,
-            2,
-            peer_addr,
-            PeerKeyOffer {
-                offer_id: 101,
-                public_key: peer_public_key,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(promote.is_none());
-        let candidate_exchange_id = state
-            .exchanges
-            .lock()
-            .await
-            .get(&2)
-            .unwrap()
-            .candidate
-            .as_ref()
-            .unwrap()
-            .exchange_id;
-        let stale_exchange_id = if candidate_exchange_id == u64::MAX {
-            1
-        } else {
-            candidate_exchange_id + 1
-        };
-        let second_header = UdpPacketHeader {
-            kind: UdpPacketKind::KeyReady,
-            src: 2,
-            dst: 1,
-            seq: stale_exchange_id,
-        };
-        let second_packet = second_header.encode();
-        let (packets, promote) = accept_key_ready(
-            &state,
-            &identity,
-            1,
-            2,
-            peer_addr,
-            &second_packet,
-            second_header,
-        )
-        .await
-        .unwrap();
-
-        assert!(packets.is_empty());
-        assert!(promote.is_none());
-        let exchanges = state.exchanges.lock().await;
-        let exchange = exchanges.get(&2).unwrap();
-        assert_eq!(
-            exchange.local.as_ref().unwrap().offer_id,
-            restarted_offer_id
-        );
-        assert_eq!(exchange.peer.as_ref().unwrap().offer_id, 101);
-        assert_eq!(
-            exchange.candidate.as_ref().unwrap().exchange_id,
-            candidate_exchange_id
-        );
-        assert!(exchange.stale_ready.restart_used);
-    }
-
-    #[tokio::test]
-    async fn lower_node_ignores_stale_ready_from_unexpected_address() {
-        let identity = test_identity("1");
-        let state = test_socket_state().await;
-        state.exchanges.lock().await.insert(2, test_exchange(false));
-        let header = UdpPacketHeader {
-            kind: UdpPacketKind::KeyReady,
-            src: 2,
-            dst: 1,
-            seq: 99,
-        };
-        let packet = header.encode();
-
-        let (packets, promote) = accept_key_ready(
-            &state,
-            &identity,
-            1,
-            2,
-            SocketAddr::from(([127, 0, 0, 1], 64743)),
-            &packet,
-            header,
-        )
-        .await
-        .unwrap();
-
-        assert!(packets.is_empty());
-        assert!(promote.is_none());
-        let exchanges = state.exchanges.lock().await;
-        let exchange = exchanges.get(&2).unwrap();
-        assert_eq!(exchange.local.as_ref().unwrap().offer_id, 11);
-        assert_eq!(exchange.peer.as_ref().unwrap().offer_id, 13);
-        assert_eq!(exchange.candidate.as_ref().unwrap().exchange_id, 17);
-        assert!(!exchange.stale_ready.restart_used);
-    }
-
-    #[test]
-    fn key_ready_logs_are_rate_limited_and_count_suppressed_events() {
-        let mut limiter = LogRateLimit::default();
-        let now = Instant::now();
-
-        assert_eq!(limiter.record(now), Some(0));
-        assert_eq!(limiter.record(now), None);
-        assert_eq!(limiter.force(now), 1);
-        assert_eq!(limiter.record(now), None);
-        assert_eq!(limiter.record(now + UDP_KEX_READY_LOG_INTERVAL), Some(1));
-    }
-
-    #[tokio::test]
-    async fn lower_node_defers_changed_higher_offer_while_candidate_active() {
-        let identity = test_identity("1");
-        let state = test_socket_state().await;
-        state.exchanges.lock().await.insert(2, test_exchange(false));
-        let (_, public_key) = generate_ephemeral_keypair().unwrap();
-
-        let (packets, promote) = accept_peer_offer(
-            &state,
-            &identity,
-            1,
-            2,
-            SocketAddr::from(([127, 0, 0, 1], 64742)),
-            PeerKeyOffer {
-                offer_id: 99,
-                public_key,
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(packets, vec![vec![0xaa], vec![0xbb]]);
-        assert!(promote.is_none());
-
-        let exchanges = state.exchanges.lock().await;
-        let exchange = exchanges.get(&2).unwrap();
-        assert_eq!(exchange.local.as_ref().unwrap().offer_id, 11);
-        assert_eq!(exchange.peer.as_ref().unwrap().offer_id, 13);
-        assert_eq!(exchange.candidate.as_ref().unwrap().exchange_id, 17);
-    }
-
-    // ---- Deterministic two-node key-exchange simulation -------------------
+    // ---- Deterministic two-node Noise handshake simulation ----------------
     //
-    // Drives the real accept/retransmit state machine of two nodes (ids 1 and
-    // 6, like wz and sgp) over a lossy in-memory link on a virtual clock.
-    // Certificate verification and the rate limiters (the preambles of
-    // handle_key_offer/handle_key_ready) are deliberately out of scope: only
-    // the symmetric Offer/Ready logic and the dial retry behaviour are.
+    // Drives the real initiator/responder/retransmit state machine of two
+    // nodes (ids 1 and 6) over a lossy in-memory link on a virtual clock.
+    // The binding lookup and the rate limiters (the preambles of
+    // handle_noise_init/handle_noise_resp) are out of scope: both nodes hold
+    // the two ends of one post-quantum stream binding.
 
     const SIM_HALF_OPEN_TEARDOWN: Duration = Duration::from_secs(20);
+    const SIM_WALL_EPOCH_NS: u64 = 1_800_000_000_000_000_000;
 
     struct SimRng(u64);
 
@@ -4797,10 +4965,10 @@ mod tests {
         latency: Duration,
         /// Everything is dropped before this instant.
         blackout_until: Duration,
-        /// Every KeyReady is dropped before this instant.
-        drop_ready_before: Duration,
-        /// Node 6 abandons its exchange (as after a 30 s exhaustion and a
-        /// re-dial) at this instant, rotating its Offer.
+        /// Every NoiseResp is dropped before this instant.
+        drop_resp_before: Duration,
+        /// Node 6 abandons its own init (keeping any responder candidate) and
+        /// re-dials at this instant.
         restart_higher_at: Option<Duration>,
     }
 
@@ -4811,7 +4979,7 @@ mod tests {
                 loss_reverse: 0.0,
                 latency: Duration::from_millis(40),
                 blackout_until: Duration::ZERO,
-                drop_ready_before: Duration::ZERO,
+                drop_resp_before: Duration::ZERO,
                 restart_higher_at: None,
             }
         }
@@ -4827,10 +4995,10 @@ mod tests {
 
     struct SimNode {
         id: NodeIdentifier,
-        identity: Arc<NodeIdentity>,
+        binding: UdpBinding,
         state: Arc<UdpSocketState>,
         addr: SocketAddr,
-        /// (seal_key, open_key) once the node considers the session promoted.
+        /// (seal_key, open_key) of the node's current session.
         promoted: Option<([u8; 32], [u8; 32])>,
         promoted_at: Option<Duration>,
         dial_at: Duration,
@@ -4856,15 +5024,11 @@ mod tests {
         }
     }
 
-    async fn sim_node(
-        id: NodeIdentifier,
-        identity: Arc<NodeIdentity>,
-        port: u16,
-        dial_at: Duration,
-    ) -> SimNode {
+    async fn sim_node(id: NodeIdentifier, port: u16, dial_at: Duration) -> SimNode {
         SimNode {
             id,
-            identity,
+            // Both ends derive identical material from one TLS stream.
+            binding: test_binding(0x5a),
             state: test_socket_state().await,
             addr: SocketAddr::from(([127, 0, 0, 1], port)),
             promoted: None,
@@ -4899,9 +5063,9 @@ mod tests {
         if elapsed < link.blackout_until {
             return true;
         }
-        let is_ready = UdpPacketHeader::decode(packet)
-            .is_ok_and(|header| header.kind == UdpPacketKind::KeyReady);
-        if is_ready && elapsed < link.drop_ready_before {
+        let is_resp = UdpPacketHeader::decode(packet)
+            .is_ok_and(|header| header.kind == UdpPacketKind::NoiseResp);
+        if is_resp && elapsed < link.drop_resp_before {
             return true;
         }
         if from == 0 {
@@ -4911,22 +5075,21 @@ mod tests {
         }
     }
 
-    fn sim_identities() -> [Arc<NodeIdentity>; 2] {
-        [Arc::new(test_identity("1")), Arc::new(test_identity("6"))]
+    fn sim_keys_match(a: Option<([u8; 32], [u8; 32])>, b: Option<([u8; 32], [u8; 32])>) -> bool {
+        matches!((a, b), (Some((seal_a, open_a)), Some((seal_b, open_b))) if seal_a == open_b && open_a == seal_b)
     }
 
-    /// Run the exchange between nodes 1 (index 0) and 6 (index 1).
+    /// Run the handshake between nodes 1 (index 0) and 6 (index 1).
     async fn run_kex_sim(
         seed: u64,
         link: SimLink,
         dial_at: [Duration; 2],
         horizon: Duration,
-        identities: &[Arc<NodeIdentity>; 2],
     ) -> SimOutcome {
         let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut nodes = [
-            sim_node(1, identities[0].clone(), 41001, dial_at[0]).await,
-            sim_node(6, identities[1].clone(), 41006, dial_at[1]).await,
+            sim_node(1, 41001, dial_at[0]).await,
+            sim_node(6, 41006, dial_at[1]).await,
         ];
         let origin = Instant::now();
         let step = Duration::from_millis(25);
@@ -4945,12 +5108,16 @@ mod tests {
                 && nodes[1].promoted.is_none()
             {
                 restarted = true;
-                nodes[1].state.exchanges.lock().await.remove(&1);
+                if let Some(exchange) = nodes[1].state.exchanges.lock().await.get_mut(&1) {
+                    exchange.initiator = None;
+                    exchange.init_budget.reset();
+                }
                 nodes[1].attempt = None;
                 nodes[1].dial_at = elapsed;
             }
 
-            // 1. Deliver datagrams that have arrived.
+            // 1. Deliver datagrams that have arrived. Promoted nodes keep
+            //    answering: the peer may have torn its session down.
             let mut arrived = Vec::new();
             in_flight.retain(|entry| {
                 if entry.0 <= elapsed {
@@ -4964,40 +5131,36 @@ mod tests {
                 let from = 1 - to;
                 let header = UdpPacketHeader::decode(&packet).unwrap();
                 let node = &mut nodes[to];
-                if node.promoted.is_some() {
-                    continue;
-                }
                 let (packets, promote) = match header.kind {
-                    UdpPacketKind::KeyOffer => {
-                        let body = UdpHandshakeBody::decode(&packet).unwrap();
-                        let offer = PeerKeyOffer {
-                            offer_id: header.seq,
-                            public_key: body.ephemeral_public,
-                        };
-                        accept_peer_offer_at(
+                    UdpPacketKind::NoiseInit => (
+                        accept_noise_init_at(
                             &node.state,
-                            &node.identity,
                             node.id,
                             sim_node_id(from),
                             sim_addr(from),
-                            offer,
+                            &node.binding,
+                            &packet,
+                            header,
                             now,
                         )
                         .await
-                        .unwrap_or_default()
-                    }
-                    UdpPacketKind::KeyReady => accept_key_ready_at(
-                        &node.state,
-                        &node.identity,
-                        node.id,
-                        sim_node_id(from),
-                        sim_addr(from),
-                        &packet,
-                        header,
-                        now,
-                    )
-                    .await
-                    .unwrap_or_default(),
+                        .unwrap_or_default(),
+                        None,
+                    ),
+                    UdpPacketKind::NoiseResp => (
+                        Vec::new(),
+                        accept_noise_resp(
+                            &node.state,
+                            node.id,
+                            sim_node_id(from),
+                            sim_addr(from),
+                            &packet,
+                            header,
+                        )
+                        .await
+                        .ok()
+                        .flatten(),
+                    ),
                     // Data is modelled below, not as in-flight datagrams.
                     UdpPacketKind::Data => continue,
                 };
@@ -5015,9 +5178,9 @@ mod tests {
                 }
             }
 
-            // 2. A promoted node emits data; the peer's candidate accepts it
-            //    iff its open key equals the sender's seal key (the effect of
-            //    decrypt_with_candidate_data on the exchange).
+            // 2. A promoted node emits Data every 500 ms. The peer opens it with
+            //    its session if the keys match, else tries its responder
+            //    candidate (the effect of decrypt_with_candidate_data).
             for i in 0..2 {
                 let Some((seal_key, _)) = nodes[i].promoted else {
                     continue;
@@ -5030,19 +5193,24 @@ mod tests {
                     continue;
                 }
                 let peer = &mut nodes[1 - i];
-                if peer.promoted.is_some() {
+                if peer
+                    .promoted
+                    .is_some_and(|(_, open_key)| open_key == seal_key)
+                {
                     continue;
                 }
                 let promote = {
                     let mut exchanges = peer.state.exchanges.lock().await;
-                    exchanges.get_mut(&sim_node_id(i)).and_then(|exchange| {
-                        let candidate = exchange.candidate.as_mut()?;
-                        if candidate.open_key != seal_key {
+                    let promote = exchanges.get_mut(&sim_node_id(i)).and_then(|exchange| {
+                        if exchange.responder.as_ref()?.open_key != seal_key {
                             return None;
                         }
-                        candidate.ready_received = true;
-                        promote_if_ready(exchange, peer.id, sim_node_id(i))
-                    })
+                        confirm_responder_candidate(exchange, sim_node_id(i), sim_addr(i))
+                    });
+                    if promote.is_some() {
+                        exchanges.remove(&sim_node_id(i));
+                    }
+                    promote
                 };
                 if let Some(promote) = promote {
                     peer.promoted = Some((promote.seal_key, promote.open_key));
@@ -5053,26 +5221,19 @@ mod tests {
                 }
             }
 
-            // 2b. A half-open session (this side promoted, the peer never
-            //     did, so the peer cannot read its datagrams) dies on missed
-            //     keepalive pongs. Model that as a teardown after 20 s and a
-            //     fresh dial, so the sweep measures key-exchange progress and
-            //     not an artefact of the simulation having no session layer.
+            // 2b. A session the peer cannot read (it holds no session, or one
+            //     under other keys) dies on missed keepalive pongs. Model that
+            //     as a teardown after 20 s and a fresh dial. Teardown removes
+            //     only the session, never the exchange (as remove_session_if_current).
             for i in 0..2 {
                 let half_open = nodes[i].promoted.is_some()
-                    && nodes[1 - i].promoted.is_none()
+                    && !sim_keys_match(nodes[i].promoted, nodes[1 - i].promoted)
                     && nodes[i]
                         .promoted_at
                         .is_some_and(|at| elapsed.saturating_sub(at) >= SIM_HALF_OPEN_TEARDOWN);
                 if half_open {
                     nodes[i].promoted = None;
                     nodes[i].promoted_at = None;
-                    nodes[i]
-                        .state
-                        .exchanges
-                        .lock()
-                        .await
-                        .remove(&sim_node_id(1 - i));
                     nodes[i].attempt = None;
                     nodes[i].failures += 1;
                     nodes[i].dial_at = elapsed + sim_backoff(nodes[i].failures, &mut rng);
@@ -5080,12 +5241,10 @@ mod tests {
             }
 
             // 3. Retransmission ticks (the real loop sleeps 750 ms per tick).
+            //    Every node ticks: a promoted node may hold a candidate to reap.
             if elapsed >= next_tick {
                 next_tick += UDP_KEX_RETRANSMIT_INTERVAL;
                 for (i, node) in nodes.iter().enumerate() {
-                    if node.promoted.is_some() {
-                        continue;
-                    }
                     let (batches, _) =
                         collect_exchange_retransmits_at(&node.state, node.id, now).await;
                     for batch in batches {
@@ -5125,13 +5284,16 @@ mod tests {
                 if nodes[i].attempt.is_none() && elapsed >= nodes[i].dial_at {
                     let (tx, rx) = oneshot::channel();
                     nodes[i].attempt = Some((elapsed, rx));
-                    let packets = begin_symmetric_exchange_at(
-                        &nodes[i].identity,
+                    let wall_ns = SIM_WALL_EPOCH_NS + u64::try_from(elapsed.as_nanos()).unwrap();
+                    let packets = begin_noise_exchange_at(
                         &nodes[i].state,
+                        nodes[i].id,
                         sim_node_id(1 - i),
                         nodes[1 - i].addr,
+                        &nodes[i].binding,
                         tx,
                         now,
+                        wall_ns,
                     )
                     .await
                     .unwrap();
@@ -5148,43 +5310,42 @@ mod tests {
 
         SimOutcome {
             promoted_at: [nodes[0].promoted_at, nodes[1].promoted_at],
-            keys_match: match (nodes[0].promoted, nodes[1].promoted) {
-                (Some((seal0, open0)), Some((seal1, open1))) => seal0 == open1 && open0 == seal1,
-                _ => false,
-            },
+            keys_match: sim_keys_match(nodes[0].promoted, nodes[1].promoted),
         }
     }
 
-    /// Runs `runs` seeds and returns how many converged plus the slowest time.
+    /// Runs `runs` seeds; returns (converged, converged within 30 s, slowest).
     async fn sim_sweep(
         link: SimLink,
         dial_at: [Duration; 2],
         horizon: Duration,
-        identities: &[Arc<NodeIdentity>; 2],
         runs: u64,
-    ) -> (u64, Duration) {
+    ) -> (u64, u64, Duration) {
         let mut converged = 0;
+        let mut within_30s = 0;
         let mut slowest = Duration::ZERO;
         for seed in 1..=runs {
-            let outcome = run_kex_sim(seed, link, dial_at, horizon, identities).await;
+            let outcome = run_kex_sim(seed, link, dial_at, horizon).await;
             if outcome.converged() {
                 converged += 1;
-                slowest = slowest.max(outcome.converged_at().unwrap());
+                let at = outcome.converged_at().unwrap();
+                if at <= Duration::from_secs(30) {
+                    within_30s += 1;
+                }
+                slowest = slowest.max(at);
             }
         }
-        (converged, slowest)
+        (converged, within_30s, slowest)
     }
 
     const SIM_SIMULTANEOUS: [Duration; 2] = [Duration::ZERO, Duration::from_millis(300)];
 
     #[tokio::test]
     async fn kex_sim_lossless_promotes_on_first_exchange() {
-        let identities = sim_identities();
-        let (converged, slowest) = sim_sweep(
+        let (converged, _, slowest) = sim_sweep(
             SimLink::lossless(),
             SIM_SIMULTANEOUS,
             Duration::from_secs(5),
-            &identities,
             10,
         )
         .await;
@@ -5193,52 +5354,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kex_sim_survives_simultaneous_offers_with_random_loss() {
-        let identities = sim_identities();
-        for loss in [0.2, 0.3, 0.5] {
-            let (converged, slowest) = sim_sweep(
+    async fn kex_sim_survives_simultaneous_inits_with_random_loss() {
+        // Every seed must converge. Most must do so within 30 s; the rest
+        // are seeds where several inits and responses in a row were lost and
+        // the endpoint's dial backoff (up to 30 s) decides when the next try
+        // goes out. Handshake ids are random, so the retransmit jitter (and
+        // the exact tail) varies between runs: a 400-seed sweep at 50% loss
+        // converged 400/400, 352 within 30 s, slowest ~113 s.
+        for (loss, min_within_30s) in [(0.2, 40), (0.3, 37), (0.5, 30)] {
+            let (converged, within_30s, slowest) = sim_sweep(
                 SimLink::symmetric(loss),
                 SIM_SIMULTANEOUS,
-                Duration::from_secs(120),
-                &identities,
+                Duration::from_secs(300),
                 40,
             )
             .await;
             assert_eq!(converged, 40, "loss {loss}: only {converged}/40 converged");
-            eprintln!("loss {loss}: slowest {slowest:?}");
+            assert!(
+                within_30s >= min_within_30s,
+                "loss {loss}: only {within_30s}/40 within 30 s"
+            );
+            eprintln!("loss {loss}: {within_30s}/40 within 30 s, slowest {slowest:?}");
         }
     }
 
     #[tokio::test]
-    async fn kex_sim_recovers_when_both_readys_are_dropped() {
-        // Simultaneous Offers succeed, every Ready is lost for 20 s: the
-        // exchange must keep retransmitting Ready and still promote.
-        let identities = sim_identities();
+    async fn kex_sim_recovers_when_responses_are_dropped() {
+        // Every NoiseResp is lost for 20 s: the initiator must keep
+        // retransmitting its init, the responder keep re-answering, and both
+        // still promote.
         let link = SimLink {
-            drop_ready_before: Duration::from_secs(20),
+            drop_resp_before: Duration::from_secs(20),
             ..SimLink::lossless()
         };
-        let (converged, slowest) = sim_sweep(
-            link,
-            SIM_SIMULTANEOUS,
-            Duration::from_secs(60),
-            &identities,
-            10,
-        )
-        .await;
+        let (converged, _, slowest) =
+            sim_sweep(link, SIM_SIMULTANEOUS, Duration::from_secs(60), 10).await;
         assert_eq!(converged, 10);
-        eprintln!("ready blackout: slowest {slowest:?}");
+        eprintln!("resp blackout: slowest {slowest:?}");
     }
 
     #[tokio::test]
     async fn kex_sim_staggered_dials_converge() {
-        let identities = sim_identities();
         for offset in [1, 7, 15, 29] {
-            let (converged, slowest) = sim_sweep(
+            let (converged, _, slowest) = sim_sweep(
                 SimLink::symmetric(0.3),
                 [Duration::ZERO, Duration::from_secs(offset)],
                 Duration::from_secs(150),
-                &identities,
                 30,
             )
             .await;
@@ -5248,161 +5409,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kex_sim_higher_node_offer_rotation_does_not_starve_lower_node() {
-        // Node 6 re-creates its exchange (new Offer) while node 1 already holds
-        // a candidate built from the old one: node 1 defers the changed Offer
-        // and must still reach a promoted session.
-        let identities = sim_identities();
+    async fn kex_sim_higher_node_reinitiation_does_not_starve_lower_node() {
+        // Node 6 abandons its own init and re-dials while node 1 may already
+        // be answering or initiating: both must still reach one session.
         for restart_at in [Duration::from_millis(100), Duration::from_millis(900)] {
             let link = SimLink {
                 restart_higher_at: Some(restart_at),
                 ..SimLink::symmetric(0.25)
             };
-            let (converged, slowest) = sim_sweep(
-                link,
-                SIM_SIMULTANEOUS,
-                Duration::from_secs(150),
-                &identities,
-                40,
-            )
-            .await;
+            let (converged, _, slowest) =
+                sim_sweep(link, SIM_SIMULTANEOUS, Duration::from_secs(150), 40).await;
             assert_eq!(converged, 40, "restart {restart_at:?}: {converged}/40");
-            eprintln!("rotation {restart_at:?}: slowest {slowest:?}");
+            eprintln!("re-initiation {restart_at:?}: slowest {slowest:?}");
         }
     }
 
     #[tokio::test]
     async fn kex_sim_recovers_after_exhaustion_and_redial() {
-        // Nothing gets through for 70 s, longer than two 30 s exchange
+        // Nothing gets through for 70 s, longer than two 30 s handshake
         // lifetimes. Each side must clean up and re-dial rather than wedge.
-        let identities = sim_identities();
         let link = SimLink {
             blackout_until: Duration::from_secs(70),
             ..SimLink::lossless()
         };
-        let (converged, slowest) = sim_sweep(
-            link,
-            SIM_SIMULTANEOUS,
-            Duration::from_secs(70 + 60),
-            &identities,
-            10,
-        )
-        .await;
+        let (converged, _, slowest) =
+            sim_sweep(link, SIM_SIMULTANEOUS, Duration::from_secs(70 + 60), 10).await;
         assert_eq!(converged, 10);
         assert!(
             slowest < Duration::from_secs(70 + 45),
             "slowest {slowest:?} after the path reopened"
         );
-    }
-
-    #[tokio::test]
-    async fn redial_replaces_an_exhausted_exchange_instead_of_joining_it() {
-        // The retransmit loop only reaps an exhausted exchange on its next
-        // tick. A dial that lands in that gap used to join the dead exchange
-        // and fail within one tick (`elapsed_ms=120` in the field logs).
-        let identity = test_identity("1");
-        let state = test_socket_state().await;
-        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 64742));
-        let t0 = Instant::now();
-
-        let (first_tx, mut first_rx) = oneshot::channel();
-        begin_symmetric_exchange_at(&identity, &state, 6, peer_addr, first_tx, t0)
-            .await
-            .unwrap();
-        let first_offer = state
-            .exchanges
-            .lock()
-            .await
-            .get(&6)
-            .unwrap()
-            .local
-            .as_ref()
-            .unwrap()
-            .offer_id;
-
-        // Drive the budget to exhaustion without reaping the entry.
-        let exhausted_at = t0 + UDP_KEX_MAX_RETRANSMIT_AGE + Duration::from_millis(1);
-        {
-            let mut exchanges = state.exchanges.lock().await;
-            let exchange = exchanges.get_mut(&6).unwrap();
-            let _ = exchange_packets_due(exchange, exhausted_at, 1, 6);
-            assert!(exchange_retransmit_exhausted(exchange, exhausted_at));
-        }
-
-        let (second_tx, mut second_rx) = oneshot::channel();
-        let packets =
-            begin_symmetric_exchange_at(&identity, &state, 6, peer_addr, second_tx, exhausted_at)
-                .await
-                .unwrap();
-
-        assert!(
-            matches!(first_rx.try_recv(), Ok(Err(_))),
-            "old waiter fails"
-        );
-        assert!(
-            matches!(
-                second_rx.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ),
-            "the new dial keeps waiting"
-        );
-        let exchanges = state.exchanges.lock().await;
-        let exchange = exchanges.get(&6).unwrap();
-        assert_ne!(exchange.local.as_ref().unwrap().offer_id, first_offer);
-        assert!(!exchange_retransmit_exhausted(exchange, exhausted_at));
-        assert_eq!(exchange.waiters.len(), 1);
-        assert!(!packets.is_empty());
-    }
-
-    #[tokio::test]
-    async fn redial_replaces_an_exchange_whose_budget_ran_out_before_any_tick() {
-        // Same gap as above, but no tick or accept has looked at the
-        // exchange since its age limit passed, so the exhaustion has not
-        // been noticed (logged) yet. The dial must still start afresh.
-        let identity = test_identity("1");
-        let state = test_socket_state().await;
-        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 64742));
-        let t0 = Instant::now();
-
-        let (first_tx, mut first_rx) = oneshot::channel();
-        begin_symmetric_exchange_at(&identity, &state, 6, peer_addr, first_tx, t0)
-            .await
-            .unwrap();
-        let first_offer = state
-            .exchanges
-            .lock()
-            .await
-            .get(&6)
-            .unwrap()
-            .local
-            .as_ref()
-            .unwrap()
-            .offer_id;
-
-        let expired_at = t0 + UDP_KEX_MAX_RETRANSMIT_AGE + Duration::from_millis(1);
-        let (second_tx, mut second_rx) = oneshot::channel();
-        let packets =
-            begin_symmetric_exchange_at(&identity, &state, 6, peer_addr, second_tx, expired_at)
-                .await
-                .unwrap();
-
-        assert!(
-            matches!(first_rx.try_recv(), Ok(Err(_))),
-            "old waiter fails"
-        );
-        assert!(
-            matches!(
-                second_rx.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ),
-            "the new dial keeps waiting"
-        );
-        let exchanges = state.exchanges.lock().await;
-        let exchange = exchanges.get(&6).unwrap();
-        assert_ne!(exchange.local.as_ref().unwrap().offer_id, first_offer);
-        assert_eq!(exchange.waiters.len(), 1);
-        assert!(!packets.is_empty(), "the fresh offer goes out at once");
-        assert!(!exchange_retransmit_exhausted(exchange, expired_at));
     }
 
     #[tokio::test]

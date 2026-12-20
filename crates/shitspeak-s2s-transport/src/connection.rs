@@ -41,6 +41,7 @@ use super::metrics::{
 use super::service_level::{
     DeliveryPath, MessageClass, PeerAddress, RoutingMetric, ServiceLevel, TransportKind,
 };
+use super::udp_binding::{UdpBinding, UdpBindingId};
 
 const MAX_OBSERVED_REMOTE_IPS: usize = 8;
 const BACKOFF_JITTER_DIVISOR: u64 = 5;
@@ -733,6 +734,10 @@ pub(crate) struct ActiveStream {
     /// Per-session keepalive record shared with the stream pump; `None` for
     /// sessions without a stream pump (UDP) and test streams.
     activity: Option<Arc<super::stream_io::SessionActivity>>,
+    /// PSK and id that key the UDP Noise handshake, exported from this
+    /// stream's post-quantum TLS session. `None` for UDP, QUIC, classical
+    /// TLS and test streams.
+    udp_binding: Option<UdpBinding>,
 }
 
 impl ActiveStream {
@@ -752,6 +757,7 @@ impl ActiveStream {
             installed_at: Instant::now(),
             redundant_close_code: None,
             activity: None,
+            udp_binding: None,
         }
     }
 
@@ -770,6 +776,7 @@ impl ActiveStream {
             installed_at: Instant::now(),
             redundant_close_code: None,
             activity: None,
+            udp_binding: None,
         }
     }
 
@@ -790,6 +797,7 @@ impl ActiveStream {
             installed_at: Instant::now(),
             redundant_close_code: None,
             activity: None,
+            udp_binding: None,
         }
     }
 
@@ -842,6 +850,16 @@ impl ActiveStream {
     ) -> Self {
         self.activity = Some(activity);
         self
+    }
+
+    /// Attach the UDP handshake binding exported from this stream's TLS session.
+    pub(crate) fn with_udp_binding(mut self, binding: Option<UdpBinding>) -> Self {
+        self.udp_binding = binding;
+        self
+    }
+
+    pub(crate) fn udp_binding(&self) -> Option<&UdpBinding> {
+        self.udp_binding.as_ref()
     }
 
     /// Whether this session's own keepalives are being answered: fewer than
@@ -3664,12 +3682,40 @@ impl PeerState {
         g.values().any(ActiveStream::is_alive)
     }
 
-    pub(crate) fn has_live_reliable_stream(&self) -> bool {
+    /// Binding of the newest live reliable stream that negotiated a
+    /// post-quantum key exchange. The UDP initiator keys its handshake on it.
+    pub(crate) fn newest_udp_binding(&self) -> Option<UdpBinding> {
         let mut streams = self.stream_entries();
         prune_dead_streams(&mut streams);
-        streams.values().any(|stream| {
-            stream.is_alive() && stream.transport().is_acceptable_for(ServiceLevel::Reliable)
-        })
+        streams
+            .values()
+            .filter(|stream| {
+                stream.is_alive() && stream.transport().is_acceptable_for(ServiceLevel::Reliable)
+            })
+            .filter_map(|stream| {
+                stream
+                    .udp_binding()
+                    .map(|binding| (stream.installed_at(), binding))
+            })
+            .max_by_key(|(installed_at, _)| *installed_at)
+            .map(|(_, binding)| binding.clone())
+    }
+
+    /// The live stream binding a received NoiseInit names, if any.
+    pub(crate) fn udp_binding_by_id(&self, id: &UdpBindingId) -> Option<UdpBinding> {
+        let mut streams = self.stream_entries();
+        prune_dead_streams(&mut streams);
+        streams
+            .values()
+            .filter(|stream| stream.is_alive())
+            .filter_map(ActiveStream::udp_binding)
+            .find(|binding| binding.binding_id() == *id)
+            .cloned()
+    }
+
+    /// Whether a UDP handshake to this peer can be keyed right now.
+    pub(crate) fn has_udp_binding(&self) -> bool {
+        self.newest_udp_binding().is_some()
     }
 
     /// Whether a stream on `transport` is live, whichever side dialled it.
@@ -5243,6 +5289,62 @@ mod tests {
             ),
             rx,
         )
+    }
+
+    #[test]
+    fn udp_binding_lookup_uses_live_streams_only() {
+        use crate::udp_binding::{UDP_BINDING_EXPORTER_LEN, UDP_BINDING_ID_LEN};
+        let peer = peer_for_address_tests();
+        assert!(peer.newest_udp_binding().is_none());
+        assert!(!peer.has_udp_binding());
+        let older = UdpBinding::from_exporter(&[1; UDP_BINDING_EXPORTER_LEN]);
+        let newer = UdpBinding::from_exporter(&[2; UDP_BINDING_EXPORTER_LEN]);
+
+        let (plain, plain_rx) =
+            active_stream_for_test(TransportKind::Quic, "10.0.0.1:1000".parse().unwrap(), true);
+        let (old_stream, old_rx) =
+            active_stream_for_test(TransportKind::Tcp, "10.0.0.1:1001".parse().unwrap(), true);
+        std::thread::sleep(Duration::from_millis(2));
+        let budget = crate::adaptive_queue::AdaptiveQueueBudget::new(1024 * 1024);
+        let (new_tx, new_rx) =
+            crate::adaptive_queue::AdaptiveQueueSender::new(budget.split(1024 * 1024));
+        let new_closed = CancellationToken::new();
+        let new_stream = ActiveStream::new(
+            TransportKind::Kcp,
+            Some("10.0.0.1:1002".parse().unwrap()),
+            new_tx,
+            new_closed.clone(),
+            true,
+        );
+        // Keep the receivers alive for the duration of the test.
+        std::mem::forget(plain_rx);
+        std::mem::forget(old_rx);
+        std::mem::forget(new_rx);
+        peer.install_stream(plain);
+        assert!(
+            !peer.has_udp_binding(),
+            "a stream without a binding does not count"
+        );
+        peer.install_stream(old_stream.with_udp_binding(Some(older.clone())));
+        peer.install_stream(new_stream.with_udp_binding(Some(newer.clone())));
+
+        assert_eq!(
+            peer.newest_udp_binding().map(|b| b.binding_id()),
+            Some(newer.binding_id())
+        );
+        assert!(peer.udp_binding_by_id(&older.binding_id()).is_some());
+        assert!(
+            peer.udp_binding_by_id(&[0xff; UDP_BINDING_ID_LEN])
+                .is_none()
+        );
+
+        new_closed.cancel();
+        assert_eq!(
+            peer.newest_udp_binding().map(|b| b.binding_id()),
+            Some(older.binding_id()),
+            "a dead stream's binding is gone"
+        );
+        assert!(peer.udp_binding_by_id(&newer.binding_id()).is_none());
     }
 
     #[test]

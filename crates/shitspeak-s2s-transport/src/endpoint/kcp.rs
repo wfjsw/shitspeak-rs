@@ -24,6 +24,7 @@ use super::super::service_level::TransportKind;
 use super::super::session_metrics::{
     HandshakeDirection, HandshakeFailureReason, record_handshake_failure,
 };
+use super::super::udp_binding::tls_udp_binding;
 use super::{
     Endpoint, classify_dialed_self_loop, inbound_identity_conflict, install_stream_session,
     mux::{DISCRIMINATOR_LEN, PrefixedUdpSocket, UdpMuxSet},
@@ -142,6 +143,10 @@ impl Endpoint for KcpEndpoint {
                 ),
             ));
         }
+        let udp_binding = {
+            let (_, conn) = tls.get_ref();
+            tls_udp_binding(&**conn, peer_node, TransportKind::Kcp)
+        };
         install_stream_session(
             &inner,
             peer_node,
@@ -151,6 +156,7 @@ impl Endpoint for KcpEndpoint {
             Some(dial_started_at),
             tls,
             native_sampler,
+            udp_binding,
         );
         Ok(())
     }
@@ -181,6 +187,10 @@ impl Endpoint for KcpEndpoint {
                 classify_dialed_self_loop(&inner, TransportKind::Kcp, addr, exporter).await,
             );
         }
+        let udp_binding = {
+            let (_, conn) = tls.get_ref();
+            tls_udp_binding(&**conn, peer_node, TransportKind::Kcp)
+        };
         install_stream_session(
             &inner,
             peer_node,
@@ -190,6 +200,7 @@ impl Endpoint for KcpEndpoint {
             Some(dial_started_at),
             tls,
             native_sampler,
+            udp_binding,
         );
         Ok(peer_node)
     }
@@ -307,6 +318,10 @@ async fn handle_inbound(
     inner
         .get_or_create_peer(peer_node)
         .note_observed_remote_addr(TransportKind::Kcp, peer_addr);
+    let udp_binding = {
+        let (_, conn) = tls.get_ref();
+        tls_udp_binding(&**conn, peer_node, TransportKind::Kcp)
+    };
     install_stream_session(
         &inner,
         peer_node,
@@ -316,6 +331,7 @@ async fn handle_inbound(
         None,
         tls,
         native_sampler,
+        udp_binding,
     );
     Ok(())
 }

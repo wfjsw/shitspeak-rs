@@ -46,6 +46,7 @@ use super::session_metrics::{
     record_dial_result, record_handshake_failure,
 };
 use super::stream_io::{KeepalivePolicy, StreamPumpConfig, spawn_stream_pump};
+use super::udp_binding::UdpBinding;
 
 pub(crate) mod kcp;
 pub(crate) mod mux;
@@ -274,6 +275,8 @@ pub(crate) async fn start_all(inner: Arc<ManagerInner>) -> io::Result<()> {
 /// registers the resulting [`ActiveStream`] on `peer`. `remote_addr` and
 /// `is_dialer` form part of the live-session key so multiple usable paths to
 /// the same peer can coexist.
+/// `udp_binding` keys the UDP Noise handshake (TCP/KCP over post-quantum TLS only).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn install_stream_session<S>(
     inner: &Arc<ManagerInner>,
     peer_node: NodeIdentifier,
@@ -283,6 +286,7 @@ pub(crate) fn install_stream_session<S>(
     dial_started_at: Option<Instant>,
     stream: S,
     native_sampler: Option<BoxedNativeLossSampler>,
+    udp_binding: Option<UdpBinding>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -318,6 +322,7 @@ pub(crate) fn install_stream_session<S>(
         inner.shutdown().child_token(),
         native_sampler,
     );
+    let active = active.with_udp_binding(udp_binding);
     if inner.shutdown().is_cancelled() {
         active.cancel();
         return;
@@ -630,8 +635,9 @@ fn peer_retry_ready(
     })
 }
 
+/// UDP is dialled only when a live post-quantum stream can key its Noise handshake.
 fn address_dial_allowed(peer: &PeerState, addr: PeerAddress) -> bool {
-    addr.transport() != TransportKind::Udp || peer.has_live_reliable_stream()
+    addr.transport() != TransportKind::Udp || peer.has_udp_binding()
 }
 
 fn compare_dial_candidates(
@@ -1632,6 +1638,19 @@ mod tests {
         ));
     }
 
+    fn install_bound_live_stream_for(peer: &PeerState, transport: TransportKind) {
+        let budget = super::super::adaptive_queue::AdaptiveQueueBudget::new(1024 * 1024);
+        let (tx, rx) =
+            super::super::adaptive_queue::AdaptiveQueueSender::new(budget.split(1024 * 1024));
+        std::mem::forget(rx);
+        peer.install_stream(
+            ActiveStream::new(transport, None, tx, CancellationToken::new(), false)
+                .with_udp_binding(Some(crate::udp_binding::UdpBinding::from_exporter(
+                    &[9; crate::udp_binding::UDP_BINDING_EXPORTER_LEN],
+                ))),
+        );
+    }
+
     fn install_live_stream_at(peer: &PeerState, remote_addr: &str) {
         let budget = super::super::adaptive_queue::AdaptiveQueueBudget::new(1024 * 1024);
         let (tx, rx) =
@@ -1792,7 +1811,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_retry_ready_does_not_arm_udp_without_a_live_reliable_transport() {
+    fn peer_retry_ready_does_not_arm_udp_without_a_post_quantum_stream_binding() {
         let cfg = TransportConfig::new("ca.pem".into(), "cert.pem".into(), "key.pem".into());
         let peer = PeerState::new(
             2,
@@ -1816,7 +1835,11 @@ mod tests {
         install_live_stream_for(&peer, TransportKind::Udp);
         assert!(!address_dial_allowed(&peer, udp));
 
+        // A live reliable stream with a classical key exchange carries no binding.
         install_live_stream_for(&peer, TransportKind::Tcp);
+        assert!(!address_dial_allowed(&peer, udp));
+
+        install_bound_live_stream_for(&peer, TransportKind::Kcp);
         assert!(address_dial_allowed(&peer, udp));
     }
 

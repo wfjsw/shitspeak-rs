@@ -27,8 +27,8 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 pub fn build_tls_configs(
     identity: &NodeIdentity,
 ) -> Result<(Arc<ServerConfig>, Arc<ClientConfig>), ConfigError> {
-    let server = build_server(identity)?;
-    let client = build_client(identity)?;
+    let server = build_server(identity, crypto_provider())?;
+    let client = build_client(identity, crypto_provider())?;
     Ok((Arc::new(server), Arc::new(client)))
 }
 
@@ -54,7 +54,10 @@ pub(crate) fn verify_peer_cert_chain(
         .map(|_| ())
 }
 
-fn build_server(identity: &NodeIdentity) -> Result<ServerConfig, ConfigError> {
+fn build_server(
+    identity: &NodeIdentity,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<ServerConfig, ConfigError> {
     let verifier =
         WebPkiClientVerifier::builder_with_provider(identity.roots().clone(), crypto_provider())
             .build()
@@ -63,19 +66,22 @@ fn build_server(identity: &NodeIdentity) -> Result<ServerConfig, ConfigError> {
     let key = clone_key(identity.key());
     let chain = identity.chain().to_vec();
 
-    let cfg = ServerConfig::builder_with_provider(crypto_provider())
+    let cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(chain, key)?;
     Ok(cfg)
 }
 
-fn build_client(identity: &NodeIdentity) -> Result<ClientConfig, ConfigError> {
+fn build_client(
+    identity: &NodeIdentity,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<ClientConfig, ConfigError> {
     let verifier = Arc::new(CaPinnedVerifier::new(identity.roots().clone()));
     let key = clone_key(identity.key());
     let chain = identity.chain().to_vec();
 
-    let cfg = ClientConfig::builder_with_provider(crypto_provider())
+    let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
@@ -263,5 +269,96 @@ mod tests {
             verify_peer_cert_chain(trusted.roots().clone(), untrusted_peer.chain()).is_err(),
             "S2S peer certificates must chain to the configured s2s.ca_path only"
         );
+    }
+
+    use crate::service_level::TransportKind;
+    use crate::udp_binding::tls_udp_binding;
+
+    fn provider_with_kx_groups(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> Arc<rustls::crypto::CryptoProvider> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = groups;
+        Arc::new(provider)
+    }
+
+    fn handshake_in_memory(
+        client_cfg: Arc<ClientConfig>,
+        server_cfg: Arc<ServerConfig>,
+    ) -> (rustls::ClientConnection, rustls::ServerConnection) {
+        let server_name = ServerName::try_from("node-10").unwrap();
+        let mut client = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        for _ in 0..16 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            let mut rd = wire.as_slice();
+            while !rd.is_empty() {
+                server.read_tls(&mut rd).unwrap();
+            }
+            server.process_new_packets().unwrap();
+            let mut wire = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+            let mut rd = wire.as_slice();
+            while !rd.is_empty() {
+                client.read_tls(&mut rd).unwrap();
+            }
+            client.process_new_packets().unwrap();
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        (client, server)
+    }
+
+    fn negotiated_group(conn: &rustls::ClientConnection) -> Option<rustls::NamedGroup> {
+        conn.negotiated_key_exchange_group()
+            .map(|group| group.name())
+    }
+
+    #[test]
+    fn post_quantum_tls_stream_yields_matching_udp_binding() {
+        let dir = TempDir::new().unwrap();
+        let id = mint(&dir, "10");
+        let (server_cfg, client_cfg) = build_tls_configs(&id).unwrap();
+        let (client, server) = handshake_in_memory(client_cfg.clone(), server_cfg.clone());
+        assert_eq!(
+            negotiated_group(&client),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        let client_binding =
+            tls_udp_binding(&*client, 10, TransportKind::Tcp).expect("client binding");
+        let server_binding =
+            tls_udp_binding(&*server, 10, TransportKind::Tcp).expect("server binding");
+        assert_eq!(client_binding.psk(), server_binding.psk());
+        assert_eq!(client_binding.binding_id(), server_binding.binding_id());
+
+        let (other_client, _other_server) = handshake_in_memory(client_cfg, server_cfg);
+        let other = tls_udp_binding(&*other_client, 10, TransportKind::Tcp).expect("binding");
+        assert_ne!(other.binding_id(), client_binding.binding_id());
+        assert_ne!(other.psk(), client_binding.psk());
+    }
+
+    #[test]
+    fn classical_tls_stream_yields_no_udp_binding() {
+        let dir = TempDir::new().unwrap();
+        let id = mint(&dir, "10");
+        let server_cfg = Arc::new(build_server(&id, crypto_provider()).unwrap());
+        let client_cfg = Arc::new(
+            build_client(
+                &id,
+                provider_with_kx_groups(vec![rustls::crypto::aws_lc_rs::kx_group::X25519]),
+            )
+            .unwrap(),
+        );
+        let (client, server) = handshake_in_memory(client_cfg, server_cfg);
+        assert_eq!(negotiated_group(&client), Some(rustls::NamedGroup::X25519));
+        assert!(tls_udp_binding(&*client, 10, TransportKind::Tcp).is_none());
+        assert!(tls_udp_binding(&*server, 10, TransportKind::Tcp).is_none());
     }
 }

@@ -43,6 +43,7 @@ use super::super::stream_io::{
     KeepalivePolicy, StreamLanePolicy, StreamPumpConfig, spawn_stream_lane_pump,
     stream_handoff_lane_bytes,
 };
+use super::super::udp_binding::quic_udp_binding;
 use super::{
     Endpoint, classify_dialed_self_loop, inbound_identity_conflict, install_stream_session,
     mux::{DISCRIMINATOR_LEN, PrefixedUdpSocket, UdpMuxSet},
@@ -750,6 +751,7 @@ async fn install_quic_connection(
     conn: quinn::Connection,
     protocol: QuicProtocolVersion,
 ) -> io::Result<()> {
+    let udp_binding = quic_udp_binding(peer_node);
     match protocol {
         QuicProtocolVersion::V1 => {
             let native_sampler = Some(native_stats::quic_sampler(conn.clone()));
@@ -790,6 +792,7 @@ async fn install_quic_connection(
                 dial_started_at,
                 BiStream { send, recv },
                 native_sampler,
+                udp_binding,
             );
             record_quic_protocol_event(
                 QuicProtocolStage::Setup,
