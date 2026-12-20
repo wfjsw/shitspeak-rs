@@ -4150,6 +4150,77 @@ mod tests {
         NodeIdentity::load(&ca_path, &cert_path, &key_path).unwrap()
     }
 
+    /// Two identities signed by one shared CA, so each verifies the other.
+    fn test_identity_pair(first_cn: &str, second_cn: &str) -> (NodeIdentity, NodeIdentity) {
+        let dir = TempDir::new().unwrap();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(vec!["s2s-udp-test-ca".to_string()]).unwrap();
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "s2s-udp-test-ca");
+        ca_params.distinguished_name = ca_dn;
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert: Certificate = ca_params.self_signed(&ca_key).unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        File::create(&ca_path)
+            .unwrap()
+            .write_all(ca_cert.pem().as_bytes())
+            .unwrap();
+        let mint = |cn: &str| {
+            let node_key = KeyPair::generate().unwrap();
+            let mut node_params = CertificateParams::new(vec![format!("node-{cn}")]).unwrap();
+            let mut node_dn = DistinguishedName::new();
+            node_dn.push(DnType::CommonName, cn);
+            node_params.distinguished_name = node_dn;
+            let node_cert = node_params.signed_by(&node_key, &ca_cert, &ca_key).unwrap();
+            let cert_path = dir.path().join(format!("cert-{cn}.pem"));
+            let key_path = dir.path().join(format!("key-{cn}.pem"));
+            File::create(&cert_path)
+                .unwrap()
+                .write_all(node_cert.pem().as_bytes())
+                .unwrap();
+            File::create(&key_path)
+                .unwrap()
+                .write_all(node_key.serialize_pem().as_bytes())
+                .unwrap();
+            NodeIdentity::load(&ca_path, &cert_path, &key_path).unwrap()
+        };
+        (mint(first_cn), mint(second_cn))
+    }
+
+    #[tokio::test]
+    async fn regression_acceptor_runs_kex_without_live_reliable_stream() {
+        // Gap 1 on the certificate exchange: the acceptor derives keys for a
+        // signed KeyOffer although it shares no live reliable stream with the
+        // sender. PASSES on the old code (demonstrates the gap). Slice C
+        // deletes it with the certificate exchange;
+        // `noise_init_without_binding_is_dropped` pins the fix.
+        let (acceptor_identity, dialer_identity) = test_identity_pair("6", "1");
+        let (mgr, _rx) = crate::manager::ConnectionManager::test_with_live_streams(6, 1, &[]);
+        let state = test_socket_state().await;
+        let offer = new_local_offer(&dialer_identity, 6).unwrap();
+        let header = UdpPacketHeader::decode(&offer.packet).unwrap();
+        assert!(!mgr.inner.get_peer(1).unwrap().has_live_reliable_stream());
+        handle_key_offer(
+            &state,
+            &mgr.inner,
+            &Arc::new(acceptor_identity),
+            &offer.packet,
+            header,
+            SocketAddr::from(([127, 0, 0, 1], 41001)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            state
+                .exchanges
+                .lock()
+                .await
+                .get(&1)
+                .is_some_and(|exchange| exchange.candidate.is_some()),
+            "the old acceptor derived keys without a live reliable stream"
+        );
+    }
+
     #[test]
     fn replay_window_accepts_new_and_rejects_duplicates() {
         let mut replay = ReplayWindow::default();
