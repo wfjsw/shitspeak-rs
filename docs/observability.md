@@ -112,6 +112,10 @@ counters are exported at zero before the first event.
   `shitspeak_s2s_lsdb_sync_lsas_total{direction=tx|rx}`: LSDB sync volume.
 - `shitspeak_s2s_lsdb_link_up_sync_total{decision=immediate|deferred|coalesced}`:
   link-up sync damper decisions.
+- `shitspeak_s2s_overlay_transport_policy_drops_total{body}`: overlay bodies
+  dropped because they arrived over a transport they may not ride (anything
+  but best-effort `OverlayData` over UDP). Honest nodes never trigger it; a
+  non-zero value means a peer sends control or reliable traffic over UDP.
 
 Fixed-label series appear at zero until the first event.
 

@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use tracing::warn;
 
-use shitspeak_s2s_transport::{AdaptiveInboundReceiver, Inbound};
+use shitspeak_s2s_transport::{AdaptiveInboundReceiver, Inbound, ServiceLevel, TransportKind};
 
 use super::distribution::DistributionPlane;
 use super::duplicate::DuplicateDetector;
@@ -135,6 +135,11 @@ async fn handle(
         return;
     }
     let body_kind = body_kind(&body);
+    if !admitted_over_transport(kind, &body) {
+        super::link_metrics::record_transport_policy_drop(body_kind);
+        tracing::debug!(%from, ?kind, body = body_kind, "dropping overlay body that may not ride this transport");
+        return;
+    }
     if ctx.duplicate_detector.is_quarantined(from) {
         ctx.duplicate_detector.record_drop(from, body_kind);
         return;
@@ -263,5 +268,66 @@ fn body_kind(body: &OverlayBody) -> &'static str {
         OverlayBody::IdentityProbe(_) => "IdentityProbe",
         OverlayBody::IdentityProbeResp(_) => "IdentityProbeResp",
         OverlayBody::OriginFenced(_) => "OriginFenced",
+    }
+}
+
+/// Whether `body` may arrive over a transport of `kind`. Honest senders only
+/// put best-effort overlay data on UDP (`ServiceLevel::is_acceptable_for`):
+/// Hello, LSAs, sync, control and reliable data always ride a stream. A body
+/// that could not have been sent over UDP is dropped instead of acted on.
+fn admitted_over_transport(kind: TransportKind, body: &OverlayBody) -> bool {
+    if kind.service_level() != ServiceLevel::BestEffort {
+        return true;
+    }
+    match body {
+        OverlayBody::Data(data) => {
+            super::proto::level_from_wire(data.service_level) == Some(ServiceLevel::BestEffort)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::proto::OverlayData;
+    use shitspeak_proto::s2s_overlay_proto::{Hello, LsaFlood};
+
+    fn data(level: ServiceLevel) -> OverlayBody {
+        OverlayBody::Data(OverlayData {
+            service_level: super::super::proto::level_to_wire(level),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn udp_admits_only_best_effort_overlay_data() {
+        assert!(admitted_over_transport(
+            TransportKind::Udp,
+            &data(ServiceLevel::BestEffort)
+        ));
+        for refused in [
+            data(ServiceLevel::Reliable),
+            data(ServiceLevel::ReliableLowLatency),
+            OverlayBody::Hello(Hello::default()),
+            OverlayBody::LsaFlood(LsaFlood::default()),
+        ] {
+            assert!(
+                !admitted_over_transport(TransportKind::Udp, &refused),
+                "{} must not be accepted over UDP",
+                body_kind(&refused)
+            );
+        }
+    }
+
+    #[test]
+    fn stream_transports_admit_every_body() {
+        for kind in [TransportKind::Tcp, TransportKind::Kcp, TransportKind::Quic] {
+            assert!(admitted_over_transport(kind, &data(ServiceLevel::Reliable)));
+            assert!(admitted_over_transport(
+                kind,
+                &OverlayBody::Hello(Hello::default())
+            ));
+        }
     }
 }

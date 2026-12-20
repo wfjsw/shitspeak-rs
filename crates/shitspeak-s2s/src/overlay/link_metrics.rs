@@ -292,6 +292,7 @@ struct LinkMetricsState {
     sync_bytes: [[u64; SyncKind::COUNT]; SyncDirection::COUNT],
     sync_lsas: [u64; SyncDirection::COUNT],
     link_up_sync: [u64; LinkUpSyncDecision::COUNT],
+    transport_policy_drops: BTreeMap<&'static str, u64>,
 }
 
 impl LinkMetricsState {
@@ -350,6 +351,10 @@ impl LinkMetricsState {
 
     fn record_link_up_sync(&mut self, decision: LinkUpSyncDecision) {
         self.link_up_sync[decision as usize] += 1;
+    }
+
+    fn record_transport_policy_drop(&mut self, body: &'static str) {
+        *self.transport_policy_drops.entry(body).or_default() += 1;
     }
 
     fn samples(&self) -> Vec<PrometheusSample> {
@@ -453,6 +458,13 @@ impl LinkMetricsState {
                 self.link_up_sync[decision as usize] as f64,
             ));
         }
+        for (body, count) in &self.transport_policy_drops {
+            out.push(PrometheusSample::new(
+                "shitspeak_s2s_overlay_transport_policy_drops_total",
+                vec![("body".to_owned(), (*body).to_owned())],
+                *count as f64,
+            ));
+        }
         out
     }
 }
@@ -518,6 +530,10 @@ pub(crate) fn record_sync_lsas(direction: SyncDirection, count: usize) {
 
 pub(crate) fn record_link_up_sync(decision: LinkUpSyncDecision) {
     STATE.lock().unwrap().record_link_up_sync(decision);
+}
+
+pub(crate) fn record_transport_policy_drop(body: &'static str) {
+    STATE.lock().unwrap().record_transport_policy_drop(body);
 }
 
 pub(crate) fn prometheus_samples() -> Vec<PrometheusSample> {
