@@ -94,6 +94,83 @@ impl MtuProbeResult {
     }
 }
 
+/// Outcomes of the UDP symmetric key exchange, counted per node. They let an
+/// operator tell "the peer's Offer never arrived" (`offer_received` flat on
+/// the receiver while `offer_sent` climbs on the sender) from "it arrived and
+/// was rejected" (`offer_*_failed`, `offer_identity_conflict`,
+/// `kex_rate_limited`) without a packet capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpKexEvent {
+    OfferSent,
+    OfferReceived,
+    OfferSessionExists,
+    OfferDecodeFailed,
+    OfferVerifyFailed,
+    OfferSignatureFailed,
+    OfferIdentityConflict,
+    OfferAccepted,
+    OfferDeferred,
+    ReadySent,
+    ReadyReceived,
+    ReadyBuffered,
+    ReadyStale,
+    ReadyRestart,
+    ReadyAccepted,
+    KexRateLimited,
+    ExchangePromoted,
+    ExchangeExhausted,
+}
+
+impl UdpKexEvent {
+    const ALL: [UdpKexEvent; 18] = [
+        Self::OfferSent,
+        Self::OfferReceived,
+        Self::OfferSessionExists,
+        Self::OfferDecodeFailed,
+        Self::OfferVerifyFailed,
+        Self::OfferSignatureFailed,
+        Self::OfferIdentityConflict,
+        Self::OfferAccepted,
+        Self::OfferDeferred,
+        Self::ReadySent,
+        Self::ReadyReceived,
+        Self::ReadyBuffered,
+        Self::ReadyStale,
+        Self::ReadyRestart,
+        Self::ReadyAccepted,
+        Self::KexRateLimited,
+        Self::ExchangePromoted,
+        Self::ExchangeExhausted,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OfferSent => "offer_sent",
+            Self::OfferReceived => "offer_received",
+            Self::OfferSessionExists => "offer_session_exists",
+            Self::OfferDecodeFailed => "offer_decode_failed",
+            Self::OfferVerifyFailed => "offer_verify_failed",
+            Self::OfferSignatureFailed => "offer_signature_failed",
+            Self::OfferIdentityConflict => "offer_identity_conflict",
+            Self::OfferAccepted => "offer_accepted",
+            Self::OfferDeferred => "offer_deferred",
+            Self::ReadySent => "ready_sent",
+            Self::ReadyReceived => "ready_received",
+            Self::ReadyBuffered => "ready_buffered",
+            Self::ReadyStale => "ready_stale",
+            Self::ReadyRestart => "ready_restart",
+            Self::ReadyAccepted => "ready_accepted",
+            Self::KexRateLimited => "kex_rate_limited",
+            Self::ExchangePromoted => "exchange_promoted",
+            Self::ExchangeExhausted => "exchange_exhausted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeDirection {
     Inbound,
@@ -285,6 +362,7 @@ impl DialPeerCounters {
 struct SessionMetricsState {
     keepalive: [[Counter; 3]; TRANSPORTS],
     mtu_probes: [Counter; 4],
+    udp_kex: [Counter; UdpKexEvent::ALL.len()],
     redundant_closed: [Counter; TRANSPORTS],
     dial_attempts: [Counter; TRANSPORTS],
     dial_results: [[Counter; 2]; TRANSPORTS],
@@ -300,6 +378,7 @@ impl SessionMetricsState {
         Self {
             keepalive: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             mtu_probes: std::array::from_fn(|_| AtomicU64::new(0)),
+            udp_kex: std::array::from_fn(|_| AtomicU64::new(0)),
             redundant_closed: std::array::from_fn(|_| AtomicU64::new(0)),
             dial_attempts: std::array::from_fn(|_| AtomicU64::new(0)),
             dial_results: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
@@ -320,6 +399,10 @@ static STATE: LazyLock<SessionMetricsState> = LazyLock::new(SessionMetricsState:
 
 pub(crate) fn record_keepalive(transport: TransportKind, result: KeepaliveResult) {
     STATE.keepalive[transport_index(transport)][result.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_udp_kex(event: UdpKexEvent) {
+    STATE.udp_kex[event.index()].fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn record_mtu_probe(result: MtuProbeResult) {
@@ -383,6 +466,21 @@ pub struct MtuProbeRow {
 impl MtuProbeRow {
     pub fn result(&self) -> &'static str {
         self.result
+    }
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpKexRow {
+    event: &'static str,
+    count: u64,
+}
+
+impl UdpKexRow {
+    pub fn event(&self) -> &'static str {
+        self.event
     }
     pub fn count(&self) -> u64 {
         self.count
@@ -499,6 +597,7 @@ impl HandshakeElapsedRow {
 pub struct SessionMetricsSnapshot {
     keepalive: Vec<KeepaliveRow>,
     mtu_probes: Vec<MtuProbeRow>,
+    udp_kex: Vec<UdpKexRow>,
     redundant_sessions_closed: Vec<TransportCountRow>,
     dial_attempts: Vec<TransportCountRow>,
     dial_attempts_by_peer: Vec<DialAttemptPeerRow>,
@@ -513,6 +612,9 @@ impl SessionMetricsSnapshot {
     }
     pub fn mtu_probes(&self) -> &[MtuProbeRow] {
         &self.mtu_probes
+    }
+    pub fn udp_kex(&self) -> &[UdpKexRow] {
+        &self.udp_kex
     }
     pub fn redundant_sessions_closed(&self) -> &[TransportCountRow] {
         &self.redundant_sessions_closed
@@ -558,6 +660,13 @@ impl SessionMetricsSnapshot {
         self.keepalive
             .iter()
             .find(|row| row.transport == t && row.result == result.name())
+            .map_or(0, |row| row.count)
+    }
+
+    pub fn udp_kex_count(&self, event: UdpKexEvent) -> u64 {
+        self.udp_kex
+            .iter()
+            .find(|row| row.event == event.name())
             .map_or(0, |row| row.count)
     }
 
@@ -644,6 +753,12 @@ pub fn session_metrics_snapshot() -> SessionMetricsSnapshot {
         snap.mtu_probes.push(MtuProbeRow {
             result: result.name(),
             count: state.mtu_probes[result.index()].load(Ordering::Relaxed),
+        });
+    }
+    for event in UdpKexEvent::ALL {
+        snap.udp_kex.push(UdpKexRow {
+            event: event.name(),
+            count: state.udp_kex[event.index()].load(Ordering::Relaxed),
         });
     }
     snap.dial_attempts_by_peer = state.dial_peers.rows();

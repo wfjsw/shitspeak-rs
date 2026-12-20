@@ -68,7 +68,8 @@ use super::super::metrics::{
 };
 use super::super::service_level::{MessageClass, ServiceLevel, TransportKind};
 use super::super::session_metrics::{
-    KeepaliveResult, MtuProbeResult, record_keepalive, record_mtu_probe,
+    KeepaliveResult, MtuProbeResult, UdpKexEvent, record_keepalive, record_mtu_probe,
+    record_udp_kex,
 };
 use super::super::stream_io::{KeepalivePolicy, SessionActivity};
 use super::super::tls;
@@ -1384,7 +1385,14 @@ async fn collect_exchange_retransmits(
     state: &Arc<UdpSocketState>,
     local_node: NodeIdentifier,
 ) -> (Vec<ExchangeRetransmitBatch>, bool) {
-    let now = Instant::now();
+    collect_exchange_retransmits_at(state, local_node, Instant::now()).await
+}
+
+async fn collect_exchange_retransmits_at(
+    state: &Arc<UdpSocketState>,
+    local_node: NodeIdentifier,
+    now: Instant,
+) -> (Vec<ExchangeRetransmitBatch>, bool) {
     let mut exchanges = state.exchanges.lock().await;
     let mut batches = Vec::new();
     let mut keep_armed = false;
@@ -1416,6 +1424,7 @@ async fn collect_exchange_retransmits(
         .collect();
     for peer_node in exhausted {
         if let Some(mut exchange) = exchanges.remove(&peer_node) {
+            record_udp_kex(UdpKexEvent::ExchangeExhausted);
             for waiter in std::mem::take(&mut exchange.waiters) {
                 let _ = waiter.send(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -1464,6 +1473,19 @@ fn exchange_retransmit_active(exchange: &PeerKeyExchange, now: Instant) -> bool 
 }
 
 fn exchange_retransmit_exhausted(exchange: &PeerKeyExchange, now: Instant) -> bool {
+    exchange_budgets_match(exchange, |budget| budget.is_exhausted(now))
+}
+
+/// Like [`exchange_retransmit_exhausted`], but true as soon as the limits are
+/// reached, before a tick has noticed (and logged) it.
+fn exchange_retransmit_spent(exchange: &PeerKeyExchange, now: Instant) -> bool {
+    exchange_budgets_match(exchange, |budget| budget.is_spent(now))
+}
+
+fn exchange_budgets_match(
+    exchange: &PeerKeyExchange,
+    spent: impl Fn(&HandshakePacketBudget) -> bool,
+) -> bool {
     if exchange
         .candidate
         .as_ref()
@@ -1478,8 +1500,8 @@ fn exchange_retransmit_exhausted(exchange: &PeerKeyExchange, now: Instant) -> bo
         return false;
     }
 
-    (!has_offer || exchange.send_budget.offer.is_exhausted(now))
-        && (!has_ready || exchange.send_budget.ready.is_exhausted(now))
+    (!has_offer || spent(&exchange.send_budget.offer))
+        && (!has_ready || spent(&exchange.send_budget.ready))
 }
 
 async fn handle_udp_datagram(
@@ -1631,10 +1653,12 @@ async fn handle_key_offer(
     peer_addr: SocketAddr,
 ) -> io::Result<()> {
     validate_exchange_header(header, inner.self_id())?;
+    record_udp_kex(UdpKexEvent::OfferReceived);
     // A session already exists: ignore the offer. The address must not be
     // migrated from an unauthenticated handshake packet — the Data path
     // refreshes the peer address only after a successful AEAD open.
     if state.session(header.src).await.is_some() {
+        record_udp_kex(UdpKexEvent::OfferSessionExists);
         return Ok(());
     }
     // Throttle the expensive verification (X.509 path build + signature
@@ -1643,6 +1667,7 @@ async fn handle_key_offer(
     // budget). The per-IP check runs first so a single-IP flood (already
     // rejected there) cannot drain the global budget for other peers.
     if !state.key_exchange_rate_limiter.try_acquire(&peer_addr.ip()) {
+        record_udp_kex(UdpKexEvent::KexRateLimited);
         tracing::debug!(
             source = %peer_addr,
             "S2S UDP key-exchange rate limit exceeded"
@@ -1654,14 +1679,25 @@ async fn handle_key_offer(
         Err(poisoned) => poisoned.into_inner().try_acquire(),
     };
     if !global_allowed {
+        record_udp_kex(UdpKexEvent::KexRateLimited);
         tracing::debug!(
             source = %peer_addr,
             "S2S UDP key-exchange global rate limit exceeded"
         );
         return Ok(());
     }
-    let offer = UdpHandshakeBody::decode(packet)?;
-    verify_peer_identity(identity, &offer.cert_chain, header.src)?;
+    // A rejected Offer is otherwise invisible to the sender (UDP has no
+    // refusal notice), so say why here.
+    let offer = UdpHandshakeBody::decode(packet).map_err(|e| {
+        record_udp_kex(UdpKexEvent::OfferDecodeFailed);
+        debug!(peer = %header.src, source = %peer_addr, bytes = packet.len(), error = %e, "rejected udp key offer: decode failed");
+        e
+    })?;
+    verify_peer_identity(identity, &offer.cert_chain, header.src).map_err(|e| {
+        record_udp_kex(UdpKexEvent::OfferVerifyFailed);
+        debug!(peer = %header.src, source = %peer_addr, error = %e, "rejected udp key offer: certificate check failed");
+        e
+    })?;
 
     let transcript = offer_transcript(header.src, header.dst, header.seq, &offer.ephemeral_public);
     verify_transcript_signature(
@@ -1669,11 +1705,17 @@ async fn handle_key_offer(
         offer.signature_scheme,
         &transcript,
         &offer.signature,
-    )?;
+    )
+    .map_err(|e| {
+        record_udp_kex(UdpKexEvent::OfferSignatureFailed);
+        debug!(peer = %header.src, source = %peer_addr, error = %e, "rejected udp key offer: signature check failed");
+        e
+    })?;
     // Same incumbent rule as the stream acceptors. UDP has no refusal notice;
     // the duplicate's key exchange simply never completes.
     if super::inbound_identity_conflict(inner, header.src, TransportKind::Udp, peer_addr).is_some()
     {
+        record_udp_kex(UdpKexEvent::OfferIdentityConflict);
         return Ok(());
     }
 
@@ -1691,7 +1733,7 @@ async fn handle_key_offer(
     )
     .await?;
 
-    send_exchange_packets(state, header.src, peer_addr, packets).await?;
+    send_exchange_packets_before_promote(state, header.src, peer_addr, packets).await;
     if let Some(promote) = promote {
         promote_exchange(inner, state, promote).await?;
     }
@@ -1707,6 +1749,7 @@ async fn handle_key_ready(
     peer_addr: SocketAddr,
 ) -> io::Result<()> {
     validate_exchange_header(header, inner.self_id())?;
+    record_udp_kex(UdpKexEvent::ReadyReceived);
     // A session already exists: ignore this KeyReady. The address must not be
     // migrated from an unauthenticated handshake packet.
     if state.session(header.src).await.is_some() {
@@ -1715,6 +1758,7 @@ async fn handle_key_ready(
     // Throttle the expensive verification per source IP first, then against
     // the global budget (see handle_key_offer).
     if !state.key_exchange_rate_limiter.try_acquire(&peer_addr.ip()) {
+        record_udp_kex(UdpKexEvent::KexRateLimited);
         tracing::debug!(
             source = %peer_addr,
             "S2S UDP key-exchange rate limit exceeded"
@@ -1726,6 +1770,7 @@ async fn handle_key_ready(
         Err(poisoned) => poisoned.into_inner().try_acquire(),
     };
     if !global_allowed {
+        record_udp_kex(UdpKexEvent::KexRateLimited);
         tracing::debug!(
             source = %peer_addr,
             "S2S UDP key-exchange global rate limit exceeded"
@@ -1742,7 +1787,7 @@ async fn handle_key_ready(
         header,
     )
     .await?;
-    send_exchange_packets(state, header.src, peer_addr, packets).await?;
+    send_exchange_packets_before_promote(state, header.src, peer_addr, packets).await;
     if let Some(promote) = promote {
         promote_exchange(inner, state, promote).await?;
     }
@@ -1831,13 +1876,45 @@ async fn begin_symmetric_exchange(
     peer_addr: SocketAddr,
     waiter: oneshot::Sender<io::Result<()>>,
 ) -> io::Result<Vec<Vec<u8>>> {
+    begin_symmetric_exchange_at(
+        identity,
+        state,
+        peer_node,
+        peer_addr,
+        waiter,
+        Instant::now(),
+    )
+    .await
+}
+
+async fn begin_symmetric_exchange_at(
+    identity: &NodeIdentity,
+    state: &Arc<UdpSocketState>,
+    peer_node: NodeIdentifier,
+    peer_addr: SocketAddr,
+    waiter: oneshot::Sender<io::Result<()>>,
+    now: Instant,
+) -> io::Result<Vec<Vec<u8>>> {
     let mut exchanges = state.exchanges.lock().await;
     let exchange = exchanges.entry(peer_node).or_default();
+    if exchange_retransmit_spent(exchange, now) {
+        // The previous attempt ran out of budget (whether or not a tick has
+        // noticed yet) but the retransmit loop has not reaped it. Joining it
+        // would fail this dial within a tick; start from a fresh exchange.
+        record_udp_kex(UdpKexEvent::ExchangeExhausted);
+        for stale_waiter in std::mem::take(&mut exchange.waiters) {
+            let _ = stale_waiter.send(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "udp key exchange retransmit budget exhausted",
+            )));
+        }
+        *exchange = PeerKeyExchange::default();
+    }
     exchange.peer_addr = Some(peer_addr);
     exchange.local_initiated = true;
     exchange.waiters.push(waiter);
     ensure_local_offer(exchange, identity, peer_node)?;
-    let packets = exchange_packets_due(exchange, Instant::now(), identity.node_id(), peer_node);
+    let packets = exchange_packets_due(exchange, now, identity.node_id(), peer_node);
     state.notify_exchange_retransmit();
     Ok(packets)
 }
@@ -1850,6 +1927,27 @@ async fn accept_peer_offer(
     peer_addr: SocketAddr,
     peer_offer: PeerKeyOffer,
 ) -> io::Result<(Vec<Vec<u8>>, Option<PromoteSession>)> {
+    accept_peer_offer_at(
+        state,
+        identity,
+        local_node,
+        peer_node,
+        peer_addr,
+        peer_offer,
+        Instant::now(),
+    )
+    .await
+}
+
+async fn accept_peer_offer_at(
+    state: &Arc<UdpSocketState>,
+    identity: &NodeIdentity,
+    local_node: NodeIdentifier,
+    peer_node: NodeIdentifier,
+    peer_addr: SocketAddr,
+    peer_offer: PeerKeyOffer,
+    now: Instant,
+) -> io::Result<(Vec<Vec<u8>>, Option<PromoteSession>)> {
     let mut exchanges = state.exchanges.lock().await;
     let exchange = exchanges.entry(peer_node).or_default();
     exchange.peer_addr = Some(peer_addr);
@@ -1861,12 +1959,15 @@ async fn accept_peer_offer(
         .is_none_or(|existing| !existing.matches(&peer_offer));
     if offer_changed {
         if should_defer_higher_peer_offer(exchange, local_node, peer_node) {
+            record_udp_kex(UdpKexEvent::OfferDeferred);
             debug!(
                 local = %local_node,
                 peer = %peer_node,
+                offer_id = peer_offer.offer_id,
+                held_peer_offer_id = exchange.peer.as_ref().map(|p| p.offer_id),
                 "deferring changed udp key offer from higher peer while current exchange is active"
             );
-            let packets = exchange_packets_due(exchange, Instant::now(), local_node, peer_node);
+            let packets = exchange_packets_due(exchange, now, local_node, peer_node);
             let promote = promote_if_ready(exchange, local_node, peer_node);
             if promote.is_none() {
                 state.notify_exchange_retransmit();
@@ -1883,6 +1984,7 @@ async fn accept_peer_offer(
         exchange.peer = Some(peer_offer);
         match derive_candidate(exchange, local_node, peer_node, peer_addr) {
             Ok(candidate) => {
+                record_udp_kex(UdpKexEvent::OfferAccepted);
                 exchange.candidate = Some(candidate);
                 exchange.send_budget.ready.reset();
             }
@@ -1899,7 +2001,7 @@ async fn accept_peer_offer(
         candidate.peer_addr = peer_addr;
     }
 
-    let packets = exchange_packets_due(exchange, Instant::now(), local_node, peer_node);
+    let packets = exchange_packets_due(exchange, now, local_node, peer_node);
     let promote = promote_if_ready(exchange, local_node, peer_node);
     if promote.is_none() {
         state.notify_exchange_retransmit();
@@ -1916,15 +2018,41 @@ async fn accept_key_ready(
     packet: &[u8],
     header: UdpPacketHeader,
 ) -> io::Result<(Vec<Vec<u8>>, Option<PromoteSession>)> {
+    accept_key_ready_at(
+        state,
+        identity,
+        local_node,
+        peer_node,
+        peer_addr,
+        packet,
+        header,
+        Instant::now(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_key_ready_at(
+    state: &Arc<UdpSocketState>,
+    identity: &NodeIdentity,
+    local_node: NodeIdentifier,
+    peer_node: NodeIdentifier,
+    peer_addr: SocketAddr,
+    packet: &[u8],
+    header: UdpPacketHeader,
+    now: Instant,
+) -> io::Result<(Vec<Vec<u8>>, Option<PromoteSession>)> {
     let mut exchanges = state.exchanges.lock().await;
     let exchange = exchanges.entry(peer_node).or_default();
-    let now = Instant::now();
     let Some((exchange_id, candidate_peer_addr)) = exchange
         .candidate
         .as_ref()
         .map(|candidate| (candidate.exchange_id, candidate.peer_addr))
     else {
         let buffered = buffer_early_ready(exchange, packet);
+        if buffered {
+            record_udp_kex(UdpKexEvent::ReadyBuffered);
+        }
         if let Some(suppressed) = exchange.stale_ready.log.record(now) {
             debug!(
                 local = %local_node,
@@ -1948,6 +2076,7 @@ async fn accept_key_ready(
         let restart_allowed =
             local_node < peer_node && exchange.stale_ready.take_restart(source_matches);
         if restart_allowed {
+            record_udp_kex(UdpKexEvent::ReadyRestart);
             restart_lower_node_exchange(exchange, identity, peer_node)?;
             let suppressed = exchange.stale_ready.log.force(now);
             debug!(
@@ -1962,11 +2091,15 @@ async fn accept_key_ready(
             state.notify_exchange_retransmit();
             return Ok((packets, None));
         }
+        record_udp_kex(UdpKexEvent::ReadyStale);
         let buffered = if local_node > peer_node && source_matches {
             buffer_early_ready(exchange, packet)
         } else {
             false
         };
+        if buffered {
+            record_udp_kex(UdpKexEvent::ReadyBuffered);
+        }
         if let Some(suppressed) = exchange.stale_ready.log.record(now) {
             debug!(
                 local = %local_node,
@@ -1984,10 +2117,11 @@ async fn accept_key_ready(
     }
 
     accept_ready_packet(exchange, local_node, peer_node, packet, header)?;
+    record_udp_kex(UdpKexEvent::ReadyAccepted);
     if let Some(candidate) = exchange.candidate.as_mut() {
         candidate.peer_addr = peer_addr;
     }
-    let packets = exchange_packets_due(exchange, Instant::now(), local_node, peer_node);
+    let packets = exchange_packets_due(exchange, now, local_node, peer_node);
     let promote = promote_if_ready(exchange, local_node, peer_node);
     if promote.is_none() {
         state.notify_exchange_retransmit();
@@ -2036,7 +2170,7 @@ async fn decrypt_with_candidate_data(
         (plaintext, packets, promote)
     };
 
-    send_exchange_packets(state, header.src, peer_addr, packets).await?;
+    send_exchange_packets_before_promote(state, header.src, peer_addr, packets).await;
     let Some(mut promote) = promote else {
         return Ok(None);
     };
@@ -2104,6 +2238,13 @@ fn new_local_offer(
     let (private_key, public_key) = generate_ephemeral_keypair()?;
     let offer_id = rand::random::<u64>().max(1);
     let packet = build_key_offer(identity, peer_node, offer_id, &public_key)?;
+    debug!(
+        local = %identity.node_id(),
+        peer = %peer_node,
+        offer_id,
+        offer_bytes = packet.len(),
+        "built udp key offer"
+    );
     Ok(LocalKeyOffer {
         offer_id,
         private_key: Some(private_key),
@@ -2234,6 +2375,7 @@ fn exchange_packets_due(
             UdpPacketKind::KeyOffer,
             local.offer_id,
         ) {
+            record_udp_kex(UdpKexEvent::OfferSent);
             packets.push(local.packet.clone());
         }
     }
@@ -2245,6 +2387,7 @@ fn exchange_packets_due(
             UdpPacketKind::KeyReady,
             candidate.exchange_id,
         ) {
+            record_udp_kex(UdpKexEvent::ReadySent);
             packets.push(candidate.ready_packet.clone());
         }
     }
@@ -2266,12 +2409,15 @@ impl HandshakePacketBudget {
     }
 
     fn is_exhausted(&self, now: Instant) -> bool {
+        self.exhausted_logged && self.is_spent(now)
+    }
+
+    fn is_spent(&self, now: Instant) -> bool {
         let Some(first_sent) = self.first_sent else {
             return false;
         };
-        self.exhausted_logged
-            && (now.saturating_duration_since(first_sent) >= UDP_KEX_MAX_RETRANSMIT_AGE
-                || self.retransmits >= UDP_KEX_MAX_RETRANSMITS)
+        now.saturating_duration_since(first_sent) >= UDP_KEX_MAX_RETRANSMIT_AGE
+            || self.retransmits >= UDP_KEX_MAX_RETRANSMITS
     }
 
     fn should_send(
@@ -2417,12 +2563,29 @@ async fn send_exchange_packets(
     peer_addr: SocketAddr,
     packets: Vec<Vec<u8>>,
 ) -> io::Result<()> {
+    // One undeliverable datagram (for example an oversized Offer) must not
+    // keep the Ready behind it from being sent, nor fail the batch: only a
+    // batch of which nothing went out is an error.
+    let mut first_error = None;
+    let mut sent_any = false;
     for packet in packets {
-        let _n = state
-            .socket
-            .send_to(&packet, peer_addr)
-            .await
-            .map_err(|e| io::Error::other(format!("udp key exchange send to {peer_node}: {e}")))?;
+        let _n = match state.socket.send_to(&packet, peer_addr).await {
+            Ok(n) => n,
+            Err(e) => {
+                debug!(
+                    peer = %peer_node,
+                    target = %peer_addr,
+                    bytes = packet.len(),
+                    error = %e,
+                    "udp key exchange datagram not sent"
+                );
+                first_error.get_or_insert_with(|| {
+                    io::Error::other(format!("udp key exchange send to {peer_node}: {e}"))
+                });
+                continue;
+            }
+        };
+        sent_any = true;
         #[cfg(debug_assertions)]
         match UdpPacketHeader::decode(&packet) {
             Ok(header) => {
@@ -2433,7 +2596,24 @@ async fn send_exchange_packets(
             }
         }
     }
-    Ok(())
+    match first_error {
+        Some(error) if !sent_any => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Sends what is due and then lets the caller promote regardless: the keys
+/// are already derived and the waiters taken, so a send failure here must
+/// not strand the exchange half-promoted. The retransmit loop resends.
+async fn send_exchange_packets_before_promote(
+    state: &Arc<UdpSocketState>,
+    peer_node: NodeIdentifier,
+    peer_addr: SocketAddr,
+    packets: Vec<Vec<u8>>,
+) {
+    if let Err(error) = send_exchange_packets(state, peer_node, peer_addr, packets).await {
+        debug!(peer = %peer_node, target = %peer_addr, error = %error, "udp key exchange send failed");
+    }
 }
 
 async fn promote_exchange(
@@ -2450,6 +2630,8 @@ async fn promote_exchange(
         accepted_seq,
         waiters,
     } = promote;
+    record_udp_kex(UdpKexEvent::ExchangePromoted);
+    debug!(peer = %peer_node, %peer_addr, is_dialer, "udp key exchange promoted");
     let result = install_session(
         inner,
         state,
@@ -4507,5 +4689,677 @@ mod tests {
         assert_eq!(exchange.local.as_ref().unwrap().offer_id, 11);
         assert_eq!(exchange.peer.as_ref().unwrap().offer_id, 13);
         assert_eq!(exchange.candidate.as_ref().unwrap().exchange_id, 17);
+    }
+
+    // ---- Deterministic two-node key-exchange simulation -------------------
+    //
+    // Drives the real accept/retransmit state machine of two nodes (ids 1 and
+    // 6, like wz and sgp) over a lossy in-memory link on a virtual clock.
+    // Certificate verification and the rate limiters (the preambles of
+    // handle_key_offer/handle_key_ready) are deliberately out of scope: only
+    // the symmetric Offer/Ready logic and the dial retry behaviour are.
+
+    const SIM_HALF_OPEN_TEARDOWN: Duration = Duration::from_secs(20);
+
+    struct SimRng(u64);
+
+    impl SimRng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn chance(&mut self, p: f64) -> bool {
+            p > 0.0 && ((self.next() >> 11) as f64 / (1u64 << 53) as f64) < p
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SimLink {
+        /// Drop probability for packets travelling from node 1 to node 6.
+        loss_forward: f64,
+        /// Drop probability for packets travelling from node 6 to node 1.
+        loss_reverse: f64,
+        latency: Duration,
+        /// Everything is dropped before this instant.
+        blackout_until: Duration,
+        /// Every KeyReady is dropped before this instant.
+        drop_ready_before: Duration,
+        /// Node 6 abandons its exchange (as after a 30 s exhaustion and a
+        /// re-dial) at this instant, rotating its Offer.
+        restart_higher_at: Option<Duration>,
+    }
+
+    impl SimLink {
+        fn lossless() -> Self {
+            Self {
+                loss_forward: 0.0,
+                loss_reverse: 0.0,
+                latency: Duration::from_millis(40),
+                blackout_until: Duration::ZERO,
+                drop_ready_before: Duration::ZERO,
+                restart_higher_at: None,
+            }
+        }
+
+        fn symmetric(loss: f64) -> Self {
+            Self {
+                loss_forward: loss,
+                loss_reverse: loss,
+                ..Self::lossless()
+            }
+        }
+    }
+
+    struct SimNode {
+        id: NodeIdentifier,
+        identity: Arc<NodeIdentity>,
+        state: Arc<UdpSocketState>,
+        addr: SocketAddr,
+        /// (seal_key, open_key) once the node considers the session promoted.
+        promoted: Option<([u8; 32], [u8; 32])>,
+        promoted_at: Option<Duration>,
+        dial_at: Duration,
+        attempt: Option<(Duration, oneshot::Receiver<io::Result<()>>)>,
+        failures: u32,
+        next_data_at: Duration,
+    }
+
+    struct SimOutcome {
+        promoted_at: [Option<Duration>; 2],
+        keys_match: bool,
+    }
+
+    impl SimOutcome {
+        fn converged(&self) -> bool {
+            self.promoted_at.iter().all(Option::is_some) && self.keys_match
+        }
+
+        fn converged_at(&self) -> Option<Duration> {
+            self.promoted_at[0]
+                .zip(self.promoted_at[1])
+                .map(|(a, b)| a.max(b))
+        }
+    }
+
+    async fn sim_node(
+        id: NodeIdentifier,
+        identity: Arc<NodeIdentity>,
+        port: u16,
+        dial_at: Duration,
+    ) -> SimNode {
+        SimNode {
+            id,
+            identity,
+            state: test_socket_state().await,
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            promoted: None,
+            promoted_at: None,
+            dial_at,
+            attempt: None,
+            failures: 0,
+            next_data_at: Duration::ZERO,
+        }
+    }
+
+    fn sim_backoff(failures: u32, rng: &mut SimRng) -> Duration {
+        let base = 500u64.saturating_mul(1 << failures.min(6)).min(30_000);
+        Duration::from_millis(base + rng.next() % (base / 4 + 1))
+    }
+
+    fn sim_node_id(index: usize) -> NodeIdentifier {
+        if index == 0 { 1 } else { 6 }
+    }
+
+    fn sim_addr(index: usize) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 41001 + 5 * index as u16))
+    }
+
+    fn sim_dropped(
+        link: &SimLink,
+        rng: &mut SimRng,
+        from: usize,
+        packet: &[u8],
+        elapsed: Duration,
+    ) -> bool {
+        if elapsed < link.blackout_until {
+            return true;
+        }
+        let is_ready = UdpPacketHeader::decode(packet)
+            .is_ok_and(|header| header.kind == UdpPacketKind::KeyReady);
+        if is_ready && elapsed < link.drop_ready_before {
+            return true;
+        }
+        if from == 0 {
+            rng.chance(link.loss_forward)
+        } else {
+            rng.chance(link.loss_reverse)
+        }
+    }
+
+    fn sim_identities() -> [Arc<NodeIdentity>; 2] {
+        [Arc::new(test_identity("1")), Arc::new(test_identity("6"))]
+    }
+
+    /// Run the exchange between nodes 1 (index 0) and 6 (index 1).
+    async fn run_kex_sim(
+        seed: u64,
+        link: SimLink,
+        dial_at: [Duration; 2],
+        horizon: Duration,
+        identities: &[Arc<NodeIdentity>; 2],
+    ) -> SimOutcome {
+        let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut nodes = [
+            sim_node(1, identities[0].clone(), 41001, dial_at[0]).await,
+            sim_node(6, identities[1].clone(), 41006, dial_at[1]).await,
+        ];
+        let origin = Instant::now();
+        let step = Duration::from_millis(25);
+        let mut next_tick = UDP_KEX_RETRANSMIT_INTERVAL;
+        let mut restarted = false;
+        // (deliver_at, destination index, datagram)
+        let mut in_flight: Vec<(Duration, usize, Vec<u8>)> = Vec::new();
+        let mut elapsed = Duration::ZERO;
+
+        while elapsed <= horizon {
+            let now = origin + elapsed;
+
+            if let Some(at) = link.restart_higher_at
+                && !restarted
+                && elapsed >= at
+                && nodes[1].promoted.is_none()
+            {
+                restarted = true;
+                nodes[1].state.exchanges.lock().await.remove(&1);
+                nodes[1].attempt = None;
+                nodes[1].dial_at = elapsed;
+            }
+
+            // 1. Deliver datagrams that have arrived.
+            let mut arrived = Vec::new();
+            in_flight.retain(|entry| {
+                if entry.0 <= elapsed {
+                    arrived.push((entry.1, entry.2.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (to, packet) in arrived {
+                let from = 1 - to;
+                let header = UdpPacketHeader::decode(&packet).unwrap();
+                let node = &mut nodes[to];
+                if node.promoted.is_some() {
+                    continue;
+                }
+                let (packets, promote) = match header.kind {
+                    UdpPacketKind::KeyOffer => {
+                        let body = UdpHandshakeBody::decode(&packet).unwrap();
+                        let offer = PeerKeyOffer {
+                            offer_id: header.seq,
+                            public_key: body.ephemeral_public,
+                        };
+                        accept_peer_offer_at(
+                            &node.state,
+                            &node.identity,
+                            node.id,
+                            sim_node_id(from),
+                            sim_addr(from),
+                            offer,
+                            now,
+                        )
+                        .await
+                        .unwrap_or_default()
+                    }
+                    UdpPacketKind::KeyReady => accept_key_ready_at(
+                        &node.state,
+                        &node.identity,
+                        node.id,
+                        sim_node_id(from),
+                        sim_addr(from),
+                        &packet,
+                        header,
+                        now,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                    // Data is modelled below, not as in-flight datagrams.
+                    UdpPacketKind::Data => continue,
+                };
+                for packet in packets {
+                    if !sim_dropped(&link, &mut rng, to, &packet, elapsed) {
+                        in_flight.push((elapsed + link.latency, from, packet));
+                    }
+                }
+                if let Some(promote) = promote {
+                    node.promoted = Some((promote.seal_key, promote.open_key));
+                    node.promoted_at = Some(elapsed);
+                    for waiter in promote.waiters {
+                        let _ = waiter.send(Ok(()));
+                    }
+                }
+            }
+
+            // 2. A promoted node emits data; the peer's candidate accepts it
+            //    iff its open key equals the sender's seal key (the effect of
+            //    decrypt_with_candidate_data on the exchange).
+            for i in 0..2 {
+                let Some((seal_key, _)) = nodes[i].promoted else {
+                    continue;
+                };
+                if elapsed < nodes[i].next_data_at {
+                    continue;
+                }
+                nodes[i].next_data_at = elapsed + Duration::from_millis(500);
+                if sim_dropped(&link, &mut rng, i, &[0u8; 100], elapsed) {
+                    continue;
+                }
+                let peer = &mut nodes[1 - i];
+                if peer.promoted.is_some() {
+                    continue;
+                }
+                let promote = {
+                    let mut exchanges = peer.state.exchanges.lock().await;
+                    exchanges.get_mut(&sim_node_id(i)).and_then(|exchange| {
+                        let candidate = exchange.candidate.as_mut()?;
+                        if candidate.open_key != seal_key {
+                            return None;
+                        }
+                        candidate.ready_received = true;
+                        promote_if_ready(exchange, peer.id, sim_node_id(i))
+                    })
+                };
+                if let Some(promote) = promote {
+                    peer.promoted = Some((promote.seal_key, promote.open_key));
+                    peer.promoted_at = Some(elapsed);
+                    for waiter in promote.waiters {
+                        let _ = waiter.send(Ok(()));
+                    }
+                }
+            }
+
+            // 2b. A half-open session (this side promoted, the peer never
+            //     did, so the peer cannot read its datagrams) dies on missed
+            //     keepalive pongs. Model that as a teardown after 20 s and a
+            //     fresh dial, so the sweep measures key-exchange progress and
+            //     not an artefact of the simulation having no session layer.
+            for i in 0..2 {
+                let half_open = nodes[i].promoted.is_some()
+                    && nodes[1 - i].promoted.is_none()
+                    && nodes[i]
+                        .promoted_at
+                        .is_some_and(|at| elapsed.saturating_sub(at) >= SIM_HALF_OPEN_TEARDOWN);
+                if half_open {
+                    nodes[i].promoted = None;
+                    nodes[i].promoted_at = None;
+                    nodes[i]
+                        .state
+                        .exchanges
+                        .lock()
+                        .await
+                        .remove(&sim_node_id(1 - i));
+                    nodes[i].attempt = None;
+                    nodes[i].failures += 1;
+                    nodes[i].dial_at = elapsed + sim_backoff(nodes[i].failures, &mut rng);
+                }
+            }
+
+            // 3. Retransmission ticks (the real loop sleeps 750 ms per tick).
+            if elapsed >= next_tick {
+                next_tick += UDP_KEX_RETRANSMIT_INTERVAL;
+                for (i, node) in nodes.iter().enumerate() {
+                    if node.promoted.is_some() {
+                        continue;
+                    }
+                    let (batches, _) =
+                        collect_exchange_retransmits_at(&node.state, node.id, now).await;
+                    for batch in batches {
+                        for packet in batch.packets {
+                            if !sim_dropped(&link, &mut rng, i, &packet, elapsed) {
+                                in_flight.push((elapsed + link.latency, 1 - i, packet));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Dialers behave like the endpoint dial loop: a 10 s attempt
+            //    timeout and exponential backoff between attempts.
+            for i in 0..2 {
+                if nodes[i].promoted.is_some() {
+                    continue;
+                }
+                let mut failed = false;
+                let mut succeeded = false;
+                if let Some((started, rx)) = nodes[i].attempt.as_mut() {
+                    match rx.try_recv() {
+                        Ok(Ok(())) => succeeded = true,
+                        Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => failed = true,
+                        Err(oneshot::error::TryRecvError::Empty) => {
+                            failed = elapsed.saturating_sub(*started) >= Duration::from_secs(10);
+                        }
+                    }
+                }
+                if succeeded || failed {
+                    nodes[i].attempt = None;
+                }
+                if failed {
+                    nodes[i].failures += 1;
+                    nodes[i].dial_at = elapsed + sim_backoff(nodes[i].failures, &mut rng);
+                }
+                if nodes[i].attempt.is_none() && elapsed >= nodes[i].dial_at {
+                    let (tx, rx) = oneshot::channel();
+                    nodes[i].attempt = Some((elapsed, rx));
+                    let packets = begin_symmetric_exchange_at(
+                        &nodes[i].identity,
+                        &nodes[i].state,
+                        sim_node_id(1 - i),
+                        nodes[1 - i].addr,
+                        tx,
+                        now,
+                    )
+                    .await
+                    .unwrap();
+                    for packet in packets {
+                        if !sim_dropped(&link, &mut rng, i, &packet, elapsed) {
+                            in_flight.push((elapsed + link.latency, 1 - i, packet));
+                        }
+                    }
+                }
+            }
+
+            elapsed += step;
+        }
+
+        SimOutcome {
+            promoted_at: [nodes[0].promoted_at, nodes[1].promoted_at],
+            keys_match: match (nodes[0].promoted, nodes[1].promoted) {
+                (Some((seal0, open0)), Some((seal1, open1))) => seal0 == open1 && open0 == seal1,
+                _ => false,
+            },
+        }
+    }
+
+    /// Runs `runs` seeds and returns how many converged plus the slowest time.
+    async fn sim_sweep(
+        link: SimLink,
+        dial_at: [Duration; 2],
+        horizon: Duration,
+        identities: &[Arc<NodeIdentity>; 2],
+        runs: u64,
+    ) -> (u64, Duration) {
+        let mut converged = 0;
+        let mut slowest = Duration::ZERO;
+        for seed in 1..=runs {
+            let outcome = run_kex_sim(seed, link, dial_at, horizon, identities).await;
+            if outcome.converged() {
+                converged += 1;
+                slowest = slowest.max(outcome.converged_at().unwrap());
+            }
+        }
+        (converged, slowest)
+    }
+
+    const SIM_SIMULTANEOUS: [Duration; 2] = [Duration::ZERO, Duration::from_millis(300)];
+
+    #[tokio::test]
+    async fn kex_sim_lossless_promotes_on_first_exchange() {
+        let identities = sim_identities();
+        let (converged, slowest) = sim_sweep(
+            SimLink::lossless(),
+            SIM_SIMULTANEOUS,
+            Duration::from_secs(5),
+            &identities,
+            10,
+        )
+        .await;
+        assert_eq!(converged, 10);
+        assert!(slowest < Duration::from_secs(1), "slowest {slowest:?}");
+    }
+
+    #[tokio::test]
+    async fn kex_sim_survives_simultaneous_offers_with_random_loss() {
+        let identities = sim_identities();
+        for loss in [0.2, 0.3, 0.5] {
+            let (converged, slowest) = sim_sweep(
+                SimLink::symmetric(loss),
+                SIM_SIMULTANEOUS,
+                Duration::from_secs(120),
+                &identities,
+                40,
+            )
+            .await;
+            assert_eq!(converged, 40, "loss {loss}: only {converged}/40 converged");
+            eprintln!("loss {loss}: slowest {slowest:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kex_sim_recovers_when_both_readys_are_dropped() {
+        // Simultaneous Offers succeed, every Ready is lost for 20 s: the
+        // exchange must keep retransmitting Ready and still promote.
+        let identities = sim_identities();
+        let link = SimLink {
+            drop_ready_before: Duration::from_secs(20),
+            ..SimLink::lossless()
+        };
+        let (converged, slowest) = sim_sweep(
+            link,
+            SIM_SIMULTANEOUS,
+            Duration::from_secs(60),
+            &identities,
+            10,
+        )
+        .await;
+        assert_eq!(converged, 10);
+        eprintln!("ready blackout: slowest {slowest:?}");
+    }
+
+    #[tokio::test]
+    async fn kex_sim_staggered_dials_converge() {
+        let identities = sim_identities();
+        for offset in [1, 7, 15, 29] {
+            let (converged, slowest) = sim_sweep(
+                SimLink::symmetric(0.3),
+                [Duration::ZERO, Duration::from_secs(offset)],
+                Duration::from_secs(150),
+                &identities,
+                30,
+            )
+            .await;
+            assert_eq!(converged, 30, "offset {offset}s: {converged}/30 converged");
+            eprintln!("stagger {offset}s: slowest {slowest:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kex_sim_higher_node_offer_rotation_does_not_starve_lower_node() {
+        // Node 6 re-creates its exchange (new Offer) while node 1 already holds
+        // a candidate built from the old one: node 1 defers the changed Offer
+        // and must still reach a promoted session.
+        let identities = sim_identities();
+        for restart_at in [Duration::from_millis(100), Duration::from_millis(900)] {
+            let link = SimLink {
+                restart_higher_at: Some(restart_at),
+                ..SimLink::symmetric(0.25)
+            };
+            let (converged, slowest) = sim_sweep(
+                link,
+                SIM_SIMULTANEOUS,
+                Duration::from_secs(150),
+                &identities,
+                40,
+            )
+            .await;
+            assert_eq!(converged, 40, "restart {restart_at:?}: {converged}/40");
+            eprintln!("rotation {restart_at:?}: slowest {slowest:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kex_sim_recovers_after_exhaustion_and_redial() {
+        // Nothing gets through for 70 s, longer than two 30 s exchange
+        // lifetimes. Each side must clean up and re-dial rather than wedge.
+        let identities = sim_identities();
+        let link = SimLink {
+            blackout_until: Duration::from_secs(70),
+            ..SimLink::lossless()
+        };
+        let (converged, slowest) = sim_sweep(
+            link,
+            SIM_SIMULTANEOUS,
+            Duration::from_secs(70 + 60),
+            &identities,
+            10,
+        )
+        .await;
+        assert_eq!(converged, 10);
+        assert!(
+            slowest < Duration::from_secs(70 + 45),
+            "slowest {slowest:?} after the path reopened"
+        );
+    }
+
+    #[tokio::test]
+    async fn redial_replaces_an_exhausted_exchange_instead_of_joining_it() {
+        // The retransmit loop only reaps an exhausted exchange on its next
+        // tick. A dial that lands in that gap used to join the dead exchange
+        // and fail within one tick (`elapsed_ms=120` in the field logs).
+        let identity = test_identity("1");
+        let state = test_socket_state().await;
+        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 64742));
+        let t0 = Instant::now();
+
+        let (first_tx, mut first_rx) = oneshot::channel();
+        begin_symmetric_exchange_at(&identity, &state, 6, peer_addr, first_tx, t0)
+            .await
+            .unwrap();
+        let first_offer = state
+            .exchanges
+            .lock()
+            .await
+            .get(&6)
+            .unwrap()
+            .local
+            .as_ref()
+            .unwrap()
+            .offer_id;
+
+        // Drive the budget to exhaustion without reaping the entry.
+        let exhausted_at = t0 + UDP_KEX_MAX_RETRANSMIT_AGE + Duration::from_millis(1);
+        {
+            let mut exchanges = state.exchanges.lock().await;
+            let exchange = exchanges.get_mut(&6).unwrap();
+            let _ = exchange_packets_due(exchange, exhausted_at, 1, 6);
+            assert!(exchange_retransmit_exhausted(exchange, exhausted_at));
+        }
+
+        let (second_tx, mut second_rx) = oneshot::channel();
+        let packets =
+            begin_symmetric_exchange_at(&identity, &state, 6, peer_addr, second_tx, exhausted_at)
+                .await
+                .unwrap();
+
+        assert!(
+            matches!(first_rx.try_recv(), Ok(Err(_))),
+            "old waiter fails"
+        );
+        assert!(
+            matches!(
+                second_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "the new dial keeps waiting"
+        );
+        let exchanges = state.exchanges.lock().await;
+        let exchange = exchanges.get(&6).unwrap();
+        assert_ne!(exchange.local.as_ref().unwrap().offer_id, first_offer);
+        assert!(!exchange_retransmit_exhausted(exchange, exhausted_at));
+        assert_eq!(exchange.waiters.len(), 1);
+        assert!(!packets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn redial_replaces_an_exchange_whose_budget_ran_out_before_any_tick() {
+        // Same gap as above, but no tick or accept has looked at the
+        // exchange since its age limit passed, so the exhaustion has not
+        // been noticed (logged) yet. The dial must still start afresh.
+        let identity = test_identity("1");
+        let state = test_socket_state().await;
+        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 64742));
+        let t0 = Instant::now();
+
+        let (first_tx, mut first_rx) = oneshot::channel();
+        begin_symmetric_exchange_at(&identity, &state, 6, peer_addr, first_tx, t0)
+            .await
+            .unwrap();
+        let first_offer = state
+            .exchanges
+            .lock()
+            .await
+            .get(&6)
+            .unwrap()
+            .local
+            .as_ref()
+            .unwrap()
+            .offer_id;
+
+        let expired_at = t0 + UDP_KEX_MAX_RETRANSMIT_AGE + Duration::from_millis(1);
+        let (second_tx, mut second_rx) = oneshot::channel();
+        let packets =
+            begin_symmetric_exchange_at(&identity, &state, 6, peer_addr, second_tx, expired_at)
+                .await
+                .unwrap();
+
+        assert!(
+            matches!(first_rx.try_recv(), Ok(Err(_))),
+            "old waiter fails"
+        );
+        assert!(
+            matches!(
+                second_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "the new dial keeps waiting"
+        );
+        let exchanges = state.exchanges.lock().await;
+        let exchange = exchanges.get(&6).unwrap();
+        assert_ne!(exchange.local.as_ref().unwrap().offer_id, first_offer);
+        assert_eq!(exchange.waiters.len(), 1);
+        assert!(!packets.is_empty(), "the fresh offer goes out at once");
+        assert!(!exchange_retransmit_exhausted(exchange, expired_at));
+    }
+
+    #[tokio::test]
+    async fn one_unsendable_exchange_datagram_does_not_fail_the_batch() {
+        // An Offer too large for the socket must not turn the Ready sent
+        // alongside it into a failed dial or a skipped promotion: only a
+        // batch where nothing went out is an error.
+        let state = test_socket_state().await;
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = receiver.local_addr().unwrap();
+        let oversized = vec![0u8; 70_000];
+        let small = vec![1u8; 64];
+
+        send_exchange_packets(&state, 6, peer_addr, vec![oversized.clone(), small])
+            .await
+            .expect("a partly sent batch is not an error");
+        let mut buf = [0u8; 128];
+        let n = tokio::time::timeout(Duration::from_secs(5), receiver.recv(&mut buf))
+            .await
+            .expect("the small datagram arrives")
+            .unwrap();
+        assert!(n >= 64);
+
+        assert!(
+            send_exchange_packets(&state, 6, peer_addr, vec![oversized])
+                .await
+                .is_err(),
+            "nothing sent is still an error"
+        );
     }
 }

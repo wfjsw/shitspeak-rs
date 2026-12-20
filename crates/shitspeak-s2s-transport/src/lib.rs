@@ -141,5 +141,6 @@ pub use service_level::{
 pub use session_metrics::{
     DialAttemptPeerRow, DialResultRow, HandshakeDirection, HandshakeElapsedRow,
     HandshakeFailureReason, HandshakeFailureRow, KeepaliveResult, KeepaliveRow, MtuProbeResult,
-    MtuProbeRow, SessionMetricsSnapshot, TransportCountRow, session_metrics_snapshot,
+    MtuProbeRow, SessionMetricsSnapshot, TransportCountRow, UdpKexEvent, UdpKexRow,
+    session_metrics_snapshot,
 };

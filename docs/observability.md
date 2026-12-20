@@ -133,6 +133,16 @@ or `other` for dial attempts that overflowed the per-peer tracking cap.
   keepalive pings sent or suppressed.
 - `shitspeak_s2s_transport_mtu_probe_total{result=sent|lost|confirmed|stopped}`:
   UDP path-MTU probe outcomes.
+- `shitspeak_s2s_transport_udp_kex_total{event}`: UDP key-exchange events on
+  this node. `offer_sent` / `ready_sent` count what went out; `offer_received`
+  counts Offer datagrams that arrived. Rejections: `offer_decode_failed`,
+  `offer_verify_failed`, `offer_signature_failed`, `offer_identity_conflict`,
+  `kex_rate_limited`. Progress: `offer_accepted`, `offer_deferred`,
+  `ready_received`, `ready_buffered`, `ready_stale`, `ready_restart`,
+  `ready_accepted`, `exchange_promoted`, `exchange_exhausted`,
+  `offer_session_exists`. A peer whose `offer_sent` climbs while the other
+  side's `offer_received` stays flat (and its `ready_received` rises) is losing
+  the Offer datagram on the path.
 - `shitspeak_s2s_transport_redundant_sessions_closed_total{transport}`: duplicate
   sessions closed.
 - `shitspeak_s2s_transport_dial_attempts_total{transport}`: outbound dial attempts.

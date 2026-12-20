@@ -1992,6 +1992,10 @@ impl<'a> PrometheusWriter<'a> {
                 "S2S UDP MTU probe outcomes by result.",
             ),
             (
+                "shitspeak_s2s_transport_udp_kex_total",
+                "S2S UDP key-exchange events by event (offer/ready sent, received, rejected, promoted, exhausted).",
+            ),
+            (
                 "shitspeak_s2s_transport_redundant_sessions_closed_total",
                 "S2S redundant sessions closed by transport.",
             ),
@@ -3067,6 +3071,13 @@ fn session_metric_samples(
             row.count() as f64,
         ));
     }
+    for row in snapshot.udp_kex() {
+        out.push(sample(
+            "shitspeak_s2s_transport_udp_kex_total",
+            vec![("event", row.event())],
+            row.count() as f64,
+        ));
+    }
     for row in snapshot.redundant_sessions_closed() {
         out.push(sample(
             "shitspeak_s2s_transport_redundant_sessions_closed_total",
@@ -3608,6 +3619,18 @@ mod tests {
             "shitspeak_s2s_transport_mtu_probe_total",
             &[("result", "confirmed")]
         ));
+        for event in [
+            "offer_sent",
+            "offer_received",
+            "ready_received",
+            "exchange_promoted",
+        ] {
+            assert!(has_series(
+                &samples,
+                "shitspeak_s2s_transport_udp_kex_total",
+                &[("event", event)]
+            ));
+        }
         assert!(has_series(
             &samples,
             "shitspeak_s2s_transport_redundant_sessions_closed_total",
