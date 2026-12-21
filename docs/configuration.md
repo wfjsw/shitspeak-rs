@@ -802,6 +802,35 @@ failaway_with_alternative_ms = 250
 failaway_without_alternative_ms = 750
 no_progress_close_ms = 1500
 
+Authentication delegation has two independent switches:
+
+- `[authenticator].delegate = true` is the auth-layer switch. It allows this
+  node to delegate a client authentication attempt to another cluster node and
+  requires a non-empty `[authenticator].delegate_tag`.
+- `[s2s.application.auth_delegation].accept = true` is the S2S-layer switch.
+  It makes this node advertise its accept tag and accept delegated
+  authentication requests whose requester tag matches that value. It also
+  requires a non-empty `tag`.
+
+A peer is eligible for outbound delegation when its S2S accept `tag` equals
+this node's `[authenticator].delegate_tag`. The two tags belong to independent
+layers; a node's own S2S accept tag does not have to equal its outbound
+`delegate_tag`.
+
+Only a `network_error` authenticator outcome (or a local authenticator attempt
+exceeding `s2s.application.auth_delegation.request_timeout_ms`) triggers
+delegation. Other transient failures such as `retry_later` do not. The exact
+original `username`, `password`, and `auxiliary_data` are delegated. Only alive,
+routable peers advertising the same tag are selected, and inbound requests
+must carry the receiver's tag. The authenticators on the two nodes do not need
+to be the same implementation or configuration.
+
+Peer attempts are strictly sequential: one peer must complete or fail before
+the next is contacted, and success or a definitive rejection (for example
+`wrong_password`) stops the sequence. The peer returns its authenticator result
+unchanged. A node receiving a delegated request runs its own authenticator
+directly and does not delegate again.
+
 [s2s.application.voice]
 # "broadcast" is the default. "targeted" scopes voice fan-out by
 # (server_id, channel_id) and requires fresh client replication state.
@@ -864,6 +893,29 @@ voice_fec_receiver_window = 32
 # by one sliding-window parity over the last this-many frames instead of block
 # parity. 0, or 2 through 16; 0 stops sending and advertising it.
 voice_fec_sliding_window = 4
+
+[authenticator]
+# Auth-layer switches. Defaults to false/unset.
+delegate = false
+# Required when delegate = true. Delegates only to peers whose S2S accept tag
+# equals this exact value.
+delegate_tag = "region-a"
+
+[s2s.application.auth_delegation]
+# S2S-layer switch: accept delegated requests and advertise this node's accept
+# tag. Defaults to false. Outbound delegation is controlled by
+# [authenticator].delegate and [authenticator].delegate_tag independently.
+accept = false
+# Required when accept = true. Only inbound requests whose requester tag equals
+# this exact value are served. The tag is advertised in the node's upper-layer
+# capability envelope; no other authenticator configuration is compared
+# between nodes.
+tag = "region-a"
+# Local attempt timeout and per-peer attempt timeout. Only network_error
+# outcomes (and local timeouts) delegate. Callers wait one extra second for
+# the receiver's own timeout to finish before moving to the next peer, so
+# attempts never overlap.
+request_timeout_ms = 5000
 
 [s2s.overlay]
 hello_interval_ms = 1000
@@ -1604,7 +1656,9 @@ Reloaded successfully at runtime:
 - `max_bandwidth`
 - `max_users`
 - `recording_allowed`
-- `authenticator`
+- `authenticator`, `authenticator.delegate`, and `authenticator.delegate_tag`
+  (outbound delegation applies to subsequent attempts; S2S accept/tag changes
+  require restart)
 - `cert_path` and `key_path` for new client TLS handshakes
 - `s2s.overlay.route_transit_messages`
 - `udp_voice_enabled`

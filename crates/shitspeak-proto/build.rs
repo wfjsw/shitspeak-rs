@@ -25,6 +25,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         ".s2s_application.PluginDataEnvelope.data",
         ".s2s_application.VoiceFrame.payload",
         ".s2s_application.UserStatsReply.payload",
+        ".s2s_application.AuthDelegationRequest.payload",
+        ".s2s_application.AuthDelegationReply.payload",
         ".s2s_replication",
     ]);
     config.enum_attribute(

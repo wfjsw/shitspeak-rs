@@ -35,10 +35,15 @@ pub fn normalize_virtual_server_id(server_id: Option<String>) -> Option<String> 
 pub enum AuthenticationRejectionKind {
     WrongPassword,
     NoSuchUser,
+    /// Transient non-network failure. It does not trigger S2S delegation.
     RetryLater,
+    /// The authentication backend could not complete because of a network
+    /// failure (or an unreachable backend timeout). Only this kind triggers
+    /// S2S authentication delegation.
+    NetworkError,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticationRejection {
     kind: AuthenticationRejectionKind,
     reason: Option<String>,
@@ -77,7 +82,7 @@ impl AuthenticationRejection {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct AuthenticateResult {
     pub user_id: Option<u32>,
     /// Authenticator-assigned, globally unique user identifier.
@@ -122,7 +127,7 @@ pub enum AuthenticationExpiryAction {
     Deregister,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticateAuxiliaryData {
     pub certificate_hash: Option<Bytes>,
     pub session_id: u32,

@@ -241,6 +241,7 @@ impl AuthenticatorJsonAuthenticateResponse {
                     AuthenticationRejectionKind::NoSuchUser
                 }
                 Some("wrong_password") => AuthenticationRejectionKind::WrongPassword,
+                Some("network_error") => AuthenticationRejectionKind::NetworkError,
                 _ => AuthenticationRejectionKind::RetryLater,
             };
             let mut rejection = AuthenticationRejection::new(kind);
@@ -327,6 +328,7 @@ mod tests {
             ("no_such_user", AuthenticationRejectionKind::NoSuchUser),
             ("invalid_username", AuthenticationRejectionKind::NoSuchUser),
             ("retry_later", AuthenticationRejectionKind::RetryLater),
+            ("network_error", AuthenticationRejectionKind::NetworkError),
             ("unknown", AuthenticationRejectionKind::RetryLater),
         ] {
             for reason in [None, Some("Access denied."), Some("")] {

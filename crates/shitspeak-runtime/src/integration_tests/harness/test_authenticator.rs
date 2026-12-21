@@ -5,8 +5,9 @@
 //! delegating to the shared `Arc<TestAuthenticator>`.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -40,10 +41,20 @@ pub struct TestAuthenticator {
     users: Mutex<HashMap<String, ScriptedUser>>,
     auxiliary_data: Mutex<Vec<TestAuthenticateAuxiliaryData>>,
     authenticate_calls: Mutex<HashMap<String, usize>>,
+    retry_later: Mutex<HashMap<String, Duration>>,
+    network_error: Mutex<HashMap<String, Duration>>,
+    last_call_started: Mutex<Option<Instant>>,
+    last_call_finished: Mutex<Option<Instant>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestAuthenticateAuxiliaryData {
+    certificate_hash: Option<Vec<u8>>,
+    session_id: u32,
+    proxy_server_address: Option<SocketAddr>,
+    packet_capture_backends: Vec<String>,
+    packet_capture_backend: Option<String>,
+    auth_session_id: Option<String>,
     ip_address: IpAddr,
     client_instance_id: Option<u64>,
     tls_ja3: Option<String>,
@@ -134,6 +145,33 @@ impl TestAuthenticator {
             .get(username)
             .copied()
             .unwrap_or(0)
+    }
+
+    pub fn set_retry_later(&self, username: &str, delay: Duration) {
+        self.retry_later
+            .lock()
+            .unwrap()
+            .insert(username.to_owned(), delay);
+    }
+
+    pub fn set_network_error(&self, username: &str, delay: Duration) {
+        self.network_error
+            .lock()
+            .unwrap()
+            .insert(username.to_owned(), delay);
+    }
+
+    pub fn clear_failure(&self, username: &str) {
+        self.retry_later.lock().unwrap().remove(username);
+        self.network_error.lock().unwrap().remove(username);
+    }
+
+    pub fn last_call_started_at(&self) -> Option<Instant> {
+        *self.last_call_started.lock().unwrap()
+    }
+
+    pub fn last_call_finished_at(&self) -> Option<Instant> {
+        *self.last_call_finished.lock().unwrap()
     }
 
     /// Register (or overwrite) a user. `password = None` means the user logs in
@@ -360,6 +398,7 @@ impl Authenticator for AuthenticatorAdapter {
         password: Option<&str>,
         auxiliary_data: &AuthenticateAuxiliaryData,
     ) -> Result<AuthenticateResult, AuthenticationRejection> {
+        *self.0.last_call_started.lock().unwrap() = Some(Instant::now());
         *self
             .0
             .authenticate_calls
@@ -372,6 +411,15 @@ impl Authenticator for AuthenticatorAdapter {
             .lock()
             .unwrap()
             .push(TestAuthenticateAuxiliaryData {
+                certificate_hash: auxiliary_data
+                    .certificate_hash
+                    .as_ref()
+                    .map(|hash| hash.to_vec()),
+                session_id: auxiliary_data.session_id,
+                proxy_server_address: auxiliary_data.proxy_server_address,
+                packet_capture_backends: auxiliary_data.packet_capture_backends.clone(),
+                packet_capture_backend: auxiliary_data.packet_capture_backend.clone(),
+                auth_session_id: auxiliary_data.auth_session_id.clone(),
                 ip_address: auxiliary_data.ip_address,
                 client_instance_id: auxiliary_data.client_instance_id,
                 tls_ja3: auxiliary_data.tls_ja3.clone(),
@@ -387,38 +435,57 @@ impl Authenticator for AuthenticatorAdapter {
                 os_name: auxiliary_data.os_name.clone(),
                 os_version: auxiliary_data.os_version.clone(),
             });
-        let entry = {
-            let users = self.0.users.lock().unwrap();
-            users.get(username).cloned()
-        };
-        let Some(entry) = entry else {
-            return Err(AuthenticationRejection::new(
-                shitspeak_auth::AuthenticationRejectionKind::NoSuchUser,
-            ));
-        };
-        if let Some(expected) = entry.password.as_deref() {
-            if password != Some(expected) {
+        let result = async {
+            let network_delay = self.0.network_error.lock().unwrap().get(username).copied();
+            if let Some(delay) = network_delay {
+                tokio::time::sleep(delay).await;
+                return Err(AuthenticationRejection::new(
+                    shitspeak_auth::AuthenticationRejectionKind::NetworkError,
+                ));
+            }
+            let retry_delay = self.0.retry_later.lock().unwrap().get(username).copied();
+            if let Some(delay) = retry_delay {
+                tokio::time::sleep(delay).await;
+                return Err(AuthenticationRejection::new(
+                    shitspeak_auth::AuthenticationRejectionKind::RetryLater,
+                ));
+            }
+            let entry = {
+                let users = self.0.users.lock().unwrap();
+                users.get(username).cloned()
+            };
+            let Some(entry) = entry else {
+                return Err(AuthenticationRejection::new(
+                    shitspeak_auth::AuthenticationRejectionKind::NoSuchUser,
+                ));
+            };
+            if let Some(expected) = entry.password.as_deref()
+                && password != Some(expected)
+            {
                 return Err(AuthenticationRejection::new(
                     shitspeak_auth::AuthenticationRejectionKind::WrongPassword,
                 ));
             }
+            Ok(AuthenticateResult {
+                auth_session_id: None,
+                authenticated_until: None,
+                authentication_expiry_action: Default::default(),
+                user_id: entry.user_id,
+                fqdn: entry.fqdn.clone(),
+                display_name: Some(username.to_owned()),
+                groups: entry.groups,
+                is_superuser: entry.is_superuser,
+                privileges: entry.privileges,
+                virtual_server_id: entry.virtual_server_id,
+                language: entry.language,
+                max_bandwidth: entry.max_bandwidth,
+                welcome_text: entry.welcome_text,
+                texture_url: None,
+                comment_url: None,
+            })
         }
-        Ok(AuthenticateResult {
-            auth_session_id: None,
-            authenticated_until: None,
-            authentication_expiry_action: Default::default(),
-            user_id: entry.user_id,
-            fqdn: entry.fqdn.clone(),
-            display_name: Some(username.to_owned()),
-            groups: entry.groups,
-            is_superuser: entry.is_superuser,
-            privileges: entry.privileges,
-            virtual_server_id: entry.virtual_server_id,
-            language: entry.language,
-            max_bandwidth: entry.max_bandwidth,
-            welcome_text: entry.welcome_text,
-            texture_url: None,
-            comment_url: None,
-        })
+        .await;
+        *self.0.last_call_finished.lock().unwrap() = Some(Instant::now());
+        result
     }
 }

@@ -9,9 +9,11 @@ use prost::Message as _;
 use shitspeak_proto::s2s_application_proto as pb;
 
 pub use pb::{
-    ModerationEnvelope, PluginDataEnvelope, TextMessageEnvelope, UserRemovePatch, UserStatePatch,
-    UserStatsEnvelope, UserStatsReply, UserStatsRequest, VoiceFrame, VoiceIntent,
-    VoiceIntentNormal, VoiceIntentTarget, VoicePathFeedback, VoiceTargetChannel,
+    AuthDelegationCapabilities, AuthDelegationEnvelope, AuthDelegationReply, AuthDelegationRequest,
+    AuthDelegationResultKind, ModerationEnvelope, PluginDataEnvelope, TextMessageEnvelope,
+    UserRemovePatch, UserStatePatch, UserStatsEnvelope, UserStatsReply, UserStatsRequest,
+    VoiceFrame, VoiceIntent, VoiceIntentNormal, VoiceIntentTarget, VoicePathFeedback,
+    VoiceTargetChannel, auth_delegation_envelope::Kind as AuthDelegationKind,
     moderation_envelope::Command as ModerationCommand, user_stats_envelope::Kind as UserStatsKind,
     voice_intent::Kind as VoiceIntentKind,
 };
@@ -34,6 +36,9 @@ pub const PLUGIN_DATA_SERVICE_TAG: u32 = 5;
 
 /// Reserved overlay service tag for text-message fanout.
 pub const TEXT_MESSAGE_SERVICE_TAG: u32 = 6;
+
+/// Reserved overlay service tag for sequential client-auth delegation RPC.
+pub const AUTH_DELEGATION_SERVICE_TAG: u32 = 9;
 
 pub fn encode_moderation(env: &ModerationEnvelope) -> Result<Bytes, prost::EncodeError> {
     let mut buf = BytesMut::with_capacity(env.encoded_len());
@@ -95,6 +100,18 @@ pub fn encode_text_message(env: &TextMessageEnvelope) -> Result<Bytes, prost::En
 
 pub fn decode_text_message(src: &[u8]) -> Result<TextMessageEnvelope, prost::DecodeError> {
     TextMessageEnvelope::decode(src)
+}
+
+pub fn encode_auth_delegation(
+    envelope: &AuthDelegationEnvelope,
+) -> Result<Bytes, prost::EncodeError> {
+    let mut buf = BytesMut::with_capacity(envelope.encoded_len());
+    envelope.encode(&mut buf)?;
+    Ok(buf.freeze())
+}
+
+pub fn decode_auth_delegation(src: &[u8]) -> Result<AuthDelegationEnvelope, prost::DecodeError> {
+    AuthDelegationEnvelope::decode(src)
 }
 
 #[cfg(test)]
@@ -182,6 +199,31 @@ mod tests {
         let bytes = encode_plugin_data(&env).unwrap();
         let decoded = decode_plugin_data(&bytes).unwrap();
         assert_eq!(decoded, env);
+    }
+
+    #[test]
+    fn auth_delegation_envelope_roundtrip() {
+        let envelope = AuthDelegationEnvelope {
+            kind: Some(AuthDelegationKind::Request(AuthDelegationRequest {
+                request_id: 42,
+                payload: Bytes::from_static(&[0, 1, 2, 255]),
+                requester_tag: "region-a".to_owned(),
+                attempt_timeout_ms: 5000,
+            })),
+        };
+        let bytes = encode_auth_delegation(&envelope).unwrap();
+        let decoded = decode_auth_delegation(&bytes).unwrap();
+        assert_eq!(decoded, envelope);
+
+        let reply = AuthDelegationEnvelope {
+            kind: Some(AuthDelegationKind::Reply(AuthDelegationReply {
+                request_id: 42,
+                result_kind: AuthDelegationResultKind::RetryLater as i32,
+                payload: Bytes::from_static(&[3, 4]),
+            })),
+        };
+        let bytes = encode_auth_delegation(&reply).unwrap();
+        assert_eq!(decode_auth_delegation(&bytes).unwrap(), reply);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod acl;
+pub(crate) mod auth_delegation;
 mod authenticate;
 mod ban_list;
 mod channel_editor;
@@ -24,6 +25,8 @@ mod voice_target;
 use std::sync::Arc;
 
 use acl::handle_acl;
+pub use auth_delegation::ServerAuthDelegationResponder;
+pub(crate) use auth_delegation::{DecodedAuthRequest, authenticate_client_with_delegation};
 use authenticate::handle_authenticate;
 pub use authenticate::spawn_staged_session_blob_resolution;
 use ban_list::handle_ban_list;

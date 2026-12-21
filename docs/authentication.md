@@ -157,9 +157,9 @@ The deprecated boolean `invisible: true` is still accepted as an alias for the `
 - `kick` disconnects the user.
 - `deregister` removes the connection's registered-user identity, reevaluates its ACL access, and disconnects it if it can no longer traverse the root channel. Other session state is retained.
 
-For rejection, return `accepted: false` and a `rejection` value such as `no_such_user`, `invalid_username`, `wrong_password`, or `retry_later`.
+For rejection, return `accepted: false` and a `rejection` value such as `no_such_user`, `invalid_username`, `wrong_password`, `retry_later`, or `network_error`. Use `network_error` when the authenticator could not reach its network dependency; only `network_error` (and local authenticator timeout) may trigger S2S delegation. `retry_later` covers non-network transient failures and does not delegate.
 
-Every rejection kind accepts independent optional `reason` and `message` strings. The `reason` is included in the login `Reject` response; when omitted, the server uses its default rejection reason. The `message` is sent only to this client as a server `TextMessage` before the rejection. Both fields may be present together. During expiry-triggered reauthentication, the message is also sent for every rejection kind; `retry_later` preserves the existing session for retry, while other kinds disconnect with the supplied reason when present. Exec and WASM authenticators use the same format:
+Every rejection kind accepts independent optional `reason` and `message` strings. The `reason` is included in the login `Reject` response; when omitted, the server uses its default rejection reason. The `message` is sent only to this client as a server `TextMessage` before the rejection. Both fields may be present together. During expiry-triggered reauthentication, the message is also sent for every rejection kind; `retry_later` and `network_error` preserve the existing session for retry, while other kinds disconnect with the supplied reason when present. Exec and WASM authenticators use the same format:
 
 ```json
 {

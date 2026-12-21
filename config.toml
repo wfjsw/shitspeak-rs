@@ -118,6 +118,12 @@ mode = "startup_calibrated" # startup_calibrated, sequential, fixed
 # `wasm` and `exec`.
 [authenticator]
 backend = "demo"
+# Auth-layer switch: allow this node to delegate client authentication after
+# a network_error (or local authenticator timeout) to same-tagged S2S peers.
+# `delegate_tag` must match a receiving peer's s2s.application.auth_delegation.tag.
+# Receiving a delegated request is controlled independently by S2S `accept`.
+delegate = false
+# delegate_tag = "region-a"
 
 # Leaky-bucket abuse protections on authentication (native + web). Zero
 # disables the corresponding limit. Defaults: 2 attempts/sec per source IP
@@ -465,6 +471,18 @@ repair_jitter_start_ms = 40
 # demand; conserved-credit overflow is ranked by marginal on-time utility and
 # destination fairness.
 # repair_max_extra_copies_per_frame = 1
+
+# ── L3 client authentication delegation ───────────────────────────────
+# S2S-layer switch: accept delegated client authentication and advertise this
+# node's accept tag. Outbound delegation is controlled separately by
+# [authenticator].delegate/delegate_tag; a peer is eligible when its S2S accept
+# tag equals authenticator.delegate_tag. Receiving nodes run their own
+# authenticator and return its result unchanged; the two authenticators need
+# not match. Requires [s2s].enabled = true.
+# [s2s.application.auth_delegation]
+# accept = true
+# tag = "region-a"
+# request_timeout_ms = 5000
 
 # ── L2 overlay tunables ───────────────────────────────────────────────
 [s2s.overlay]

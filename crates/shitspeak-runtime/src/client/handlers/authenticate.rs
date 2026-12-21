@@ -158,9 +158,13 @@ pub async fn handle_authenticate(
     let auth_permit = server.acquire_auth_finalization_permit(sender).await?;
 
     // ── Authenticate ──────────────────────────────────────────────────────
-    let auth_result = auth_permit
-        .authenticator()
-        .authenticate(&username, password.as_deref(), &auth_auxiliary)
+    let auth_result = server
+        .authenticate_client_with_delegation(
+            auth_permit.authenticator(),
+            &username,
+            password.as_deref(),
+            &auth_auxiliary,
+        )
         .await;
 
     tracing::info!(
@@ -192,7 +196,8 @@ pub async fn handle_authenticate(
                 shitspeak_auth::AuthenticationRejectionKind::WrongPassword => {
                     RejectType::WrongUserPw
                 }
-                shitspeak_auth::AuthenticationRejectionKind::RetryLater => {
+                shitspeak_auth::AuthenticationRejectionKind::RetryLater
+                | shitspeak_auth::AuthenticationRejectionKind::NetworkError => {
                     RejectType::AuthenticatorFail
                 }
             };

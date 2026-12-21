@@ -9,7 +9,7 @@ ShitSpeak includes an experimental server-to-server subsystem for multi-node ope
 - Transport: TCP, KCP, QUIC, and UDP peer connections with metrics and optional compression.
 - Overlay: neighbor liveness, link-state database, routing, ordered messaging, and transit controls.
 - Replications: strict and owner-mode replication paths for shared state.
-- Application layer: voice, text, plugin data, moderation, and user statistics propagation.
+- Application layer: voice, text, plugin data, moderation, user statistics propagation, and opt-in same-tag client authentication delegation.
 - Status and metrics: local topology status page and Prometheus exposition.
 
 ## Minimal Shape

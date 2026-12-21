@@ -29,7 +29,8 @@ use crate::{
     types::{NodeIdentifier, default_server_id},
 };
 use shitspeak_auth::{
-    AuthenticateAuxiliaryData, AuthenticateResult, Authenticator, ReloadableAuthenticator,
+    AuthenticateAuxiliaryData, AuthenticateResult, AuthenticationRejection, Authenticator,
+    ReloadableAuthenticator,
 };
 use shitspeak_messages::messages::encoder::Version;
 use shitspeak_runtime_config::{CertificateHashProtection, Config, UdpPingUserCountScope};
@@ -126,6 +127,21 @@ fn request_client_crypt_resync_after_failure(client: &Client, interval: std::tim
             "client outbound queue unavailable; crypto nonce resync request deferred"
         ),
     }
+}
+
+fn validate_auth_delegation_config(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+    if config.authenticator.delegate()
+        && config
+            .authenticator
+            .delegate_tag()
+            .is_none_or(|tag| tag.trim().is_empty())
+    {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "authenticator.delegate=true requires a non-empty authenticator.delegate_tag",
+        )));
+    }
+    Ok(())
 }
 
 fn validate_visibility_config(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
@@ -410,6 +426,7 @@ impl Server {
             .collect::<Result<Vec<_>, _>>()?;
         validate_visibility_config(&config)?;
         validate_privacy_config(&config)?;
+        validate_auth_delegation_config(&config)?;
 
         let runtime_workers = crate::runtime_workers::runtime_worker_allocation();
         let voice_task_executor = crate::voice::VoiceTaskExecutor::shared(runtime_workers.voice())?;
@@ -784,6 +801,39 @@ impl Server {
 
     pub fn authenticator_arc(&self) -> Arc<dyn Authenticator> {
         self.auth_finalization_queue.authenticator_arc()
+    }
+
+    pub(crate) async fn authenticate_client_with_delegation(
+        &self,
+        authenticator: &dyn Authenticator,
+        username: &str,
+        password: Option<&str>,
+        auxiliary_data: &AuthenticateAuxiliaryData,
+    ) -> Result<AuthenticateResult, AuthenticationRejection> {
+        crate::client::handlers::authenticate_client_with_delegation(
+            self,
+            authenticator,
+            username,
+            password,
+            auxiliary_data,
+        )
+        .await
+    }
+
+    /// Run one delegated authentication on this node's local authenticator.
+    pub(crate) async fn authenticate_delegated_client(
+        &self,
+        request: crate::client::handlers::DecodedAuthRequest,
+    ) -> Result<AuthenticateResult, AuthenticationRejection> {
+        let permit = self.auth_finalization_queue.acquire_silent().await;
+        permit
+            .authenticator()
+            .authenticate(
+                request.username(),
+                request.password(),
+                request.auxiliary_data(),
+            )
+            .await
     }
 
     pub(crate) async fn run_acl_bulk_task<F, T>(
@@ -2058,7 +2108,8 @@ impl Server {
             std::time::Duration::from_millis(self.read_config().authenticate_timeout_ms.max(1));
         let result = tokio::time::timeout(
             timeout,
-            permit.authenticator().authenticate(
+            self.authenticate_client_with_delegation(
+                permit.authenticator(),
                 &credential.username,
                 credential.password.as_deref(),
                 &auxiliary_data,
@@ -2093,8 +2144,12 @@ impl Server {
 
         let result = match result {
             Ok(Ok(result)) => result,
-            Ok(Err(ref rejection))
-                if rejection.kind() == shitspeak_auth::AuthenticationRejectionKind::RetryLater =>
+            Ok(Err(rejection))
+                if matches!(
+                    rejection.kind(),
+                    shitspeak_auth::AuthenticationRejectionKind::RetryLater
+                        | shitspeak_auth::AuthenticationRejectionKind::NetworkError
+                ) =>
             {
                 tracing::info!(
                     session = ?client.get_session_id(),
@@ -2523,6 +2578,7 @@ impl Server {
                 let _reload_guard = self.config_reload_lock.lock().await;
                 validate_visibility_config(&new_config)?;
                 validate_privacy_config(&new_config)?;
+                validate_auth_delegation_config(&new_config)?;
                 new_config.voice.dispatch().validate().map_err(|error| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
                 })?;

@@ -1,7 +1,13 @@
 //! Application-layer (L3) services on top of the L2 [overlay].
 //!
-//! Two services live here, each registered against a distinct overlay
+//! Services live here, each registered against a distinct overlay
 //! `service_tag`:
+//!
+//! * **Authentication delegation** ([`AUTH_DELEGATION_SERVICE_TAG`] = 9) —
+//!   opt-in request/reply RPC that forwards an opaque authentication payload
+//!   to same-tagged peers strictly one at a time. The S2S layer only tracks
+//!   generic success/rejection/retry/unavailable outcomes and never parses
+//!   authentication data.
 //!
 //! * **Moderation** ([`MODERATION_SERVICE_TAG`] = 2) — fire-and-forget
 //!   RPC that ships a moderator's intent from the originating node to
@@ -18,13 +24,14 @@
 //!
 //! ## Lifecycle
 //!
-//! [`ApplicationLayer::new`] registers both `ServiceInbound` handlers
+//! [`ApplicationLayer::new`] registers the `ServiceInbound` handlers
 //! against the overlay's `ServiceRegistry` and spawns the per-service
 //! dispatch tasks. [`ApplicationLayer::shutdown`] cancels every task
-//! via the shared cancellation token and unregisters both tags.
+//! via the shared cancellation token and unregisters the tags.
 //!
 //! [overlay]: crate::overlay
 
+pub mod auth_delegation;
 pub mod config;
 pub mod error;
 pub mod gateway;
@@ -42,14 +49,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::overlay::OverlayNetwork;
 
-pub use config::{ApplicationConfig, DeliveryStrategy, VoiceConfig};
+pub use auth_delegation::{
+    AUTH_DELEGATION_RESPONSE_GRACE, AuthDelegationOutcome, AuthDelegationRequest,
+    AuthDelegationResponder, AuthDelegationResponse, AuthDelegationService,
+};
+pub use config::{ApplicationConfig, AuthDelegationConfig, DeliveryStrategy, VoiceConfig};
 pub use error::ApplicationError;
 pub use moderation::ModerationService;
 pub use plugin_data::PluginDataService;
 pub use proto::{
-    MODERATION_SERVICE_TAG, PLUGIN_DATA_SERVICE_TAG, TEXT_MESSAGE_SERVICE_TAG,
-    USER_STATS_SERVICE_TAG, VOICE_PATH_FEEDBACK_SERVICE_TAG, VOICE_REPAIR_SERVICE_TAG,
-    VOICE_SERVICE_TAG,
+    AUTH_DELEGATION_SERVICE_TAG, MODERATION_SERVICE_TAG, PLUGIN_DATA_SERVICE_TAG,
+    TEXT_MESSAGE_SERVICE_TAG, USER_STATS_SERVICE_TAG, VOICE_PATH_FEEDBACK_SERVICE_TAG,
+    VOICE_REPAIR_SERVICE_TAG, VOICE_SERVICE_TAG,
 };
 pub use text_message::TextMessageService;
 pub use user_stats::UserStatsService;
@@ -64,6 +75,7 @@ pub struct ApplicationLayer {
 
 struct ApplicationInner {
     overlay: OverlayNetwork,
+    auth_delegation: Arc<AuthDelegationService>,
     moderation: Arc<ModerationService>,
     plugin_data: Arc<PluginDataService>,
     text_message: Arc<TextMessageService>,
@@ -88,6 +100,12 @@ impl ApplicationLayer {
         max_users: Arc<AtomicU64>,
     ) -> Arc<Self> {
         let shutdown = CancellationToken::new();
+        let auth_delegation_enabled = cfg.auth_delegation().accepts_delegation();
+        let auth_delegation = AuthDelegationService::new(
+            overlay.clone(),
+            cfg.auth_delegation().clone(),
+            shutdown.child_token(),
+        );
         let moderation = ModerationService::new(overlay.clone(), shutdown.child_token());
         let plugin_data = PluginDataService::new(overlay.clone(), shutdown.child_token());
         let text_message = TextMessageService::new(overlay.clone(), shutdown.child_token());
@@ -99,6 +117,12 @@ impl ApplicationLayer {
             max_users,
         );
 
+        if auth_delegation_enabled {
+            overlay.register_service(
+                AUTH_DELEGATION_SERVICE_TAG,
+                auth_delegation.inbound_handler(),
+            );
+        }
         overlay.register_service(MODERATION_SERVICE_TAG, moderation.inbound_handler());
         overlay.register_service(PLUGIN_DATA_SERVICE_TAG, plugin_data.inbound_handler());
         overlay.register_service(TEXT_MESSAGE_SERVICE_TAG, text_message.inbound_handler());
@@ -112,6 +136,7 @@ impl ApplicationLayer {
 
         let inner = Arc::new(ApplicationInner {
             overlay,
+            auth_delegation,
             moderation,
             plugin_data,
             text_message,
@@ -120,6 +145,10 @@ impl ApplicationLayer {
             shutdown,
         });
         Arc::new(Self { inner })
+    }
+
+    pub fn auth_delegation(&self) -> &Arc<AuthDelegationService> {
+        &self.inner.auth_delegation
     }
 
     pub fn moderation(&self) -> &Arc<ModerationService> {
@@ -145,6 +174,9 @@ impl ApplicationLayer {
     /// Cancel all background tasks and unregister the L3 handlers.
     pub async fn shutdown(&self) {
         self.inner.shutdown.cancel();
+        self.inner
+            .overlay
+            .unregister_service(AUTH_DELEGATION_SERVICE_TAG);
         self.inner
             .overlay
             .unregister_service(MODERATION_SERVICE_TAG);

@@ -286,6 +286,12 @@ enum NativeToS2SCommand {
         server_id: String,
         respond: oneshot::Sender<Result<UserStatsReply, ApplicationError>>,
     },
+    DelegateAuthentication {
+        request_payload: Bytes,
+        fallback_payload: Bytes,
+        delegate_tag: String,
+        respond: oneshot::Sender<s2s_application::AuthDelegationOutcome>,
+    },
     SendVoiceForChannel {
         sender_session: u32,
         server_id: String,
@@ -326,7 +332,8 @@ impl NativeToS2SCommand {
             Self::ProposeChannel { .. }
             | Self::ProposeBan { .. }
             | Self::DispatchModeration { .. }
-            | Self::DispatchUserStats { .. } => S2SGatewayClass::Control,
+            | Self::DispatchUserStats { .. }
+            | Self::DelegateAuthentication { .. } => S2SGatewayClass::Control,
             Self::ProposeClientReplication(_) => S2SGatewayClass::Replication,
             Self::DispatchPluginData { .. } | Self::DispatchTextMessage { .. } => {
                 S2SGatewayClass::Bulk
@@ -348,6 +355,7 @@ impl NativeToS2SCommand {
             Self::DispatchTextMessage { .. } => "text_message",
             Self::DispatchModeration { .. } => "moderation",
             Self::DispatchUserStats { .. } => "user_stats",
+            Self::DelegateAuthentication { .. } => "auth_delegation",
             Self::SendVoiceForChannel { .. }
             | Self::SendVoiceForTargetChannels { .. }
             | Self::SendVoiceBroadcast { .. } => "voice",
@@ -369,6 +377,15 @@ impl NativeToS2SCommand {
             Self::DispatchUserStats { server_id, .. } => {
                 S2S_GATEWAY_COMMAND_OVERHEAD_BYTES.saturating_add(server_id.len())
             }
+            Self::DelegateAuthentication {
+                request_payload,
+                fallback_payload,
+                delegate_tag,
+                ..
+            } => S2S_GATEWAY_COMMAND_OVERHEAD_BYTES
+                .saturating_add(request_payload.len())
+                .saturating_add(fallback_payload.len())
+                .saturating_add(delegate_tag.len()),
             Self::SendVoiceForChannel {
                 server_id, payload, ..
             } => S2S_GATEWAY_COMMAND_OVERHEAD_BYTES
@@ -1446,6 +1463,53 @@ impl S2SManager {
         .await
     }
 
+    /// Try same-tagged delegates one at a time inside the S2S runtime after a
+    /// local transient authentication failure. Returns the first success or
+    /// definitive rejection unchanged.
+    pub async fn delegate_failed_authentication(
+        &self,
+        request_payload: Bytes,
+        fallback_payload: Bytes,
+        delegate_tag: String,
+    ) -> s2s_application::AuthDelegationOutcome {
+        let fallback_for_retry = fallback_payload.clone();
+        let retry_later =
+            move || s2s_application::AuthDelegationOutcome::RetryLater(fallback_for_retry.clone());
+        let Some(application) = self.application() else {
+            return retry_later();
+        };
+        let auth_delegation = application.auth_delegation();
+        let peer_count = auth_delegation.eligible_peers_for_tag(&delegate_tag).len();
+        if peer_count == 0 {
+            return retry_later();
+        }
+        let Some(tx) = self.state.read().gateway_tx.clone() else {
+            return retry_later();
+        };
+        let (respond, rx) = oneshot::channel();
+        if !tx
+            .send_lossless(NativeToS2SCommand::DelegateAuthentication {
+                request_payload,
+                fallback_payload,
+                delegate_tag,
+                respond,
+            })
+            .await
+        {
+            return retry_later();
+        }
+        let wait = auth_delegation
+            .request_timeout()
+            .saturating_add(s2s_application::AUTH_DELEGATION_RESPONSE_GRACE)
+            .saturating_mul(u32::try_from(peer_count).unwrap_or(u32::MAX))
+            .saturating_add(S2S_GATEWAY_RESPONSE_TIMEOUT);
+        tokio::time::timeout(wait, rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(retry_later)
+    }
+
     pub async fn dispatch_user_stats_request(
         &self,
         owner: NodeIdentifier,
@@ -1762,19 +1826,19 @@ impl S2SManager {
         let mut attempt = 0u32;
         loop {
             let incarnation_start = Instant::now();
-            let (transport, inbound) = match ConnectionManager::start(transport_config.clone()).await
-            {
-                Ok(parts) => parts,
-                Err(error) => {
-                    let retry_in = startup_retry_delay(attempt);
-                    warn!(%error, attempt, ?retry_in, "s2s transport startup failed; retrying");
-                    if !wait_startup_retry(shutdown, retry_in).await {
-                        return None;
+            let (transport, inbound) =
+                match ConnectionManager::start(transport_config.clone()).await {
+                    Ok(parts) => parts,
+                    Err(error) => {
+                        let retry_in = startup_retry_delay(attempt);
+                        warn!(%error, attempt, ?retry_in, "s2s transport startup failed; retrying");
+                        if !wait_startup_retry(shutdown, retry_in).await {
+                            return None;
+                        }
+                        attempt += 1;
+                        continue;
                     }
-                    attempt += 1;
-                    continue;
-                }
-            };
+                };
             #[cfg(any(test, feature = "pre-release-workload"))]
             let inbound = {
                 let chaos = self.state.read().inbound_chaos.clone();
@@ -1920,6 +1984,9 @@ impl S2SManager {
 
         application.user_stats().set_responder(
             crate::client::handlers::ServerUserStatsResponder::new(server.clone()),
+        );
+        application.auth_delegation().set_responder(
+            crate::client::handlers::ServerAuthDelegationResponder::new(server.clone()),
         );
         let S2SGateways {
             native_tx,
@@ -2710,6 +2777,26 @@ async fn run_s2s_control_gateway(
                     )
                     .await;
                 let _ = respond.send(result);
+            }
+            NativeToS2SCommand::DelegateAuthentication {
+                request_payload,
+                fallback_payload,
+                delegate_tag,
+                respond,
+            } => {
+                let auth_delegation = application.auth_delegation().clone();
+                tokio::spawn(async move {
+                    let outcome = auth_delegation
+                        .authenticate_with_fallback(
+                            s2s_application::AuthDelegationRequest::new(
+                                request_payload,
+                                delegate_tag,
+                            ),
+                            fallback_payload,
+                        )
+                        .await;
+                    let _ = respond.send(outcome);
+                });
             }
             other => {
                 warn!(

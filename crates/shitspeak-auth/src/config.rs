@@ -237,6 +237,14 @@ pub struct AuthenticatorConfig {
     wasm: WasmAuthenticatorConfig,
     #[serde(default)]
     exec: ExecAuthenticatorConfig,
+    /// Allow this node to delegate network-failed client authentication to
+    /// same-tagged S2S peers.
+    #[serde(default)]
+    delegate: bool,
+    /// Tag pool to delegate to. A peer is eligible when its S2S accept tag
+    /// equals this value.
+    #[serde(default)]
+    delegate_tag: Option<String>,
 }
 
 impl AuthenticatorConfig {
@@ -255,6 +263,24 @@ impl AuthenticatorConfig {
     pub fn with_wasm(mut self, wasm: WasmAuthenticatorConfig) -> Self {
         self.wasm = wasm;
         self
+    }
+
+    pub fn with_delegate(mut self, delegate: bool) -> Self {
+        self.delegate = delegate;
+        self
+    }
+
+    pub fn with_delegate_tag(mut self, delegate_tag: impl Into<String>) -> Self {
+        self.delegate_tag = Some(delegate_tag.into());
+        self
+    }
+
+    pub fn delegate(&self) -> bool {
+        self.delegate
+    }
+
+    pub fn delegate_tag(&self) -> Option<&str> {
+        self.delegate_tag.as_deref()
     }
 
     pub fn backend(&self) -> AuthenticatorBackend {

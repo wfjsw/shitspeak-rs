@@ -26,6 +26,7 @@ use shitspeak_messages::messages::encoder::{
 };
 use shitspeak_proto::mumble_proto::voice_target::Target as VoiceTargetEntry;
 use shitspeak_runtime_config::{S2sConfig, S2sSeedAddressConfig, S2sTransportKindConfig};
+use shitspeak_s2s::application::AuthDelegationConfig;
 use shitspeak_s2s::testing::{
     LinkChaos, MessageType, Pki, loopback, mint_pki, pick_free_port, pick_free_udp_port,
     s2s_network_test_guard, wait_until,
@@ -6098,6 +6099,238 @@ async fn s2s_linked_normal_voice_under_shared_sub_acl() {
         audio.is_some(),
         "member of the linked channel on a remote node must hear normal speech"
     );
+
+    a.shutdown_gracefully().await;
+    b.shutdown_gracefully().await;
+}
+
+async fn spawn_auth_delegation_cluster(nodes: &[(&str, bool, Option<&str>)]) -> Vec<TestServer> {
+    let node_ids: Vec<u16> = (1..=nodes.len() as u16).collect();
+    let pki = Arc::new(mint_pki(&node_ids));
+    let mut ports = Vec::with_capacity(node_ids.len());
+    for _ in &node_ids {
+        ports.push(pick_free_port().await);
+    }
+
+    let mut servers = Vec::with_capacity(node_ids.len());
+    for (idx, &node_id) in node_ids.iter().enumerate() {
+        let (tag, accept, delegate_tag) = nodes[idx];
+        let seeds = ports
+            .iter()
+            .enumerate()
+            .filter(|(peer_idx, _)| *peer_idx != idx)
+            .map(|(_, &port)| {
+                S2sSeedAddressConfig::new(S2sTransportKindConfig::Tcp, loopback(port))
+            })
+            .collect();
+        let mut s2s = S2sConfig {
+            enabled: true,
+            tcp_listen: vec![loopback(ports[idx])],
+            seed_addresses: seeds,
+            ..S2sConfig::default()
+        };
+        s2s.overlay.hello_interval_ms = CONVERGENCE_HELLO_INTERVAL_MS;
+        s2s.overlay.hello_dead_interval_ms = CONVERGENCE_HELLO_DEAD_INTERVAL_MS;
+        s2s.overlay.lsa_max_age_ms = CONVERGENCE_LSA_MAX_AGE_MS;
+        s2s.overlay.lsa_flood_pacing_interval_ms = 50;
+        s2s.overlay.cost_rerun_min_interval_ms = 50;
+        s2s.application = s2s.application.with_auth_delegation(
+            AuthDelegationConfig::default()
+                .with_tag(tag)
+                .with_accept(accept)
+                .with_request_timeout_ms(2_000),
+        );
+        servers.push(
+            spawn_s2s_test_server_with_config(
+                TestServerOpts {
+                    delegate_auth_tag: delegate_tag.map(ToOwned::to_owned),
+                    ..TestServerOpts::default()
+                },
+                Arc::clone(&pki),
+                node_id,
+                idx,
+                s2s,
+            )
+            .await,
+        );
+    }
+    for server in &servers {
+        wait_for_s2s_runtime(server).await;
+    }
+    let node_pairs: Vec<(&TestServer, u16)> = servers
+        .iter()
+        .zip(1u16..)
+        .map(|(server, node_id)| (server, node_id))
+        .collect();
+    wait_for_s2s_cluster(&node_pairs).await;
+    servers
+}
+
+async fn wait_for_auth_delegation_peers(server: &TestServer, tag: &str, expected: &[u16]) {
+    let ready = wait_until(S2S_DEADLINE, || {
+        server
+            .server
+            .s2s_manager()
+            .application()
+            .is_some_and(|application| {
+                application
+                    .auth_delegation()
+                    .eligible_peers_for_tag(tag)
+                    .as_slice()
+                    == expected
+            })
+    })
+    .await;
+    assert!(
+        ready,
+        "node did not observe the expected same-tag auth delegation peers {expected:?}"
+    );
+}
+
+#[tokio::test]
+async fn auth_delegation_uses_only_same_tag_peers_sequentially_and_preserves_parameters() {
+    let _guard = s2s_network_test_guard().await;
+    let servers = spawn_auth_delegation_cluster(&[
+        ("accept-a", true, Some("region-a")),
+        ("region-b", true, None),
+        ("region-a", true, None),
+        ("region-a", true, None),
+    ])
+    .await;
+    let [a, wrong_tag, retry_peer, success_peer]: [TestServer; 4] = match servers.try_into() {
+        Ok(servers) => servers,
+        Err(_) => panic!("expected four auth delegation nodes"),
+    };
+
+    wrong_tag
+        .authenticator
+        .register_user("alice", Some("pw"), Some(77), vec![]);
+    success_peer
+        .authenticator
+        .register_user("alice", Some("pw"), Some(42), vec![]);
+    wait_for_auth_delegation_peers(&a, "region-a", &[3, 4]).await;
+
+    // RetryLater is a transient non-network failure: it must not delegate.
+    a.authenticator
+        .set_retry_later("alice", Duration::from_millis(10));
+    let error = match TestClient::connect_and_authenticate(&a, "alice", Some("pw")).await {
+        Err(error) => error,
+        Ok(_) => panic!("non-network retry failure must reject without delegation"),
+    };
+    assert!(matches!(error, ConnectError::Rejected(_)));
+    assert_eq!(a.authenticator.authenticate_call_count("alice"), 1);
+    assert_eq!(wrong_tag.authenticator.authenticate_call_count("alice"), 0);
+    assert_eq!(retry_peer.authenticator.authenticate_call_count("alice"), 0);
+    assert_eq!(
+        success_peer.authenticator.authenticate_call_count("alice"),
+        0
+    );
+
+    // Only NetworkError delegates. The origin has the auth-layer switch on and
+    // targets region-a via delegate_tag even though its own S2S accept tag is
+    // accept-a. Receiving peers need only the S2S accept switch/tag.
+    a.authenticator.clear_failure("alice");
+    a.authenticator
+        .set_network_error("alice", Duration::from_millis(10));
+    retry_peer
+        .authenticator
+        .set_network_error("alice", Duration::from_millis(150));
+
+    let client = TestClient::connect_and_authenticate(&a, "alice", Some("pw"))
+        .await
+        .expect("success peer authenticates the client");
+    assert_eq!(client.user_id, Some(42));
+    assert_eq!(a.authenticator.authenticate_call_count("alice"), 2);
+    assert_eq!(wrong_tag.authenticator.authenticate_call_count("alice"), 0);
+    assert_eq!(retry_peer.authenticator.authenticate_call_count("alice"), 1);
+    assert_eq!(
+        success_peer.authenticator.authenticate_call_count("alice"),
+        1
+    );
+
+    let local_started = a.authenticator.last_call_started_at().unwrap();
+    let local_finished = a.authenticator.last_call_finished_at().unwrap();
+    let retry_started = retry_peer.authenticator.last_call_started_at().unwrap();
+    let retry_finished = retry_peer.authenticator.last_call_finished_at().unwrap();
+    let success_started = success_peer.authenticator.last_call_started_at().unwrap();
+    assert!(local_started <= local_finished);
+    assert!(
+        retry_started >= local_finished,
+        "first peer must start only after the local attempt failed"
+    );
+    assert!(
+        success_started >= retry_finished,
+        "second peer must start only after the first peer failed"
+    );
+
+    let local_auxiliary = a.authenticator.authenticated_auxiliary_data();
+    let retry_auxiliary = retry_peer.authenticator.authenticated_auxiliary_data();
+    let success_auxiliary = success_peer.authenticator.authenticated_auxiliary_data();
+    assert_eq!(local_auxiliary.len(), 2);
+    assert_eq!(retry_auxiliary.len(), 1);
+    assert_eq!(success_auxiliary.len(), 1);
+    let local_auxiliary = local_auxiliary.last().unwrap();
+    assert_eq!(&retry_auxiliary[0], local_auxiliary);
+    assert_eq!(&success_auxiliary[0], local_auxiliary);
+
+    for server in [a, wrong_tag, retry_peer, success_peer] {
+        server.shutdown_gracefully().await;
+    }
+}
+
+#[tokio::test]
+async fn auth_delegation_requires_the_auth_layer_delegate_switch_and_tag() {
+    let _guard = s2s_network_test_guard().await;
+    let servers = spawn_auth_delegation_cluster(&[
+        ("region-a", true, None),
+        ("region-a", true, Some("region-a")),
+    ])
+    .await;
+    let [a, b]: [TestServer; 2] = match servers.try_into() {
+        Ok(servers) => servers,
+        Err(_) => panic!("expected two auth delegation nodes"),
+    };
+    a.authenticator.set_network_error("alice", Duration::ZERO);
+    b.authenticator
+        .register_user("alice", None, Some(42), vec![]);
+    wait_for_auth_delegation_peers(&a, "region-a", &[2]).await;
+
+    let error = match TestClient::connect_and_authenticate(&a, "alice", None).await {
+        Err(error) => error,
+        Ok(_) => panic!("auth.delegate=false must reject without delegating"),
+    };
+    assert!(matches!(error, ConnectError::Rejected(_)));
+    assert_eq!(a.authenticator.authenticate_call_count("alice"), 1);
+    assert_eq!(b.authenticator.authenticate_call_count("alice"), 0);
+
+    a.shutdown_gracefully().await;
+    b.shutdown_gracefully().await;
+}
+
+#[tokio::test]
+async fn auth_delegation_requires_the_s2s_receiver_accept_switch() {
+    let _guard = s2s_network_test_guard().await;
+    let servers = spawn_auth_delegation_cluster(&[
+        ("region-a", true, Some("region-a")),
+        ("region-a", false, Some("region-a")),
+    ])
+    .await;
+    let [a, b]: [TestServer; 2] = match servers.try_into() {
+        Ok(servers) => servers,
+        Err(_) => panic!("expected two auth delegation nodes"),
+    };
+    a.authenticator.set_network_error("alice", Duration::ZERO);
+    b.authenticator
+        .register_user("alice", None, Some(42), vec![]);
+    wait_for_auth_delegation_peers(&a, "region-a", &[]).await;
+
+    let error = match TestClient::connect_and_authenticate(&a, "alice", None).await {
+        Err(error) => error,
+        Ok(_) => panic!("s2s accept=false receiver must not participate"),
+    };
+    assert!(matches!(error, ConnectError::Rejected(_)));
+    assert_eq!(a.authenticator.authenticate_call_count("alice"), 1);
+    assert_eq!(b.authenticator.authenticate_call_count("alice"), 0);
 
     a.shutdown_gracefully().await;
     b.shutdown_gracefully().await;

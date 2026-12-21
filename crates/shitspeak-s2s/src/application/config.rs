@@ -6,10 +6,139 @@ use serde::{
 };
 
 /// Top-level configuration block for the application (L3) layer.
-#[derive(Deserialize, Debug, Clone, Default)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct ApplicationConfig {
     #[serde(default)]
     pub voice: VoiceConfig,
+    #[serde(default)]
+    auth_delegation: AuthDelegationConfig,
+}
+
+impl Default for ApplicationConfig {
+    fn default() -> Self {
+        Self {
+            voice: VoiceConfig::default(),
+            auth_delegation: AuthDelegationConfig::default(),
+        }
+    }
+}
+
+impl ApplicationConfig {
+    pub fn auth_delegation(&self) -> &AuthDelegationConfig {
+        &self.auth_delegation
+    }
+
+    pub fn with_auth_delegation(mut self, config: AuthDelegationConfig) -> Self {
+        self.auth_delegation = config;
+        self
+    }
+}
+
+pub const DEFAULT_AUTH_DELEGATION_REQUEST_TIMEOUT_MS: u64 = 5_000;
+const MAX_AUTH_DELEGATION_TAG_BYTES: usize = 1024;
+
+/// S2S-side settings for client-authentication delegation. `accept` controls
+/// accepting inbound delegated requests and advertising this node's tag.
+/// Outbound delegation and its target tag are controlled by the auth layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthDelegationConfig {
+    accept: bool,
+    tag: String,
+    request_timeout_ms: u64,
+}
+
+impl Default for AuthDelegationConfig {
+    fn default() -> Self {
+        Self {
+            accept: false,
+            tag: String::new(),
+            request_timeout_ms: DEFAULT_AUTH_DELEGATION_REQUEST_TIMEOUT_MS,
+        }
+    }
+}
+
+impl AuthDelegationConfig {
+    pub fn accept(tag: impl Into<String>) -> Self {
+        Self {
+            accept: true,
+            tag: tag.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_request_timeout_ms(mut self, request_timeout_ms: u64) -> Self {
+        self.request_timeout_ms = request_timeout_ms;
+        self
+    }
+
+    pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
+        self.tag = tag.into();
+        self
+    }
+
+    pub fn with_accept(mut self, accept: bool) -> Self {
+        self.accept = accept;
+        self
+    }
+
+    pub fn accepts_delegation(&self) -> bool {
+        self.accept
+    }
+
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        Duration::from_millis(self.request_timeout_ms)
+    }
+
+    pub fn request_timeout_ms(&self) -> u64 {
+        self.request_timeout_ms
+    }
+}
+
+#[derive(Deserialize)]
+struct AuthDelegationConfigWire {
+    #[serde(default, alias = "enabled")]
+    accept: bool,
+    #[serde(default)]
+    tag: String,
+    #[serde(default = "default_auth_delegation_request_timeout_ms")]
+    request_timeout_ms: u64,
+}
+
+fn default_auth_delegation_request_timeout_ms() -> u64 {
+    DEFAULT_AUTH_DELEGATION_REQUEST_TIMEOUT_MS
+}
+
+impl<'de> Deserialize<'de> for AuthDelegationConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = AuthDelegationConfigWire::deserialize(deserializer)?;
+        if raw.accept && raw.tag.trim().is_empty() {
+            return Err(D::Error::custom(
+                "auth_delegation.tag must be non-empty when auth_delegation.accept is true",
+            ));
+        }
+        if raw.tag.len() > MAX_AUTH_DELEGATION_TAG_BYTES {
+            return Err(D::Error::custom(format!(
+                "auth_delegation.tag must be at most {MAX_AUTH_DELEGATION_TAG_BYTES} bytes"
+            )));
+        }
+        if raw.request_timeout_ms == 0 {
+            return Err(D::Error::custom(
+                "auth_delegation.request_timeout_ms must be at least 1",
+            ));
+        }
+        Ok(Self {
+            accept: raw.accept,
+            tag: raw.tag,
+            request_timeout_ms: raw.request_timeout_ms,
+        })
+    }
 }
 
 /// Voice-service tunables. Moderation is fire-and-forget and exposes no
@@ -523,6 +652,41 @@ fn default_voice_fec_sliding_window() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_delegation_is_opt_in_and_requires_a_tag_when_enabled() {
+        let default: ApplicationConfig = serde_json::from_str("{}").unwrap();
+        assert!(!default.auth_delegation().accepts_delegation());
+        assert_eq!(default.auth_delegation().tag(), "");
+        assert_eq!(
+            default.auth_delegation().request_timeout_ms(),
+            DEFAULT_AUTH_DELEGATION_REQUEST_TIMEOUT_MS
+        );
+
+        let enabled: ApplicationConfig = serde_json::from_str(
+            r#"{"auth_delegation":{"accept":true,"tag":"region-a","request_timeout_ms":1200}}"#,
+        )
+        .unwrap();
+        assert!(enabled.auth_delegation().accepts_delegation());
+        assert_eq!(enabled.auth_delegation().tag(), "region-a");
+        assert_eq!(enabled.auth_delegation().request_timeout_ms(), 1200);
+
+        let outbound_only: ApplicationConfig =
+            serde_json::from_str(r#"{"auth_delegation":{"accept":false,"tag":"region-a"}}"#)
+                .unwrap();
+        assert!(!outbound_only.auth_delegation().accepts_delegation());
+        assert_eq!(outbound_only.auth_delegation().tag(), "region-a");
+
+        let error =
+            serde_json::from_str::<ApplicationConfig>(r#"{"auth_delegation":{"accept":true}}"#)
+                .unwrap_err();
+        assert!(error.to_string().contains("auth_delegation.tag"));
+        let error = serde_json::from_str::<ApplicationConfig>(
+            r#"{"auth_delegation":{"accept":true,"tag":"x","request_timeout_ms":0}}"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("request_timeout_ms"));
+    }
 
     #[test]
     fn removed_reactive_repair_keys_are_accepted_and_ignored() {

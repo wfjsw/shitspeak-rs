@@ -2916,9 +2916,38 @@ default_language = \"not a tag!\"
             .expect("config deserialize");
 
         assert_eq!(cfg.authenticator.backend(), AuthenticatorBackend::Demo);
+        assert!(!cfg.authenticator.delegate());
+        assert_eq!(cfg.authenticator.delegate_tag(), None);
         assert_eq!(cfg.authenticator.exec().command(), None);
         assert!(cfg.authenticator.exec().environment().is_empty());
         assert_eq!(cfg.authenticator.wasm().path(), None);
+
+        let cfg: Config = ::config::Config::builder()
+            .add_source(::config::File::from_str(
+                r#"
+                    listen = "127.0.0.1:64738"
+                    register_name = "test"
+                    cert_path = "cert.pem"
+                    key_path = "key.pem"
+                    send_version = true
+                    send_build_info = true
+                    send_os_info = true
+                    allowed_proxies = []
+                    min_client_version = 0
+                    max_users = 100
+
+                    [authenticator]
+                    delegate = true
+                    delegate_tag = "region-a"
+                "#,
+                ::config::FileFormat::Toml,
+            ))
+            .build()
+            .expect("config builder")
+            .try_deserialize()
+            .expect("config deserialize");
+        assert!(cfg.authenticator.delegate());
+        assert_eq!(cfg.authenticator.delegate_tag(), Some("region-a"));
     }
 
     #[test]
@@ -3430,6 +3459,57 @@ default_language = \"not a tag!\"
         assert_eq!(cfg.moq.key_path.as_deref(), Some(Path::new("moq-key.pem")));
         assert_eq!(cfg.moq.max_speaker_tracks, 6);
         assert_eq!(cfg.moq.audio_bitrate, 32000);
+    }
+
+    #[test]
+    fn s2s_auth_delegation_config_parses_under_application() {
+        let raw = r#"
+            enabled = true
+            ca_path = "s2s-ca.pem"
+            cert_path = "s2s-node.pem"
+            key_path = "s2s-node.key"
+            tcp_listen = "0.0.0.0:64739"
+
+            [application.auth_delegation]
+            accept = true
+            tag = "region-a"
+            request_timeout_ms = 1200
+        "#;
+        let cfg = parse_s2s(raw).expect("auth delegation config parses");
+        let delegation = cfg.application.auth_delegation();
+        assert!(delegation.accepts_delegation());
+        assert_eq!(delegation.tag(), "region-a");
+        assert_eq!(delegation.request_timeout_ms(), 1200);
+
+        let outbound_only = parse_s2s(
+            r#"
+            enabled = false
+            [application.auth_delegation]
+            accept = false
+            tag = "region-a"
+        "#,
+        )
+        .expect("tag-only outbound delegation config parses");
+        assert!(
+            !outbound_only
+                .application
+                .auth_delegation()
+                .accepts_delegation()
+        );
+        assert_eq!(
+            outbound_only.application.auth_delegation().tag(),
+            "region-a"
+        );
+
+        let error = parse_s2s(
+            r#"
+            enabled = false
+            [application.auth_delegation]
+            accept = true
+        "#,
+        )
+        .expect_err("accepting delegation without a tag must fail");
+        assert!(error.to_string().contains("auth_delegation.tag"));
     }
 
     #[test]

@@ -8,6 +8,7 @@ package s2s_application;
 //   tag = 4 → UserStatsEnvelope (request/reply RPC)
 //   tag = 5 → PluginDataEnvelope (client-to-client plugin payload fanout)
 //   tag = 6 → TextMessageEnvelope (client text fanout)
+//   tag = 9 → AuthDelegationEnvelope (sequential client-auth delegation RPC)
 
 // ── Moderation ────────────────────────────────────────────────────────────
 
@@ -118,6 +119,48 @@ message TextMessageEnvelope {
   repeated uint32 tree_id = 5;        // original Mumble TextMessage.tree_id
   string message = 6;
   string server_id = 7;               // required virtual-server scope
+}
+
+// ── Authentication Delegation ─────────────────────────────────────────────
+//
+// Opt-in request/reply RPC for delegating client authentication to a peer
+// whose node tag matches the origin's tag. The S2S layer treats `payload` as
+// opaque bytes owned by the authentication layer: the request carries every
+// authenticator input and the reply carries that authenticator's result
+// unchanged. Service tag = 9.
+
+message AuthDelegationEnvelope {
+  oneof kind {
+    AuthDelegationRequest request = 1;
+    AuthDelegationReply   reply   = 2;
+  }
+}
+
+message AuthDelegationRequest {
+  uint64 request_id        = 1;
+  bytes payload            = 2;
+  string requester_tag     = 3;
+  uint64 attempt_timeout_ms = 4;
+}
+
+message AuthDelegationReply {
+  uint64 request_id = 1;
+  AuthDelegationResultKind result_kind = 2;
+  bytes payload     = 3;
+}
+
+enum AuthDelegationResultKind {
+  AUTH_DELEGATION_RESULT_KIND_UNSPECIFIED = 0;
+  AUTH_DELEGATION_RESULT_KIND_AUTHENTICATED = 1;
+  AUTH_DELEGATION_RESULT_KIND_REJECTED = 2;
+  AUTH_DELEGATION_RESULT_KIND_RETRY_LATER = 3;
+  AUTH_DELEGATION_RESULT_KIND_UNAVAILABLE = 4;
+}
+
+// Published in the node's upper-layer capability envelope under service tag 9
+// while auth delegation is enabled.
+message AuthDelegationCapabilities {
+  string tag = 1;
 }
 
 // ── Voice ─────────────────────────────────────────────────────────────────

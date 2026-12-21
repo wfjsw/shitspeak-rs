@@ -73,6 +73,7 @@ pub struct TestServerOpts {
     pub authenticate_timeout_ms: u64,
     pub auth_finalization_concurrency: usize,
     pub s2s_inbound_chaos: Option<LinkChaos>,
+    pub delegate_auth_tag: Option<String>,
 }
 
 impl Default for TestServerOpts {
@@ -108,6 +109,7 @@ impl Default for TestServerOpts {
             authenticate_timeout_ms: 30_000,
             auth_finalization_concurrency: 4,
             s2s_inbound_chaos: None,
+            delegate_auth_tag: None,
         }
     }
 }
@@ -512,6 +514,12 @@ async fn spawn_test_server_with_pki(
     blob_storage_dir: Option<TempDir>,
 ) -> TestServer {
     let (cert_path, key_path) = pki.nodes[cert_index].clone();
+    let authenticator = match opts.delegate_auth_tag.clone() {
+        Some(tag) => AuthenticatorConfig::default()
+            .with_delegate(true)
+            .with_delegate_tag(tag),
+        None => AuthenticatorConfig::default(),
+    };
 
     let config = Config {
         listen: opts.listen.clone(),
@@ -530,7 +538,7 @@ async fn spawn_test_server_with_pki(
         allowed_proxies: Vec::new(),
         min_client_version: 0,
         max_users: opts.max_users,
-        authenticator: AuthenticatorConfig::default(),
+        authenticator,
         observability: shitspeak_runtime_config::ObservabilityConfig::default(),
         geoip: shitspeak_runtime_config::GeoIpConfig::default(),
         welcome_text: opts.welcome_text.clone(),

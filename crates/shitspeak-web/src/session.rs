@@ -400,7 +400,10 @@ pub fn authentication_rejection_reason(
     let reject_type = match rejection.kind() {
         shitspeak_auth::AuthenticationRejectionKind::WrongPassword => RejectType::WrongUserPw,
         shitspeak_auth::AuthenticationRejectionKind::NoSuchUser => RejectType::InvalidUsername,
-        shitspeak_auth::AuthenticationRejectionKind::RetryLater => RejectType::AuthenticatorFail,
+        shitspeak_auth::AuthenticationRejectionKind::RetryLater
+        | shitspeak_auth::AuthenticationRejectionKind::NetworkError => {
+            RejectType::AuthenticatorFail
+        }
     };
     match server {
         Some(server) => server
