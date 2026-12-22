@@ -34,7 +34,6 @@ use super::connection::{
 };
 use super::connection::{DATAGRAM_LANE_SHED_HARD_THRESHOLD, DATAGRAM_LANE_SHED_THRESHOLD};
 use super::connection::{OutboundEnvelope, TransportPayloadPlan};
-use super::latest_wins_queue::SojournTracker;
 use super::duplicate_identity::{
     DuplicateIdentityEvidence, DuplicateIdentitySignal, IdentityLivenessOracle, InitialSeedDials,
     SELF_LOOP_ACCEPT_GRACE, SelfLoopRegistry,
@@ -54,6 +53,7 @@ use super::frame::encoded_data_frame_len;
 use super::identity::{
     NodeIdentity, OriginAuthenticationError, OriginSignature, OriginSignatureMetadata,
 };
+use super::latest_wins_queue::SojournTracker;
 use super::metrics::{
     DatagramPathEvidenceEvent, DatagramPathHealthSnapshot, DatagramPathHealthState,
     ExpiredOutboundDropStage, InboundQueueStatusSnapshot, LinkMetrics, MetricsSnapshot,
@@ -6599,9 +6599,15 @@ mod tests {
             true,
             &[(TransportKind::Quic, 123_456)],
         );
-        assert_eq!(populated.datagram_standing_delay(), Duration::from_millis(70));
+        assert_eq!(
+            populated.datagram_standing_delay(),
+            Duration::from_millis(70)
+        );
         assert_eq!(populated.datagram_sheds(), 4);
-        assert_eq!(populated.stream_standing_delay(), Duration::from_millis(900));
+        assert_eq!(
+            populated.stream_standing_delay(),
+            Duration::from_millis(900)
+        );
         assert!(populated.has_datagram_lane());
         assert!(populated.has_stream_lane());
         assert_eq!(populated.delivery_rate_bps(TransportKind::Quic), 123_456);
@@ -6733,7 +6739,11 @@ mod tests {
         scheduler.dispatch_ready(&peer, TransportRoutingPolicy::default().into(), 128);
         assert!(scheduler.control.is_empty(), "control frame dispatched");
         assert!(scheduler.high_priority.is_empty(), "voice frame dispatched");
-        assert_eq!(scheduler.regular.len(), 1, "the reliable frame stays blocked");
+        assert_eq!(
+            scheduler.regular.len(),
+            1,
+            "the reliable frame stays blocked"
+        );
 
         // The completed interval must not have seen the 400 ms BestEffort or
         // Control waits (the blocked head is only ~110 ms old here).

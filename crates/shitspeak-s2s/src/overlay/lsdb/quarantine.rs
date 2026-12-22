@@ -161,8 +161,7 @@ impl QuarantineTable {
         self.peers
             .iter()
             .filter(|(_, latches)| {
-                latches.departed_at.is_none()
-                    && latches.levels[BEST_EFFORT_INDEX].is_latched()
+                latches.departed_at.is_none() && latches.levels[BEST_EFFORT_INDEX].is_latched()
             })
             .map(|(peer, _)| *peer)
             .collect()
@@ -319,7 +318,12 @@ mod tests {
         for ms in [0u64, 500, 1_000] {
             table.observe(PEER, at(base, ms), be_only(120_000, 32), &cfg);
             // A Reliable-only latch (other peer) does not count.
-            table.observe(PEER + 1, at(base, ms), [(300_000, 32), (0, 32), (0, 32)], &cfg);
+            table.observe(
+                PEER + 1,
+                at(base, ms),
+                [(300_000, 32), (0, 32), (0, 32)],
+                &cfg,
+            );
         }
         assert_eq!(table.best_effort_excluded_peers(), HashSet::from([PEER]));
 

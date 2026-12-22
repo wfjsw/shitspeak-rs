@@ -2829,8 +2829,7 @@ mod tests {
                     session,
                     t0 + Duration::from_secs(k),
                 );
-                peer.metrics()
-                    .delivery_rate_bps(transport, Instant::now())
+                peer.metrics().delivery_rate_bps(transport, Instant::now())
             })
             .collect()
     }

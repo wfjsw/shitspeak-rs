@@ -530,13 +530,21 @@ mod tests {
         for t_ms in (0..=10_000).step_by(500) {
             pass_ab(&mut table, base, t_ms, stream(5_000), &cfg);
         }
-        assert_eq!(table.bits(A), REL | RLL, "stream delay latches stream levels");
+        assert_eq!(
+            table.bits(A),
+            REL | RLL,
+            "stream delay latches stream levels"
+        );
 
         let mut table = CongestionTable::new();
         for t_ms in (0..=10_000).step_by(500) {
             pass_ab(&mut table, base, t_ms, datagram(5_000, 100), &cfg);
         }
-        assert_eq!(table.bits(A), BE, "datagram evidence latches only BestEffort");
+        assert_eq!(
+            table.bits(A),
+            BE,
+            "datagram evidence latches only BestEffort"
+        );
     }
 
     #[test]
@@ -582,7 +590,10 @@ mod tests {
         let idle = CongestionInput::new(Duration::ZERO, 0, Duration::ZERO, true, true);
 
         // Below the floors: reported as 0.
-        assert_eq!(advertised(&mut table, base, 0, datagram(9, 0), &cfg), (0, 0));
+        assert_eq!(
+            advertised(&mut table, base, 0, datagram(9, 0), &cfg),
+            (0, 0)
+        );
         assert_eq!(
             advertised(&mut table, base, 5_000, stream(99), &cfg),
             (0, 0)
@@ -686,7 +697,10 @@ mod tests {
         let mut table = CongestionTable::new();
         assert_eq!(util(&mut table, base, 0, Some(800_000), &slow), 800_000);
         let u = util(&mut table, base, 20_000, Some(0), &slow);
-        assert!((399_000..=400_001).contains(&u), "after 20 s at 20 s half-life: {u}");
+        assert!(
+            (399_000..=400_001).contains(&u),
+            "after 20 s at 20 s half-life: {u}"
+        );
     }
 
     #[test]
@@ -798,7 +812,11 @@ mod tests {
                 &[(A, datagram(500, 50)), (B, quarantined)],
                 &cfg,
             );
-            assert_eq!(table.bits(A), 0, "latched with a quarantined alternate at {t_ms} ms");
+            assert_eq!(
+                table.bits(A),
+                0,
+                "latched with a quarantined alternate at {t_ms} ms"
+            );
         }
 
         // Control: the same evidence with B not quarantined latches A.
@@ -857,6 +875,10 @@ mod tests {
         let mut table = CongestionTable::new();
         latch_be_on_a(&mut table, base, &cfg);
         table.observe_all(at(base, 1_500), &[(A, datagram(80, 0))], &cfg);
-        assert_eq!(table.bits(A), 0, "sole remaining egress must not stay latched");
+        assert_eq!(
+            table.bits(A),
+            0,
+            "sole remaining egress must not stay latched"
+        );
     }
 }

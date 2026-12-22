@@ -12,8 +12,8 @@ pub use advert::{
     spawn_emitter_task,
 };
 pub use store::{
-    AdmissionResult, ApplicationServices, DistributionCapabilities, LinkAdvertised, LinkStateDb,
-    LinkLoad, LinkTransportAdvertised, LsaEntry, LsaFloor, OriginVersion, ReplicationServices,
+    AdmissionResult, ApplicationServices, DistributionCapabilities, LinkAdvertised, LinkLoad,
+    LinkStateDb, LinkTransportAdvertised, LsaEntry, LsaFloor, OriginVersion, ReplicationServices,
     STRICT_REPLICATION_PROTOCOL_VERSION, STRICT_REPLICATION_TRANSIT_PROTOCOL_VERSION,
     spawn_floor_persister,
 };

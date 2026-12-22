@@ -54,8 +54,8 @@ use super::congestion::{CongestionInput, CongestionTable};
 use super::quarantine::QuarantineTable;
 use super::store::{
     AdmissionResult, ApplicationServices, DistributionCapabilities, LinkAdvertised, LinkLoad,
-    LinkStateDb, LinkTransportAdvertised, LsaEntry, MAX_UPPER_LAYER_CAPABILITIES_BYTES, ReplicationServices,
-    STRICT_REPLICATION_TRANSIT_PROTOCOL_VERSION, is_strictly_newer,
+    LinkStateDb, LinkTransportAdvertised, LsaEntry, MAX_UPPER_LAYER_CAPABILITIES_BYTES,
+    ReplicationServices, STRICT_REPLICATION_TRANSIT_PROTOCOL_VERSION, is_strictly_newer,
 };
 
 #[cfg(test)]
@@ -2481,7 +2481,8 @@ mod tests {
         let cfg = OverlayConfig::new(vec![]);
         let emitter = test_emitter();
         let base = vec![with_load(
-            LinkLoad::default().with_congested_levels(dijkstra::level_bit(ServiceLevel::BestEffort)),
+            LinkLoad::default()
+                .with_congested_levels(dijkstra::level_bit(ServiceLevel::BestEffort)),
         )];
         record_published(&emitter, &base, &cfg);
 
@@ -3069,24 +3070,14 @@ mod tests {
 
         // 1->2->4 and 1->3->4: BestEffort avoids the congested edge 1->2.
         let graph = graph_of(&local, &[2, 3]);
-        let best_effort = dijkstra::compute_on_graph(
-            &graph,
-            1,
-            ServiceLevel::BestEffort,
-            be_metric,
-            &cfg,
-        );
+        let best_effort =
+            dijkstra::compute_on_graph(&graph, 1, ServiceLevel::BestEffort, be_metric, &cfg);
         assert_eq!(best_effort.get(&4).map(|r| r.next_hop), Some(3));
 
         // Control: without honouring the bit the cheaper 1->2 edge wins.
         let honor_off = OverlayConfig::new(vec![]).with_route_congestion_honor(false);
-        let control = dijkstra::compute_on_graph(
-            &graph,
-            1,
-            ServiceLevel::BestEffort,
-            be_metric,
-            &honor_off,
-        );
+        let control =
+            dijkstra::compute_on_graph(&graph, 1, ServiceLevel::BestEffort, be_metric, &honor_off);
         assert_eq!(control.get(&4).map(|r| r.next_hop), Some(2));
 
         // Peer 3 removed: only the congested edge 1->2 remains.
@@ -3101,21 +3092,11 @@ mod tests {
 
         // The filtered BestEffort Dijkstra table has no route; the BE bit does
         // not touch the Reliable table, which still reaches 4.
-        let best_effort = dijkstra::compute_on_graph(
-            &graph,
-            1,
-            ServiceLevel::BestEffort,
-            be_metric,
-            &cfg,
-        );
+        let best_effort =
+            dijkstra::compute_on_graph(&graph, 1, ServiceLevel::BestEffort, be_metric, &cfg);
         assert!(!best_effort.contains_key(&4));
-        let reliable_table = dijkstra::compute_on_graph(
-            &graph,
-            1,
-            ServiceLevel::Reliable,
-            reliable_metric,
-            &cfg,
-        );
+        let reliable_table =
+            dijkstra::compute_on_graph(&graph, 1, ServiceLevel::Reliable, reliable_metric, &cfg);
         assert_eq!(reliable_table.get(&4).map(|r| r.next_hop), Some(2));
 
         // With only the BE-congested edge 1->2, congestion is a preference and
@@ -3124,7 +3105,9 @@ mod tests {
         // get no voice at all). Policy change: this used to assert `None`.
         let tables = RoutingTables::from_graph(&graph, 1, &cfg);
         assert!(tables.for_level(ServiceLevel::BestEffort).contains_key(&4));
-        let lookup_be = tables.lookup(4, ServiceLevel::BestEffort).map(|r| r.next_hop);
+        let lookup_be = tables
+            .lookup(4, ServiceLevel::BestEffort)
+            .map(|r| r.next_hop);
         assert_eq!(lookup_be, Some(2));
         assert_eq!(
             tables.lookup(4, ServiceLevel::Reliable).map(|r| r.next_hop),
@@ -3144,13 +3127,8 @@ mod tests {
             reliable | rll | be
         );
         let graph = graph_of(&local_all, &[2]);
-        let reliable_table = dijkstra::compute_on_graph(
-            &graph,
-            1,
-            ServiceLevel::Reliable,
-            reliable_metric,
-            &cfg,
-        );
+        let reliable_table =
+            dijkstra::compute_on_graph(&graph, 1, ServiceLevel::Reliable, reliable_metric, &cfg);
         assert!(!reliable_table.contains_key(&4));
         let tables = RoutingTables::from_graph(&graph, 1, &cfg);
         assert!(!tables.for_level(ServiceLevel::Reliable).contains_key(&4));

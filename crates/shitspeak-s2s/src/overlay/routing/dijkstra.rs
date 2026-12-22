@@ -262,11 +262,7 @@ pub(crate) fn voice_switch_margin_cost(best_cost: u64, cfg: &OverlayConfig) -> u
 
 /// Whether a previous next hop whose route now costs `old_cost` is kept
 /// against a new best of `best_cost` (the difference is inclusive).
-pub(crate) fn voice_keep_previous_hop(
-    old_cost: u64,
-    best_cost: u64,
-    cfg: &OverlayConfig,
-) -> bool {
+pub(crate) fn voice_keep_previous_hop(old_cost: u64, best_cost: u64, cfg: &OverlayConfig) -> bool {
     let margin = voice_switch_margin_cost(best_cost, cfg);
     margin > 0 && old_cost <= best_cost.saturating_add(margin)
 }
@@ -565,7 +561,10 @@ pub(crate) fn routes_from_on(
     from: NodeIdentifier,
     adj: &HashMap<NodeIdentifier, Vec<(NodeIdentifier, EdgeCost)>>,
 ) -> HashMap<NodeIdentifier, RouteEntry> {
-    route_table_from_tree(&shortest_path_tree_with_transit(transit_disabled, from, adj), from)
+    route_table_from_tree(
+        &shortest_path_tree_with_transit(transit_disabled, from, adj),
+        from,
+    )
 }
 
 /// Applies the voice latency-stretch cap to a source-rooted distribution
@@ -756,8 +755,7 @@ pub(crate) fn best_effort_congestion_rescue_on_graph(
     {
         return None;
     }
-    let adjacency =
-        adjacency_with_filter(graph, level, metric, cfg, EdgeFilter::IgnoreCongestion);
+    let adjacency = adjacency_with_filter(graph, level, metric, cfg, EdgeFilter::IgnoreCongestion);
     let tree = shortest_path_tree_on(graph, self_id, &adjacency);
     let routes: HashMap<NodeIdentifier, RouteEntry> = route_table_from_tree(&tree, self_id)
         .into_iter()
@@ -2663,7 +2661,10 @@ mod tests {
         // Direct-only: voice loses the route, the reliable levels keep it.
         let graph = direct_only_graph(loaded_link(2, 10_000, load));
         assert!(!primary_table(&graph, ServiceLevel::BestEffort, &cfg()).contains_key(&2));
-        for metric in [RoutingMetric::BestEffortCost, RoutingMetric::ConversationalQuality] {
+        for metric in [
+            RoutingMetric::BestEffortCost,
+            RoutingMetric::ConversationalQuality,
+        ] {
             assert!(
                 !compute_on_graph(&graph, 1, ServiceLevel::BestEffort, metric, &cfg())
                     .contains_key(&2),
@@ -2672,7 +2673,9 @@ mod tests {
         }
         for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
             assert_eq!(
-                primary_table(&graph, level, &cfg()).get(&2).map(|r| r.next_hop),
+                primary_table(&graph, level, &cfg())
+                    .get(&2)
+                    .map(|r| r.next_hop),
                 Some(2),
                 "{level:?} must keep the congested-for-voice edge"
             );
@@ -2680,8 +2683,14 @@ mod tests {
 
         // With an alternate path voice routes around, the others stay direct.
         let graph = direct_and_alternate_graph(loaded_link(2, 10_000, load));
-        assert_eq!(primary_table(&graph, ServiceLevel::BestEffort, &cfg())[&2].next_hop, 3);
-        assert_eq!(primary_table(&graph, ServiceLevel::Reliable, &cfg())[&2].next_hop, 2);
+        assert_eq!(
+            primary_table(&graph, ServiceLevel::BestEffort, &cfg())[&2].next_hop,
+            3
+        );
+        assert_eq!(
+            primary_table(&graph, ServiceLevel::Reliable, &cfg())[&2].next_hop,
+            2
+        );
         assert_eq!(
             primary_table(&graph, ServiceLevel::ReliableLowLatency, &cfg())[&2].next_hop,
             2
@@ -2695,10 +2704,16 @@ mod tests {
         let cfg = cfg();
 
         let primary = primary_table(&graph, ServiceLevel::Reliable, &cfg);
-        assert!(!primary.contains_key(&2), "primary Reliable table excludes the edge");
+        assert!(
+            !primary.contains_key(&2),
+            "primary Reliable table excludes the edge"
+        );
         // The other levels are unaffected.
         for level in [ServiceLevel::ReliableLowLatency, ServiceLevel::BestEffort] {
-            assert!(primary_table(&graph, level, &cfg).contains_key(&2), "{level:?}");
+            assert!(
+                primary_table(&graph, level, &cfg).contains_key(&2),
+                "{level:?}"
+            );
         }
 
         let fallback = degraded_fallback_on_graph(
@@ -2720,7 +2735,10 @@ mod tests {
 
         // With an alternate path the primary table routes around the edge.
         let graph = direct_and_alternate_graph(loaded_link(2, 10_000, load));
-        assert_eq!(primary_table(&graph, ServiceLevel::Reliable, &cfg)[&2].next_hop, 3);
+        assert_eq!(
+            primary_table(&graph, ServiceLevel::Reliable, &cfg)[&2].next_hop,
+            3
+        );
     }
 
     #[test]
@@ -2734,7 +2752,10 @@ mod tests {
         // routing tables below is what keeps the destination reachable.
         let primary = primary_table(&graph, ServiceLevel::BestEffort, &cfg);
         assert!(primary.is_empty());
-        for metric in [RoutingMetric::BestEffortCost, RoutingMetric::ConversationalQuality] {
+        for metric in [
+            RoutingMetric::BestEffortCost,
+            RoutingMetric::ConversationalQuality,
+        ] {
             assert!(
                 degraded_fallback_on_graph(
                     &graph,
@@ -2789,7 +2810,9 @@ mod tests {
     ) -> Vec<(String, Option<NodeIdentifier>)> {
         let mut out = vec![(
             "lookup".to_string(),
-            tables.lookup(2, ServiceLevel::BestEffort).map(|r| r.next_hop),
+            tables
+                .lookup(2, ServiceLevel::BestEffort)
+                .map(|r| r.next_hop),
         )];
         for metric in ALL_METRICS {
             out.push((
@@ -2813,7 +2836,10 @@ mod tests {
         latched.excluded_levels = be;
         let cases = [
             ("origin excluded_levels bit", latched),
-            ("loss over the BestEffort threshold", lossy_link(2, 10_000, 120_000, 32)),
+            (
+                "loss over the BestEffort threshold",
+                lossy_link(2, 10_000, 120_000, 32),
+            ),
         ];
         for (name, link) in cases {
             let graph = direct_only_graph(link);
@@ -2877,8 +2903,8 @@ mod tests {
 
         // A destination that is structurally absent keeps the fallback even
         // when another destination is blocked by a BestEffort congestion bit.
-        let congested = LinkLoad::default()
-            .with_congested_levels(level_bit(ServiceLevel::BestEffort));
+        let congested =
+            LinkLoad::default().with_congested_levels(level_bit(ServiceLevel::BestEffort));
         let graph = RoutingGraph::from_entries(&[
             lsa_with_links(
                 1,
@@ -2896,11 +2922,15 @@ mod tests {
         let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
         // Node 2 is congested only (a preference): it keeps its BestEffort route.
         assert_eq!(
-            tables.lookup(2, ServiceLevel::BestEffort).map(|r| r.next_hop),
+            tables
+                .lookup(2, ServiceLevel::BestEffort)
+                .map(|r| r.next_hop),
             Some(2)
         );
         assert_eq!(
-            tables.lookup(3, ServiceLevel::BestEffort).map(|r| r.next_hop),
+            tables
+                .lookup(3, ServiceLevel::BestEffort)
+                .map(|r| r.next_hop),
             Some(3)
         );
     }
@@ -2909,8 +2939,7 @@ mod tests {
     /// reaching node 4. The BestEffort primary is 1->3->4; the only other path
     /// rides the BestEffort-congested edge 1->2.
     fn diamond_with_congested_first_edge(be_mask_tcp_only: bool) -> RoutingGraph {
-        let load = LinkLoad::default()
-            .with_congested_levels(level_bit(ServiceLevel::BestEffort));
+        let load = LinkLoad::default().with_congested_levels(level_bit(ServiceLevel::BestEffort));
         let link = |neighbor, rtt_us| {
             if be_mask_tcp_only {
                 LinkAdvertised {
@@ -2946,7 +2975,9 @@ mod tests {
             RoutingMetric::ConversationalQuality,
         ] {
             assert_eq!(
-                tables.lookup_with_metric(4, level, metric).map(|r| r.next_hop),
+                tables
+                    .lookup_with_metric(4, level, metric)
+                    .map(|r| r.next_hop),
                 Some(3),
                 "{metric:?}: the BestEffort primary avoids the congested edge"
             );
@@ -3003,8 +3034,8 @@ mod tests {
 
         // Destination reachable only over a congested edge (direct-only): the
         // congestion rescue keeps it reachable in every path-aware form too.
-        let congested = LinkLoad::default()
-            .with_congested_levels(level_bit(ServiceLevel::BestEffort));
+        let congested =
+            LinkLoad::default().with_congested_levels(level_bit(ServiceLevel::BestEffort));
         let graph = direct_only_graph(loaded_link(2, 10_000, congested));
         let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
         for metric in ALL_METRICS {
@@ -3052,11 +3083,17 @@ mod tests {
             lsa_with_links(1, vec![plain_link(2, 10_000), plain_link(3, 20_000)]),
             lsa_with_links(
                 2,
-                vec![plain_link(1, 10_000), loaded_link(4, 10_000, load(congested_2_4))],
+                vec![
+                    plain_link(1, 10_000),
+                    loaded_link(4, 10_000, load(congested_2_4)),
+                ],
             ),
             lsa_with_links(
                 3,
-                vec![plain_link(1, 20_000), loaded_link(4, 10_000, load(congested_3_4))],
+                vec![
+                    plain_link(1, 20_000),
+                    loaded_link(4, 10_000, load(congested_3_4)),
+                ],
             ),
             lsa_with_links(4, vec![plain_link(2, 10_000), plain_link(3, 10_000)]),
         ])
@@ -3079,7 +3116,9 @@ mod tests {
         );
         for metric in ALL_METRICS {
             assert_eq!(
-                tables.lookup_with_metric(4, level, metric).map(|r| r.next_hop),
+                tables
+                    .lookup_with_metric(4, level, metric)
+                    .map(|r| r.next_hop),
                 Some(2),
                 "{metric:?}"
             );
@@ -3186,7 +3225,11 @@ mod tests {
             lsa_with_links(6, vec![plain_link(2, 10_000)]),
         ]);
         let tables = super::super::RoutingTables::from_graph(&graph, 1, &cfg);
-        assert_eq!(tables.lookup(2, level).map(|r| r.next_hop), Some(2), "congested only");
+        assert_eq!(
+            tables.lookup(2, level).map(|r| r.next_hop),
+            Some(2),
+            "congested only"
+        );
         for (name, dst) in [("latched", 3), ("lossy", 5), ("congested then lossy", 6)] {
             for metric in ALL_METRICS {
                 assert_eq!(
@@ -3196,7 +3239,10 @@ mod tests {
                 );
             }
             // The reliable levels are not affected.
-            assert!(tables.lookup(dst, ServiceLevel::Reliable).is_some(), "{name}");
+            assert!(
+                tables.lookup(dst, ServiceLevel::Reliable).is_some(),
+                "{name}"
+            );
         }
     }
 
@@ -3231,7 +3277,9 @@ mod tests {
         let metric = RoutingMetric::ConversationalQuality;
         assert!(!tables.for_metric_level(metric, level).contains_key(&4));
         assert_eq!(
-            tables.lookup_with_metric(4, level, metric).map(|r| r.next_hop),
+            tables
+                .lookup_with_metric(4, level, metric)
+                .map(|r| r.next_hop),
             Some(2)
         );
         assert_eq!(
@@ -3287,7 +3335,10 @@ mod tests {
         // Direct-only: every level keeps its route, no degraded table needed.
         let graph = direct_only_graph(loaded_link(2, 10_000, heavy));
         for level in ALL_LEVELS {
-            assert!(primary_table(&graph, level, &honor_off).contains_key(&2), "{level:?}");
+            assert!(
+                primary_table(&graph, level, &honor_off).contains_key(&2),
+                "{level:?}"
+            );
         }
     }
 
@@ -3315,7 +3366,13 @@ mod tests {
         // The conversational metric on a reliable level also uses stream delay.
         for level in [ServiceLevel::Reliable, ServiceLevel::ReliableLowLatency] {
             assert_eq!(
-                compute_on_graph(&loaded, 1, level, RoutingMetric::ConversationalQuality, &cfg)[&2],
+                compute_on_graph(
+                    &loaded,
+                    1,
+                    level,
+                    RoutingMetric::ConversationalQuality,
+                    &cfg
+                )[&2],
                 compute_on_graph(
                     &inflated,
                     1,
@@ -3340,13 +3397,19 @@ mod tests {
         let single = direct_only_graph(plain_link(2, 10_000 + delay));
         let cfg = cfg();
 
-        for metric in [RoutingMetric::BestEffortCost, RoutingMetric::ConversationalQuality] {
+        for metric in [
+            RoutingMetric::BestEffortCost,
+            RoutingMetric::ConversationalQuality,
+        ] {
             let with_load =
                 compute_on_graph(&loaded, 1, ServiceLevel::BestEffort, metric, &cfg)[&2];
             let reference =
                 compute_on_graph(&doubled, 1, ServiceLevel::BestEffort, metric, &cfg)[&2];
             let wrong = compute_on_graph(&single, 1, ServiceLevel::BestEffort, metric, &cfg)[&2];
-            assert_eq!(with_load, reference, "{metric:?} adds 2 * datagram delay to rtt");
+            assert_eq!(
+                with_load, reference,
+                "{metric:?} adds 2 * datagram delay to rtt"
+            );
             assert_ne!(with_load, wrong, "{metric:?} must not add the delay once");
         }
         assert_eq!(
@@ -3582,7 +3645,10 @@ mod tests {
             // Halfway between the knee and 100%: x = 0.5 -> 1 + 3 * 0.25.
             let half = single_hop_cost(utilized(850_000), level, metric, &cfg);
             let expected = (idle as f64 * 1.75).ceil() as u64;
-            assert!(half.abs_diff(expected) <= 1, "{metric:?}: {half} vs {expected}");
+            assert!(
+                half.abs_diff(expected) <= 1,
+                "{metric:?}: {half} vs {expected}"
+            );
 
             // The factor is bounded by route_capacity_max_factor.
             let bounded = cfg.clone().with_route_capacity_max_factor_pct(200);
@@ -3617,7 +3683,10 @@ mod tests {
         let over = single_hop_cost(utilized(u32::MAX), level, metric, &cfg);
         assert_eq!(over, saturated);
         // Below the knee: nothing.
-        assert_eq!(single_hop_cost(utilized(650_000), level, metric, &cfg), idle);
+        assert_eq!(
+            single_hop_cost(utilized(650_000), level, metric, &cfg),
+            idle
+        );
         // The capacity switch is honoured.
         let off = cfg.clone().with_route_capacity_enabled(false);
         assert_eq!(
@@ -3637,7 +3706,12 @@ mod tests {
                     RoutingMetric::BestEffortCost,
                     &cfg
                 ),
-                single_hop_cost(LinkLoad::default(), level, RoutingMetric::BestEffortCost, &cfg),
+                single_hop_cost(
+                    LinkLoad::default(),
+                    level,
+                    RoutingMetric::BestEffortCost,
+                    &cfg
+                ),
                 "{level:?}"
             );
         }
@@ -3784,21 +3858,25 @@ mod tests {
         assert_eq!(fixed.next_hop, 2);
         assert!((fixed.cost as i64 - 16_800).abs() <= 2, "{}", fixed.cost);
         assert_eq!(fixed.latency_us, 70_000);
-        assert_eq!(voice_route(&graph, &fixed_voice_cfg(), 2).unwrap().next_hop, 2);
+        assert_eq!(
+            voice_route(&graph, &fixed_voice_cfg(), 2).unwrap().next_hop,
+            2
+        );
     }
 
     #[test]
     fn voice_edge_cost_ignores_own_sent_rate_unless_the_legacy_switch_is_on() {
-        let cost = |sent_bps: u64, level: ServiceLevel, metric: RoutingMetric, cfg: &OverlayConfig| {
-            compute_on_graph(
-                &direct_only_graph(voice_link(2, 100_000, 0, sent_bps)),
-                1,
-                level,
-                metric,
-                cfg,
-            )[&2]
-                .cost
-        };
+        let cost =
+            |sent_bps: u64, level: ServiceLevel, metric: RoutingMetric, cfg: &OverlayConfig| {
+                compute_on_graph(
+                    &direct_only_graph(voice_link(2, 100_000, 0, sent_bps)),
+                    1,
+                    level,
+                    metric,
+                    cfg,
+                )[&2]
+                    .cost
+            };
         let sent = [0, 14, 3_900, 23_999, 24_000, 1_000_000];
         let legacy = legacy_voice_cfg();
         let fixed = d1_only_voice_cfg();
@@ -3841,13 +3919,17 @@ mod tests {
             }
         }
         assert!(
-            cost(0, ServiceLevel::Reliable, RoutingMetric::ReliableCost, &fixed)
-                > cost(
-                    1_000_000,
-                    ServiceLevel::Reliable,
-                    RoutingMetric::ReliableCost,
-                    &fixed
-                ),
+            cost(
+                0,
+                ServiceLevel::Reliable,
+                RoutingMetric::ReliableCost,
+                &fixed
+            ) > cost(
+                1_000_000,
+                ServiceLevel::Reliable,
+                RoutingMetric::ReliableCost,
+                &fixed
+            ),
             "the Reliable throughput term is untouched"
         );
     }
@@ -4060,7 +4142,10 @@ mod tests {
         assert_eq!(head.next_hop, 4, "HEAD picks the new best");
         let old = via_cost(&graph, &cfg, 3);
         let gap = old.cost - head.cost;
-        assert!(gap > 0 && gap <= voice_switch_margin_cost(head.cost, &cfg), "{gap}");
+        assert!(
+            gap > 0 && gap <= voice_switch_margin_cost(head.cost, &cfg),
+            "{gap}"
+        );
 
         let kept = route_with_previous(&graph, &cfg, 3);
         assert_eq!(kept.next_hop, 3);
@@ -4249,8 +4334,11 @@ mod tests {
             }
             // Hysteresis with the margin off is a no-op, whatever was published.
             let before = tables.clone();
-            let previous =
-                super::super::RoutingTables::from_graph(&random_voice_graph(seed + 1_000, 7), 1, &legacy);
+            let previous = super::super::RoutingTables::from_graph(
+                &random_voice_graph(seed + 1_000, 7),
+                1,
+                &legacy,
+            );
             tables.apply_voice_hysteresis(&previous, 1, &legacy);
             for metric in ALL_METRICS {
                 for level in ALL_LEVELS {
@@ -4278,8 +4366,11 @@ mod tests {
                         // ConversationalQuality edge costs change, but not
                         // which destinations are reachable.
                         let keys = |tables: &super::super::RoutingTables| {
-                            let mut keys: Vec<_> =
-                                tables.for_metric_level(metric, level).keys().copied().collect();
+                            let mut keys: Vec<_> = tables
+                                .for_metric_level(metric, level)
+                                .keys()
+                                .copied()
+                                .collect();
                             keys.sort_unstable();
                             keys
                         };
@@ -4343,7 +4434,10 @@ mod tests {
                 );
                 let raw = &without.for_metric_level(CQ, BE)[dst];
                 if raw.latency_us <= cap {
-                    assert_eq!(route, raw, "seed {seed} dst {dst}: within the cap nothing changes");
+                    assert_eq!(
+                        route, raw,
+                        "seed {seed} dst {dst}: within the cap nothing changes"
+                    );
                 } else {
                     // Over the cap: the cheapest route within the cap, among
                     // the per-first-hop routes and the minimum-latency route.
@@ -4414,7 +4508,10 @@ mod tests {
         // Cap = max(1.5 * 70, 70 + 80) = 150 ms: via 4 (280 ms) is over it, and
         // via 3 (140 ms, 14 points) beats the 9%-loss direct link (31 points).
         let capped = voice_route(&graph, &fixed_voice_cfg(), 2).expect("route");
-        assert_eq!(capped.next_hop, 3, "the cap must not pick the lossy fastest path");
+        assert_eq!(
+            capped.next_hop, 3,
+            "the cap must not pick the lossy fastest path"
+        );
         assert_eq!(capped, via_3);
     }
 
@@ -4556,7 +4653,10 @@ mod tests {
                 changed += 1;
             }
         }
-        assert!(changed >= 5, "the graphs must exercise the cap, got {changed}");
+        assert!(
+            changed >= 5,
+            "the graphs must exercise the cap, got {changed}"
+        );
     }
 
     /// Hysteresis keeps hop 3 in the table while the tree goes through 4: the
@@ -4574,7 +4674,10 @@ mod tests {
 
         let edges = tables.multicast_tree_edges(1, &[2], BE, CQ);
         assert_eq!(edges, vec![(1, 4), (4, 2)]);
-        assert_eq!(tables.tree_recipient_path_cost(1, &edges, &[2], BE, CQ), best.cost);
+        assert_eq!(
+            tables.tree_recipient_path_cost(1, &edges, &[2], BE, CQ),
+            best.cost
+        );
 
         // Capped: the tree detours to the cheapest route within the cap and
         // its cost is that route's cost (the capped table agrees).
@@ -4582,9 +4685,15 @@ mod tests {
         let capped = fixed_voice_cfg();
         let tables = super::super::RoutingTables::from_graph(&graph, 1, &capped);
         let edges = tables.multicast_tree_edges(1, &[2, 4], BE, CQ);
-        let direct_4 = tables.lookup_with_metric(4, BE, CQ).expect("route to 4").cost;
+        let direct_4 = tables
+            .lookup_with_metric(4, BE, CQ)
+            .expect("route to 4")
+            .cost;
         let expected = via_cost(&graph, &capped, 3).cost + direct_4;
-        assert_eq!(tables.tree_recipient_path_cost(1, &edges, &[2, 4], BE, CQ), expected);
+        assert_eq!(
+            tables.tree_recipient_path_cost(1, &edges, &[2, 4], BE, CQ),
+            expected
+        );
 
         // Everything but voice keeps the table lookups.
         for (level, metric) in [
@@ -4632,7 +4741,10 @@ mod tests {
             let route = voice_route(&graph, &cfg, dst).expect("route");
             assert_eq!(route.next_hop, dst, "unicast to {dst} is direct");
         }
-        assert_eq!(sorted_tree(&graph, &cfg, &[2, 3], &[]), vec![(1, 2), (1, 3)]);
+        assert_eq!(
+            sorted_tree(&graph, &cfg, &[2, 3], &[]),
+            vec![(1, 2), (1, 3)]
+        );
     }
 
     #[test]
@@ -4643,7 +4755,10 @@ mod tests {
         let graph = voice_mesh(500, 45_000, 0);
         let off = shipped_voice_cfg().with_route_voice_hop_penalty_points(0.0);
         assert_eq!(voice_route(&graph, &off, 3).expect("route").next_hop, 2);
-        assert_eq!(sorted_tree(&graph, &off, &[2, 3], &[]), vec![(1, 2), (2, 3)]);
+        assert_eq!(
+            sorted_tree(&graph, &off, &[2, 3], &[]),
+            vec![(1, 2), (2, 3)]
+        );
 
         let on = shipped_voice_cfg();
         assert_eq!(voice_route(&graph, &on, 3).expect("route").next_hop, 3);
@@ -4660,7 +4775,10 @@ mod tests {
         let route = voice_route(&graph, &cfg, 2).expect("route");
         assert_eq!(route.next_hop, 3);
         assert!(route.latency_us <= 50_250, "{}", route.latency_us);
-        assert_eq!(sorted_tree(&graph, &cfg, &[2, 3], &[]), vec![(1, 3), (3, 2)]);
+        assert_eq!(
+            sorted_tree(&graph, &cfg, &[2, 3], &[]),
+            vec![(1, 3), (3, 2)]
+        );
     }
 
     #[test]
@@ -4693,7 +4811,11 @@ mod tests {
             ),
             (BE, RoutingMetric::BestEffortCost),
         ] {
-            assert_eq!(cost(5.0, level, metric), cost(0.0, level, metric), "{metric:?}");
+            assert_eq!(
+                cost(5.0, level, metric),
+                cost(0.0, level, metric),
+                "{metric:?}"
+            );
         }
     }
 
@@ -4730,7 +4852,8 @@ mod tests {
 
         // Before: the direct link is slow (170 ms), the detour (90 ms) is the
         // minimum-latency path, so it is within its own cap.
-        let before = super::super::RoutingTables::from_graph(&detour_or_direct_graph(300_000), 1, &cfg);
+        let before =
+            super::super::RoutingTables::from_graph(&detour_or_direct_graph(300_000), 1, &cfg);
         assert!(!before.tree_violates_voice_cap(1, &detour, &[2], BE, CQ, &none));
         assert_eq!(
             before.multicast_tree_edges_avoiding(1, &[2], BE, CQ, &none),
@@ -4740,7 +4863,8 @@ mod tests {
         // After: a 50 ms direct link (3% loss) makes 80 ms the cap of
         // recipient 2; the detour (90 ms) is over it and cheaper, the direct
         // link is within the cap and costlier.
-        let after = super::super::RoutingTables::from_graph(&detour_or_direct_graph(60_000), 1, &cfg);
+        let after =
+            super::super::RoutingTables::from_graph(&detour_or_direct_graph(60_000), 1, &cfg);
         assert!(after.tree_violates_voice_cap(1, &detour, &[2], BE, CQ, &none));
         let capped = after.multicast_tree_edges_avoiding(1, &[2], BE, CQ, &none);
         assert_eq!(capped, direct.to_vec());
@@ -4754,7 +4878,8 @@ mod tests {
 
         // Cap off, or any other table: never a violation.
         let off = shipped_voice_cfg().with_route_voice_max_stretch_pct(0);
-        let uncapped = super::super::RoutingTables::from_graph(&detour_or_direct_graph(60_000), 1, &off);
+        let uncapped =
+            super::super::RoutingTables::from_graph(&detour_or_direct_graph(60_000), 1, &off);
         assert!(!uncapped.tree_violates_voice_cap(1, &detour, &[2], BE, CQ, &none));
         assert!(!after.tree_violates_voice_cap(
             1,
@@ -4805,7 +4930,10 @@ mod tests {
             );
             violating += usize::from(expected);
         }
-        assert!(violating >= 5, "the graphs must exercise the cap, got {violating}");
+        assert!(
+            violating >= 5,
+            "the graphs must exercise the cap, got {violating}"
+        );
     }
 
     #[test]
@@ -4819,19 +4947,20 @@ mod tests {
             1,
             &shipped_voice_cfg(),
         );
-        let replaceable = |tables: &super::super::RoutingTables,
-                           active: &[(NodeIdentifier, NodeIdentifier)],
-                           candidate: &[(NodeIdentifier, NodeIdentifier)],
-                           excluded: &HashSet<(NodeIdentifier, NodeIdentifier)>| {
-            tables.active_tree_cap_violation_replaceable(
-                1,
-                (active, &recipients),
-                (candidate, &recipients),
-                BE,
-                CQ,
-                excluded,
-            )
-        };
+        let replaceable =
+            |tables: &super::super::RoutingTables,
+             active: &[(NodeIdentifier, NodeIdentifier)],
+             candidate: &[(NodeIdentifier, NodeIdentifier)],
+             excluded: &HashSet<(NodeIdentifier, NodeIdentifier)>| {
+                tables.active_tree_cap_violation_replaceable(
+                    1,
+                    (active, &recipients),
+                    (candidate, &recipients),
+                    BE,
+                    CQ,
+                    excluded,
+                )
+            };
         // Violating active detour, compliant direct candidate: replaceable.
         assert!(replaceable(&after, &detour, &direct, &none));
         // A compliant active tree, or a violating candidate: not.

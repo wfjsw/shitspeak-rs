@@ -523,7 +523,10 @@ mod tests {
         ]);
         let mut engine = DynamicSpf::rebuild(&db, 1, &cfg);
         assert_eq!(
-            engine.routing_tables(&cfg).lookup_with_metric(2, be, ca).map(|r| r.next_hop),
+            engine
+                .routing_tables(&cfg)
+                .lookup_with_metric(2, be, ca)
+                .map(|r| r.next_hop),
             Some(2)
         );
 
@@ -536,14 +539,26 @@ mod tests {
         db.admit(node1);
         let dynamic = engine.update(&db, db.drain_dirty_origins(), &cfg);
         let full = RoutingTables::from_graph(&RoutingGraph::from_lsdb(&db), 1, &cfg);
-        assert_eq!(dynamic.lookup_with_metric(2, be, ca).map(|r| r.next_hop), Some(2));
-        assert_eq!(dynamic.lookup_with_metric(2, be, ca).map(|r| r.latency_us), Some(70_000));
-        assert_eq!(dynamic.for_metric_level(ca, be), full.for_metric_level(ca, be));
+        assert_eq!(
+            dynamic.lookup_with_metric(2, be, ca).map(|r| r.next_hop),
+            Some(2)
+        );
+        assert_eq!(
+            dynamic.lookup_with_metric(2, be, ca).map(|r| r.latency_us),
+            Some(70_000)
+        );
+        assert_eq!(
+            dynamic.for_metric_level(ca, be),
+            full.for_metric_level(ca, be)
+        );
 
         // The cap off exposes the raw route through EU.
         let off = cfg.clone().with_route_voice_max_stretch_pct(0);
         assert_eq!(
-            engine.routing_tables(&off).lookup_with_metric(2, be, ca).map(|r| r.next_hop),
+            engine
+                .routing_tables(&off)
+                .lookup_with_metric(2, be, ca)
+                .map(|r| r.next_hop),
             Some(3)
         );
     }

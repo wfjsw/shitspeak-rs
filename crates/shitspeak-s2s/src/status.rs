@@ -2236,7 +2236,11 @@ fn samples_from_snapshot(snapshot: &TopologySnapshot) -> Vec<PrometheusSample> {
             out.push(sample(
                 "shitspeak_s2s_link_congested",
                 labels,
-                if link.congested_levels & bit != 0 { 1.0 } else { 0.0 },
+                if link.congested_levels & bit != 0 {
+                    1.0
+                } else {
+                    0.0
+                },
             ));
         }
         out.push(sample_with_base(
@@ -3856,8 +3860,8 @@ mod tests {
 
     #[test]
     fn prometheus_exports_delivery_rate_direct_metric() {
-        let metric = |transport: &'static str, rate: u64, valid: u64, app_limited: u64| {
-            TransportMetric {
+        let metric =
+            |transport: &'static str, rate: u64, valid: u64, app_limited: u64| TransportMetric {
                 peer: 2,
                 transport,
                 rtt_us: 1_500.0,
@@ -3891,8 +3895,7 @@ mod tests {
                 delivery_app_limited_samples: app_limited,
                 last_update_age_ms: None,
                 kcp_runtime: None,
-            }
-        };
+            };
         let snapshot = TopologySnapshot {
             local_node: 1,
             generated_at_unix_ms: 1,
@@ -3931,8 +3934,10 @@ mod tests {
             "shitspeak_s2s_direct_metric_delivery_samples",
         ] {
             assert!(
-                rendered.contains(&format!("# TYPE {metric} gauge
-")),
+                rendered.contains(&format!(
+                    "# TYPE {metric} gauge
+"
+                )),
                 "{metric} header"
             );
         }

@@ -447,15 +447,12 @@ impl RoutingTables {
                 // Congestion-rescued destinations have no path in the filtered
                 // BestEffort adjacency: their alternates come from the
                 // congestion-ignoring one.
-                let rescue = self
-                    .best_effort_rescue
-                    .get(&key.metric)
-                    .filter(|rescue| {
-                        key.level == ServiceLevel::BestEffort
-                            && destinations
-                                .iter()
-                                .any(|destination| rescue.destinations.contains(destination))
-                    });
+                let rescue = self.best_effort_rescue.get(&key.metric).filter(|rescue| {
+                    key.level == ServiceLevel::BestEffort
+                        && destinations
+                            .iter()
+                            .any(|destination| rescue.destinations.contains(destination))
+                });
                 let rescue_alternates = rescue.map(|rescue| {
                     self.routes_avoiding_first_hop_on(&rescue.adjacency, self_id, primary_hop)
                 });

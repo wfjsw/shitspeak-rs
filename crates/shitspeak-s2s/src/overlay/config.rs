@@ -1559,11 +1559,15 @@ mod tests {
         // margin <= 100 points.
         let base = OverlayConfig::new(vec![]);
         assert_eq!(
-            base.clone().with_route_voice_max_stretch_pct(0).route_voice_max_stretch_pct(),
+            base.clone()
+                .with_route_voice_max_stretch_pct(0)
+                .route_voice_max_stretch_pct(),
             0
         );
         assert_eq!(
-            base.clone().with_route_voice_max_stretch_pct(1).route_voice_max_stretch_pct(),
+            base.clone()
+                .with_route_voice_max_stretch_pct(1)
+                .route_voice_max_stretch_pct(),
             100
         );
         assert_eq!(
@@ -1653,7 +1657,11 @@ mod tests {
             ServiceLevel::ReliableLowLatency,
             ServiceLevel::BestEffort,
         ] {
-            assert_eq!(clamped.route_congestion_enter_delay(level), one_ms, "{level:?}");
+            assert_eq!(
+                clamped.route_congestion_enter_delay(level),
+                one_ms,
+                "{level:?}"
+            );
         }
         assert_eq!(clamped.route_congestion_sheds_best_effort(), 1);
 
@@ -1671,7 +1679,11 @@ mod tests {
             ServiceLevel::ReliableLowLatency,
             ServiceLevel::BestEffort,
         ] {
-            assert_eq!(applied.route_congestion_enter_delay(level), one_ms, "{level:?}");
+            assert_eq!(
+                applied.route_congestion_enter_delay(level),
+                one_ms,
+                "{level:?}"
+            );
         }
         assert_eq!(applied.route_congestion_sheds_best_effort(), 1);
 
